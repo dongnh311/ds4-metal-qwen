@@ -122,6 +122,42 @@ static void ink_ref_dump6(const char *tag, const float *p, uint32_t n) {
 }
 
 
+/* Debug: run the Metal routed-expert MoE on the same inputs and compare. */
+static void ink_ref_gpu_moe_test(const ds4_model *m, const float *x,
+                                 const ds4_layer_weights *l,
+                                 const float *expect, uint32_t T, uint32_t E,
+                                 uint32_t phys) {
+    const uint64_t bytes = (uint64_t)T * E * sizeof(float);
+    ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc(bytes);
+    ds4_gpu_tensor *go = ds4_gpu_tensor_alloc(bytes);
+    if (gx && go) {
+        ds4_gpu_tensor_write(gx, 0, x, bytes);
+        const int ok = ds4_gpu_inkling2_moe_tensor(
+                go, gx, m->map, m->size,
+                l->ffn_gate_inp->abs_offset, l->ffn_exp_probs_b->abs_offset,
+                l->ink.ffn_gate_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
+                T, E, DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_N_FF_EXP,
+                l->ink.ffn_gate_up_exps->type,
+                DS4_SITU_BETA, DS4_SITU_LINEAR_BETA, DS4_ROUTE_SCALE);
+        float *out = xmalloc((size_t)bytes);
+        double maxdiff = 0.0;
+        double rel = 0.0;
+        if (ok && ds4_gpu_tensor_read(go, 0, out, bytes) != 0) {
+            for (uint32_t i = 0; i < T * E; i++) {
+                const double d = fabs((double)out[i] - expect[i]);
+                if (d > maxdiff) maxdiff = d;
+                const double scale = fabs((double)expect[i]) + 1e-3;
+                if (d / scale > rel) rel = d / scale;
+            }
+        }
+        fprintf(stderr, "inkgpu moe phys %u ok %d maxdiff %.6f rel %.6f\n",
+                phys, ok, maxdiff, rel);
+        free(out);
+    }
+    ds4_gpu_tensor_free(go);
+    ds4_gpu_tensor_free(gx);
+}
+
 /* Debug: run the Metal loop control on the same inputs and compare. */
 static void ink_ref_gpu_control_test(const ds4_model *m, const float *cur,
                                      const float *msg, const ds4_tensor *down,
@@ -593,7 +629,7 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
             const int ok = ds4_gpu_inkling2_clip_tensor(
                     dst, src, m->map, m->size,
                     l->ink.attn_q_clip->abs_offset, 1,
-                    T * H, hd, H, DS4_QK_CLIP);
+                    T * H, hd, H, DS4_QK_CLIP, NULL, 0);
             float *out = xmalloc((size_t)qbytes);
             double maxdiff = 0.0;
             if (ok && ds4_gpu_tensor_read(dst, 0, out, qbytes) != 0) {
@@ -617,7 +653,7 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
             const int ok = ds4_gpu_inkling2_clip_tensor(
                     dst, src, m->map, m->size,
                     l->ink.attn_rel_clip->abs_offset, 1,
-                    T * H, DS4_N_REL, H, DS4_REL_CLIP);
+                    T * H, DS4_N_REL, H, DS4_REL_CLIP, NULL, 0);
             float *out = xmalloc((size_t)rbytes);
             double maxdiff = 0.0;
             if (ok && ds4_gpu_tensor_read(dst, 0, out, rbytes) != 0) {
@@ -681,7 +717,8 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
             const int ok = ds4_gpu_inkling2_attn_tensor(
                     go, gq, gk, gv, gr, gs, m->map, m->size,
                     l->ink.attn_rel_bias->abs_offset, T, H, KV, hd,
-                    DS4_N_REL, DS4_N_REL_EXTENT, DS4_N_SWA, full ? 1u : 0u);
+                    DS4_N_REL, DS4_N_REL_EXTENT, DS4_N_SWA, full ? 1u : 0u,
+                    0, 1, 0.0f);
             float *out = xmalloc((size_t)qbytes);
             double maxdiff = 0.0;
             if (ok && ds4_gpu_tensor_read(go, 0, out, qbytes) != 0) {
@@ -864,6 +901,10 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
         }
     }
 
+    if (dump && getenv("DS4_INK_GPU_TEST")) {
+        ink_ref_gpu_moe_test(m, c->norm, l, ffn_out, T, E, phys);
+    }
+
     float *ffn_conv = xmalloc((size_t)T * E * sizeof(ffn_conv[0]));
     ink_ref_conv(ffn_conv, ffn_out, l->ink.ffn_post_conv, m, T, E, NULL, 0,
                  DS4_N_SCONV, false);
@@ -898,25 +939,14 @@ static int inkling2_ref_forward(const ds4_model *m, const ds4_weights *w,
                                 const int *tokens, int T, float *logits) {
     if (!m || !w || !tokens || T <= 0 || !logits) return 1;
     const uint32_t E = DS4_N_EMBD;
-    float *steer = NULL;
     uint32_t steer_rank = 0;
-    const char *steer_path = getenv("DS4_INK_STEER");
-    if (steer_path && *steer_path) {
-        FILE *f = fopen(steer_path, "rb");
-        if (!f) ds4_die("cannot open the Inkling steering vector");
-        if (fseek(f, 0, SEEK_END) != 0) ds4_die("cannot size the steering vector");
-        const long sz = ftell(f);
-        const long layer_bytes = (long)(2 * E * sizeof(float));
-        if (sz <= 0 || sz % (long)(DS4_N_PHYS_LAYER * layer_bytes) != 0) {
-            ds4_die("steering vector size is not n_layers * rank * width");
-        }
-        steer_rank = (uint32_t)(sz / (long)(DS4_N_PHYS_LAYER * layer_bytes));
-        steer = xmalloc((size_t)sz);
-        rewind(f);
-        if (fread(steer, 1, (size_t)sz, f) != (size_t)sz) {
-            ds4_die("short read on the Inkling steering vector");
-        }
-        fclose(f);
+    float *steer = inkling2_load_steer(&steer_rank);
+    const char *gpu_graph_env = getenv("DS4_INK_GPU_GRAPH");
+    if (gpu_graph_env && gpu_graph_env[0] && gpu_graph_env[0] != '0') {
+        const int rc = inkling2_gpu_forward(m, w, tokens, T, logits,
+                                            steer, steer_rank);
+        free(steer);
+        return rc;
     }
     ink_ref_ctx c;
     memset(&c, 0, sizeof(c));

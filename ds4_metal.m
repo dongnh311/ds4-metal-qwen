@@ -23441,6 +23441,173 @@ static int ds4_gpu_rms_norm_weight_rows_impl(
     return 1;
 }
 
+typedef struct {
+    int32_t T;
+    int32_t E;
+    int32_t n_expert;
+    int32_t n_used;
+    float   route_scale;
+} ds4_gpu_inkling2_router_args;
+
+/* The MoE router/expert/combine scratch must outlive the command batch: the
+ * buffers are encoded now but only read when the graph commits. */
+static id<MTLBuffer> g_ink_moe_scratch[3];
+static NSUInteger    g_ink_moe_scratch_bytes[3];
+
+static id<MTLBuffer> ds4_gpu_inkling2_moe_scratch(int slot, NSUInteger bytes) {
+    if (slot < 0 || slot > 2 || bytes == 0) return nil;
+    if (g_ink_moe_scratch[slot] && g_ink_moe_scratch_bytes[slot] >= bytes) {
+        return g_ink_moe_scratch[slot];
+    }
+    id<MTLBuffer> buffer = [g_device newBufferWithLength:bytes
+                                                options:MTLResourceStorageModeShared];
+    if (!buffer) return nil;
+    g_ink_moe_scratch[slot] = buffer;
+    g_ink_moe_scratch_bytes[slot] = bytes;
+    return buffer;
+}
+
+int ds4_gpu_inkling2_moe_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *x,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                router_offset,
+        uint64_t                bias_offset,
+        uint64_t                gate_up_offset,
+        uint64_t                down_offset,
+        uint32_t                T,
+        uint32_t                E,
+        uint32_t                n_expert,
+        uint32_t                n_used,
+        uint32_t                ff,
+        uint32_t                expert_type,
+        float                   situ_beta,
+        float                   situ_linear_beta,
+        float                   route_scale) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!out || !x || T == 0 || E == 0 || E % 32u != 0 || ff == 0 ||
+        ff % 32u != 0 || n_expert == 0 || n_expert > 256 || n_used == 0 ||
+        n_used > 16 || 2u * ff > 2304u ||
+        (expert_type != 20u && expert_type != 8u)) {
+        return 0;
+    }
+    const int q8_0 = expert_type == 8u;
+
+    @autoreleasepool {
+        const uint64_t xbytes = (uint64_t) T * E * sizeof(float);
+        id<MTLBuffer> xb = ds4_gpu_tensor_buffer(x);
+        id<MTLBuffer> ob = ds4_gpu_tensor_buffer(out);
+        if (!xb || !ob || ds4_gpu_tensor_bytes(x) < xbytes ||
+            ds4_gpu_tensor_bytes(out) < xbytes) {
+            fprintf(stderr, "ds4: Metal Inkling MoE received undersized buffers\n");
+            return 0;
+        }
+
+        const uint64_t router_bytes = (uint64_t) n_expert * E * sizeof(float);
+        const uint64_t bias_bytes = (uint64_t) n_expert * sizeof(float);
+        const uint64_t block_bytes = q8_0 ? 34u : 18u;
+        const uint64_t up_row_bytes = (uint64_t) (E / 32u) * block_bytes;
+        const uint64_t dn_row_bytes = (uint64_t) (ff / 32u) * block_bytes;
+        const uint64_t gate_up_bytes = (uint64_t) n_expert * 2u * ff * up_row_bytes;
+        const uint64_t down_bytes = (uint64_t) n_expert * E * dn_row_bytes;
+        if (router_offset > model_size || router_bytes > model_size - router_offset ||
+            bias_offset > model_size || bias_bytes > model_size - bias_offset ||
+            gate_up_offset > model_size || gate_up_bytes > model_size - gate_up_offset ||
+            down_offset > model_size || down_bytes > model_size - down_offset) {
+            fprintf(stderr, "ds4: Metal Inkling MoE weights are outside the mapped model\n");
+            return 0;
+        }
+        uint64_t roff = 0, boff = 0, uoff = 0, doff = 0;
+        id<MTLBuffer> rb = ds4_gpu_wrap_model_range(model_map, model_size,
+                                                    router_offset, router_bytes, &roff);
+        id<MTLBuffer> bb = ds4_gpu_wrap_model_range(model_map, model_size,
+                                                    bias_offset, bias_bytes, &boff);
+        id<MTLBuffer> ub = ds4_gpu_wrap_model_range(model_map, model_size,
+                                                    gate_up_offset, gate_up_bytes, &uoff);
+        id<MTLBuffer> db = ds4_gpu_wrap_model_range(model_map, model_size,
+                                                    down_offset, down_bytes, &doff);
+        if (!rb || !bb || !ub || !db) return 0;
+
+        const NSUInteger ids_bytes = (NSUInteger) T * n_used * sizeof(int32_t);
+        const NSUInteger weight_bytes = (NSUInteger) T * n_used * sizeof(float);
+        const NSUInteger part_bytes = (NSUInteger) T * n_used * E * sizeof(float);
+        id<MTLBuffer> ids = ds4_gpu_inkling2_moe_scratch(0, ids_bytes);
+        id<MTLBuffer> wts = ds4_gpu_inkling2_moe_scratch(1, weight_bytes);
+        id<MTLBuffer> part = ds4_gpu_inkling2_moe_scratch(2, part_bytes);
+        if (!ids || !wts || !part) {
+            fprintf(stderr, "ds4: Metal Inkling MoE scratch allocation failed\n");
+            return 0;
+        }
+
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+
+        ds4_gpu_inkling2_router_args rargs = {
+            .T = (int32_t) T,
+            .E = (int32_t) E,
+            .n_expert = (int32_t) n_expert,
+            .n_used = (int32_t) n_used,
+            .route_scale = route_scale,
+        };
+        id<MTLComputePipelineState> router_pipe =
+            ds4_gpu_get_pipeline("kernel_inkling2_router");
+        id<MTLComputePipelineState> expert_pipe =
+            ds4_gpu_get_pipeline("kernel_inkling2_moe_expert");
+        id<MTLComputePipelineState> combine_pipe =
+            ds4_gpu_get_pipeline("kernel_inkling2_moe_combine");
+        if (!router_pipe || !expert_pipe || !combine_pipe) return 0;
+
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:router_pipe];
+        [enc setBytes:&rargs length:sizeof(rargs) atIndex:0];
+        [enc setBuffer:xb offset:ds4_gpu_tensor_offset(x) atIndex:1];
+        [enc setBuffer:rb offset:(NSUInteger)roff atIndex:2];
+        [enc setBuffer:bb offset:(NSUInteger)boff atIndex:3];
+        [enc setBuffer:ids offset:0 atIndex:4];
+        [enc setBuffer:wts offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        ds4_gpu_inkling2_moe_args eargs = {
+            .n_used = (int32_t) n_used,
+            .E = (int32_t) E,
+            .ff = (int32_t) ff,
+            .q8_0 = q8_0,
+            .situ_beta = situ_beta,
+            .situ_linear_beta = situ_linear_beta,
+        };
+        enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:expert_pipe];
+        [enc setBytes:&eargs length:sizeof(eargs) atIndex:0];
+        [enc setBuffer:xb offset:ds4_gpu_tensor_offset(x) atIndex:1];
+        [enc setBuffer:ids offset:0 atIndex:2];
+        [enc setBuffer:wts offset:0 atIndex:3];
+        [enc setBuffer:ub offset:(NSUInteger)uoff atIndex:4];
+        [enc setBuffer:db offset:(NSUInteger)doff atIndex:5];
+        [enc setBuffer:part offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) T * n_used, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:combine_pipe];
+        [enc setBuffer:part offset:0 atIndex:0];
+        [enc setBuffer:ob offset:ds4_gpu_tensor_offset(out) atIndex:1];
+        [enc setBytes:&eargs.n_used length:sizeof(int32_t) atIndex:2];
+        [enc setBytes:&eargs.E length:sizeof(int32_t) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(E, T, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        if (!ds4_gpu_finish_command_buffer(cb, owned, "Inkling MoE")) return 0;
+    }
+
+    return 1;
+}
+
 int ds4_gpu_inkling2_control_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *cur,
@@ -23600,7 +23767,10 @@ int ds4_gpu_inkling2_attn_tensor(
         uint32_t                n_rel,
         uint32_t                extent,
         uint32_t                window,
-        uint32_t                full) {
+        uint32_t                full,
+        uint32_t                use_tau,
+        uint32_t                log_floor,
+        float                   log_alpha) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!out || !q || !k || !v || !r || !sink || T == 0 || n_head == 0 ||
         n_head_kv == 0 || n_head % n_head_kv != 0 || head_dim == 0 ||
@@ -23648,6 +23818,9 @@ int ds4_gpu_inkling2_attn_tensor(
             .extent = (int32_t)extent,
             .window = (int32_t)window,
             .full = (int32_t)(full != 0),
+            .use_tau = (int32_t)(use_tau != 0),
+            .log_floor = (int32_t)log_floor,
+            .log_alpha = log_alpha,
         };
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
@@ -23675,6 +23848,81 @@ int ds4_gpu_inkling2_attn_tensor(
     return 1;
 }
 
+int ds4_gpu_inkling2_gate_mul_tensor(
+        ds4_gpu_tensor       *attn,
+        const ds4_gpu_tensor *gate,
+        uint32_t                n) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!attn || !gate || n == 0) return 0;
+    @autoreleasepool {
+        const uint64_t bytes = (uint64_t) n * sizeof(float);
+        id<MTLBuffer> ab = ds4_gpu_tensor_buffer(attn);
+        id<MTLBuffer> gb = ds4_gpu_tensor_buffer(gate);
+        if (!ab || !gb || ds4_gpu_tensor_bytes(attn) < bytes ||
+            ds4_gpu_tensor_bytes(gate) < bytes) {
+            return 0;
+        }
+        ds4_gpu_inkling2_gate_args args = { .n = (int32_t) n };
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+        id<MTLComputePipelineState> pipeline =
+            ds4_gpu_get_pipeline("kernel_inkling2_gate_mul");
+        if (!pipeline) return 0;
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:ab offset:ds4_gpu_tensor_offset(attn) atIndex:1];
+        [enc setBuffer:gb offset:ds4_gpu_tensor_offset(gate) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(n, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        if (!ds4_gpu_finish_command_buffer(cb, owned, "Inkling gate")) return 0;
+    }
+    return 1;
+}
+
+int ds4_gpu_inkling2_steer_tensor(
+        ds4_gpu_tensor       *y,
+        const ds4_gpu_tensor *dirs,
+        uint32_t                T,
+        uint32_t                E,
+        uint32_t                rank) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!y || !dirs || T == 0 || E == 0 || rank == 0 || rank > 8) return 0;
+    @autoreleasepool {
+        const uint64_t ybytes = (uint64_t) T * E * sizeof(float);
+        const uint64_t dbytes = (uint64_t) rank * E * sizeof(float);
+        id<MTLBuffer> yb = ds4_gpu_tensor_buffer(y);
+        id<MTLBuffer> db = ds4_gpu_tensor_buffer(dirs);
+        if (!yb || !db || ds4_gpu_tensor_bytes(y) < ybytes ||
+            ds4_gpu_tensor_bytes(dirs) < dbytes) {
+            return 0;
+        }
+        ds4_gpu_inkling2_steer_args args = {
+            .T = (int32_t) T,
+            .E = (int32_t) E,
+            .rank = (int32_t) rank,
+        };
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+        id<MTLComputePipelineState> pipeline =
+            ds4_gpu_get_pipeline("kernel_inkling2_steer");
+        if (!pipeline) return 0;
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:yb offset:ds4_gpu_tensor_offset(y) atIndex:1];
+        [enc setBuffer:db offset:ds4_gpu_tensor_offset(dirs) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        if (!ds4_gpu_finish_command_buffer(cb, owned, "Inkling steer")) return 0;
+    }
+    return 1;
+}
+
 int ds4_gpu_inkling2_clip_tensor(
         ds4_gpu_tensor       *dst,
         const ds4_gpu_tensor *src,
@@ -23685,10 +23933,13 @@ int ds4_gpu_inkling2_clip_tensor(
         uint32_t                rows,
         uint32_t                n,
         uint32_t                n_heads,
-        float                   threshold) {
+        float                   threshold,
+        const ds4_gpu_tensor   *tau,
+        uint32_t                use_tau) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!dst || !src || rows == 0 || n == 0 || threshold <= 0.0f) return 0;
     if (has_scale && (n_heads == 0 || scale_offset > model_size)) return 0;
+    if (use_tau && (!tau || n_heads == 0)) return 0;
 
     @autoreleasepool {
         id<MTLBuffer> sbuf = ds4_gpu_tensor_buffer(src);
@@ -23713,11 +23964,17 @@ int ds4_gpu_inkling2_clip_tensor(
             if (!wbuf) return 0;
         }
 
+        id<MTLBuffer> taubuf = use_tau ? ds4_gpu_tensor_buffer(tau) : nil;
+        if (use_tau && (!taubuf || ds4_gpu_tensor_bytes(tau) < (uint64_t)rows / n_heads * sizeof(float))) {
+            fprintf(stderr, "ds4: Metal Inkling clip received an undersized tau buffer\n");
+            return 0;
+        }
         ds4_gpu_inkling2_clip_args args = {
             .rows = (int32_t)rows,
             .n = (int32_t)n,
             .n_heads = (int32_t)n_heads,
             .has_scale = (int32_t)(has_scale != 0),
+            .use_tau = (int32_t)(use_tau != 0),
             .threshold = threshold,
         };
         int owned = 0;
@@ -23736,6 +23993,9 @@ int ds4_gpu_inkling2_clip_tensor(
             [enc setBuffer:sbuf offset:ds4_gpu_tensor_offset(src) atIndex:2];
         }
         [enc setBuffer:dbuf offset:ds4_gpu_tensor_offset(dst) atIndex:3];
+        [enc setBuffer:(taubuf ? taubuf : sbuf)
+                offset:(taubuf ? ds4_gpu_tensor_offset(tau) : (NSUInteger)0)
+               atIndex:4];
         [enc dispatchThreads:MTLSizeMake(rows, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);

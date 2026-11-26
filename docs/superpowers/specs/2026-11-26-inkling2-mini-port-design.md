@@ -33,9 +33,9 @@ ds4 Metal supports MXFP4 (type 39) but not NVFP4, so the requested
 `UD-Q4_K_M` file cannot load.
 
 The first compatible high-quality pack is `ggml-org/Inkling-2-Mini-GGUF`
-**IQ4_NL** (17.6 GB): routed experts are IQ4_NL (type 20), dense tensors are
-Q8_0, and the Qwen GSQ expert path already reads IQ4_NL. The Q8_0 pack (27.8 GB)
-is also compatible but larger. `AtomicChat` AD-Q4_K has Q4_K gate/up but
+**IQ4_NL** (17.6 GB): most routed experts are IQ4_NL (type 20), dense tensors
+are Q8_0, and the last four physical layers (20..23) keep their experts in
+Q8_0. The Q8_0 pack (27.8 GB) is also compatible but larger. `AtomicChat` AD-Q4_K has Q4_K gate/up but
 Q5_0 down experts, which the routed-expert kernels do not read. NVFP4 support
 is a separate task, not a prerequisite for the text-first milestone.
 
@@ -127,8 +127,11 @@ expert matmuls. New kernels or variants:
   `kernel_inkling2_control`; verified all four controls (maxdiff 5e-5).
   The reference now RMS-normalizes the concatenated [cur; message], matching
   llama.cpp instead of normalizing each half separately;
-- SiTU MoE activation with per-expert scales;
-- final logit softcap (may already exist for GLM).
+- SiTU MoE activation — **done**: `kernel_inkling2_router`,
+  `kernel_inkling2_moe_expert` and `kernel_inkling2_moe_combine` handle both
+  IQ4_NL and Q8_0 experts (per-tensor type, mixed in this checkpoint);
+  verified against the CPU reference on an IQ4_NL layer (1e-5) and a Q8_0
+  layer (0.086 absolute, activation quantization aside);
 
 Semantics verified against llama.cpp by the reference forward (keep these in
 the Metal kernels):
@@ -200,13 +203,38 @@ Steering gate:
 - MMLU (or the repo's quality suites) no significant regression;
 - decode cost measured; attention-only projection should be small.
 
+## Progress 2026-11-26 (Metal graph and sessions)
+
+- `ds4_inkling2_graph.inc` runs the whole 48-visit text graph on Metal:
+  embedding/token norm, prelude, core passes with per-layer loop messages,
+  postlude, output depth mix, output norm and LM head. The bank/messages
+  layout mirrors the reference exactly; the decode path is stateless and
+  recomputes the prefix.
+- `DS4_INK_GPU_GRAPH=1` routes `ds4_inkling2_ref_logits` through the graph;
+  `DS4_INK_GRAPH_SUMMARY=1` prints the pre-softcap argmax, and
+  `DS4_INK_TRACE_LAYERS=1` writes per-visit debug rows.
+- Greedy parity on the gate prompts is retained: `Paris` (152717) and `,` (11)
+  at the top; top-5 token ids match the CPU reference on the France prompt,
+  with logits ~0.03-0.09 lower from accumulated float order and the Q8_0
+  expert activation-quantization difference.
+- `ds4_session_create`/`sync`/`eval` support Inkling as a stateless recompute
+  session (Metal graph, CPU reference fallback). `DS4_INK_SESSION=1` exercises
+  it from the CLI; rewind is a history truncation.
+- The MoE scratch buffers are now persistent: encoded-but-not-yet-committed
+  dispatch state must outlive the wrapper call.
+- The steering loader derived rank from a hard-coded rank-2 layer width, so a
+  rank-2 file was applied as rank 1. Rank is now `size / (n_phys * width)`;
+  the rank-2 artifact applies both directions. Steering still changes logits
+  without NaNs through both the reference and the Metal graph.
+
 ## Progress 2026-11-26
 
 - `inkling2_loop` shape, config validator, tensor binder and layout validation
   are in `ds4.c`.
 - The GPT-2/tiktoken vocabulary path maps Inkling's message/content markers;
   `--raw-prompt` tokenizes and reaches the graph guard.
-- `ggml-org` IQ4_NL (17.6 GB) validates: experts IQ4_NL, dense Q8_0.
+- `ggml-org` IQ4_NL (17.6 GB) validates: experts IQ4_NL on layers 0..19 and
+  Q8_0 on layers 20..23; dense tensors Q8_0.
 - The requested Unsloth Q4_K_M uses NVFP4 experts and is rejected by the
   Metal type check.
 - The text graph, KV/conv state and steering hook are still missing.

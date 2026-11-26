@@ -11422,6 +11422,9 @@ static float tensor_2d_value(const ds4_model *m, const ds4_tensor *t, uint64_t x
 }
 
 #include "ds4_quants.h"
+#ifndef DS4_NO_GPU
+#include "ds4_inkling2_graph.inc"
+#endif
 #include "ds4_inkling2_ref.inc"
 
 /* Locate one expert's 2D matrix inside a 3D GGUF expert tensor. */
@@ -77224,9 +77227,20 @@ static int ds4_session_tp_register(ds4_session *s) {
 int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     if (!out || !e || ctx_size <= 0) return 1;
     if (ds4_model_is_inkling2()) {
-        /* The loader and tensor map exist; the text graph is the next milestone. */
-        fprintf(stderr, "ds4: Inkling 2 Mini text graph is not implemented yet\n");
-        return 1;
+        /* Stateless recompute session: the token history is the state, so a
+         * rewind is just a truncation and every forward re-runs the graph. */
+        if (e->distributed.role != DS4_DISTRIBUTED_NONE) {
+            fprintf(stderr, "ds4: Inkling sessions require a single host\n");
+            return 1;
+        }
+        ds4_session *s = xcalloc(1, sizeof(*s));
+        s->engine = e;
+        s->ctx_size = ctx_size;
+        s->prefill_cap = (uint32_t)ctx_size;
+        s->logits = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->logits[0]));
+        s->sample_probs = xmalloc((size_t)DS4_N_VOCAB * sizeof(s->sample_probs[0]));
+        *out = s;
+        return 0;
     }
     if (e->backend == DS4_BACKEND_CPU) {
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
@@ -80136,6 +80150,39 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
                                      err,
                                      errlen);
     }
+    if (ds4_model_is_inkling2()) {
+        ds4_engine *e = s->engine;
+        if (!e) return 1;
+        for (int i = 0; i < prompt->len; i++) {
+            if (prompt->v[i] < 0 || prompt->v[i] >= (int)DS4_N_VOCAB) {
+                snprintf(err, errlen, "token id %d at position %d is outside the vocabulary",
+                         prompt->v[i], i);
+                return 1;
+            }
+        }
+        s->checkpoint.len = 0;
+        for (int i = 0; i < prompt->len; i++) token_vec_push(&s->checkpoint, prompt->v[i]);
+        uint32_t steer_rank = 0;
+        float *steer = inkling2_load_steer(&steer_rank);
+        int rc;
+        if (e->backend == DS4_BACKEND_METAL) {
+            rc = inkling2_gpu_forward(&e->model, &e->weights, s->checkpoint.v,
+                                      s->checkpoint.len, s->logits,
+                                      steer, steer_rank);
+        } else {
+            rc = inkling2_ref_forward(&e->model, &e->weights, s->checkpoint.v,
+                                      s->checkpoint.len, s->logits);
+        }
+        free(steer);
+        if (rc != 0) {
+            s->checkpoint_valid = false;
+            snprintf(err, errlen, "Inkling prefill failed");
+            return 1;
+        }
+        s->checkpoint_valid = true;
+        s->mtp_draft_valid = false;
+        return 0;
+    }
 #ifdef DS4_HAS_QWEN4_METAL
     if (ds4_session_is_qwen35(s)) {
         ds4_engine *e = s->engine;
@@ -82218,6 +82265,38 @@ static void ds4_session_prepare_support_draft(ds4_session *s,
 static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
                                      char *err, size_t errlen) {
     if (!s) return 1;
+    if (ds4_model_is_inkling2()) {
+        ds4_engine *e = s->engine;
+        if (!e) return 1;
+        if ((int)s->checkpoint.len + 1 >= s->ctx_size) {
+            if (errlen) snprintf(err, errlen, "context is full");
+            return 1;
+        }
+        token_vec_push(&s->checkpoint, token);
+        uint32_t steer_rank = 0;
+        float *steer = inkling2_load_steer(&steer_rank);
+        int rc;
+        if (e->backend == DS4_BACKEND_METAL) {
+            rc = inkling2_gpu_forward(&e->model, &e->weights, s->checkpoint.v,
+                                      s->checkpoint.len, s->logits,
+                                      steer, steer_rank);
+        } else {
+            rc = inkling2_ref_forward(&e->model, &e->weights, s->checkpoint.v,
+                                      s->checkpoint.len, s->logits);
+        }
+        free(steer);
+        if (rc != 0) {
+            s->checkpoint.len--;
+            s->checkpoint_valid = false;
+            if (errlen) snprintf(err, errlen, "Inkling decode failed at position %d",
+                                 s->checkpoint.len);
+            return 1;
+        }
+        s->checkpoint_valid = true;
+        s->mtp_draft_valid = false;
+        (void)probe_mtp;
+        return 0;
+    }
     if (s->distributed) {
         if (!s->checkpoint_valid) {
             if (errlen) snprintf(err, errlen, "distributed decode requires a valid checkpoint");

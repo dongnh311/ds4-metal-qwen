@@ -58,6 +58,7 @@ struct ds4_metal_args_inkling2_clip {
     int32_t n;
     int32_t n_heads;
     int32_t has_scale;
+    int32_t use_tau;
     float   threshold;
 };
 
@@ -66,6 +67,7 @@ kernel void kernel_inkling2_clip(
         device const float * src   [[buffer(1)]],
         device const float * scale [[buffer(2)]],
         device       float * dst   [[buffer(3)]],
+        device const float * tau   [[buffer(4)]],
         uint gid [[thread_position_in_grid]]) {
     if ((int) gid >= args.rows) return;
     const int n = args.n;
@@ -81,9 +83,12 @@ kernel void kernel_inkling2_clip(
     }
     const float norm = sqrt(ss);
     const float f = norm > args.threshold ? args.threshold / norm : 1.0f;
+    const float tf = args.use_tau
+                         ? tau[(args.n_heads > 0 ? (int) gid / args.n_heads : (int) gid)]
+                         : 1.0f;
     for (int i = 0; i < n; ++i) {
         const float v = args.has_scale ? x[i] * s[i] : x[i];
-        y[i] = v * f;
+        y[i] = v * f * tf;
     }
 }
 
@@ -103,6 +108,9 @@ struct ds4_metal_args_inkling2_attn {
     int32_t extent;
     int32_t window;
     int32_t full;
+    int32_t use_tau;
+    int32_t log_floor;
+    float   log_alpha;
 };
 
 kernel void kernel_inkling2_attn(
@@ -127,6 +135,10 @@ kernel void kernel_inkling2_attn(
     const int first = (args.full || t + 1 <= args.window)
                           ? 0 : t + 1 - args.window;
     const float inv_sqrt = 1.0f / sqrt((float) args.hd);
+    const float tau = (args.full && args.use_tau)
+                          ? 1.0f + args.log_alpha *
+                                   log(fmax(1.0f, (float)(t + 1) / (float) args.log_floor))
+                          : 1.0f;
 
     float mx = 0.0f; // the sink
     for (int j = first; j <= t; ++j) {
@@ -140,10 +152,9 @@ kernel void kernel_inkling2_attn(
             for (int rr = 0; rr < args.n_rel; ++rr) {
                 tb += bias[rr + (uint64_t) dist * args.n_rel] * rv[rr];
             }
-            score += tb - sk;
-        } else {
-            score -= sk;
+            score += tb;
         }
+        score = score * tau - sk;
         mx = max(mx, score);
     }
 
@@ -161,10 +172,9 @@ kernel void kernel_inkling2_attn(
             for (int rr = 0; rr < args.n_rel; ++rr) {
                 tb += bias[rr + (uint64_t) dist * args.n_rel] * rv[rr];
             }
-            score += tb - sk;
-        } else {
-            score -= sk;
+            score += tb;
         }
+        score = score * tau - sk;
         const float e = exp(score - mx);
         denom += e;
         device const float * vj = v + ((uint64_t) j * args.KV + kvh) * args.hd;
@@ -320,5 +330,274 @@ kernel void kernel_inkling2_control(
             af += forget[(uint64_t) e * R + r] * gate[r];
         }
         out[row + e] = (1.0f - tanh(af)) * cur[row + e] + tanh(ag) * msg[row + e];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IQ4_NL routed-expert MoE.
+//
+// Router: sigmoid(logit) + exp_probs_b, top-k by that score, weights are the
+// raw sigmoid probabilities renormalized over the selected set and scaled by
+// route_scale.  Experts: gate_up rows are [2*ff] (gate then up), SiTU on the
+// gate half, linear (beta-scaled tanh) on the up half, then the down matvec.
+// Blocks are 18 bytes / 32 values: f16 scale followed by 16 packed nibbles.
+
+static inline float inkling2_iq4_dot_device(device const char *row,
+                                            device const float *x,
+                                            uint32_t n) {
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < n / 32u; b++) {
+        device const uchar *p = (device const uchar *) (row + (uint64_t) b * 18u);
+        const float d = (float) as_type<half>(*(device const ushort *) p);
+        device const uchar *qs = p + 2u;
+        const uint32_t xb = b * 32u;
+        for (uint32_t j = 0; j < 16u; j++) {
+            acc += d * (float) ds4_metal_kvalues_iq4nl[qs[j] & 0x0fu] * x[xb + j];
+            acc += d * (float) ds4_metal_kvalues_iq4nl[qs[j] >> 4] * x[xb + 16u + j];
+        }
+    }
+    return acc;
+}
+
+static inline float inkling2_iq4_dot_tg(device const char *row,
+                                        threadgroup const float *x,
+                                        uint32_t n) {
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < n / 32u; b++) {
+        device const uchar *p = (device const uchar *) (row + (uint64_t) b * 18u);
+        const float d = (float) as_type<half>(*(device const ushort *) p);
+        device const uchar *qs = p + 2u;
+        const uint32_t xb = b * 32u;
+        for (uint32_t j = 0; j < 16u; j++) {
+            acc += d * (float) ds4_metal_kvalues_iq4nl[qs[j] & 0x0fu] * x[xb + j];
+            acc += d * (float) ds4_metal_kvalues_iq4nl[qs[j] >> 4] * x[xb + 16u + j];
+        }
+    }
+    return acc;
+}
+
+struct ds4_metal_args_inkling2_router {
+    int32_t T;
+    int32_t E;
+    int32_t n_expert;
+    int32_t n_used;
+    float   route_scale;
+};
+
+kernel void kernel_inkling2_router(
+        constant ds4_metal_args_inkling2_router & args,
+        device const float * x      [[buffer(1)]],
+        device const float * router [[buffer(2)]],
+        device const float * bias   [[buffer(3)]],
+        device       int   * ids    [[buffer(4)]],
+        device       float * weights[[buffer(5)]],
+        uint tgpig [[threadgroup_position_in_grid]],
+        ushort ti  [[thread_index_in_threadgroup]]) {
+    threadgroup float probs[256];
+    threadgroup float scores[256];
+
+    const int t = (int) tgpig;
+    device const float *xr = x + (uint64_t) t * args.E;
+    if (ti < args.n_expert) {
+        device const float *wr = router + (uint64_t) ti * args.E;
+        float acc = 0.0f;
+        for (int i = 0; i < args.E; i++) acc += wr[i] * xr[i];
+        const float p = 1.0f / (1.0f + exp(-acc));
+        probs[ti] = p;
+        scores[ti] = p + bias[ti];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (ti == 0) {
+        int sel[16];
+        for (int k = 0; k < args.n_used; k++) {
+            int best = -1;
+            float bestv = -1e30f;
+            for (int e = 0; e < args.n_expert; e++) {
+                bool used = false;
+                for (int j = 0; j < k; j++) {
+                    if (sel[j] == e) { used = true; break; }
+                }
+                if (!used && scores[e] > bestv) { bestv = scores[e]; best = e; }
+            }
+            sel[k] = best;
+        }
+        float sum = 1e-20f;
+        for (int k = 0; k < args.n_used; k++) sum += probs[sel[k]];
+        for (int k = 0; k < args.n_used; k++) {
+            ids[(uint64_t) t * args.n_used + k] = sel[k];
+            weights[(uint64_t) t * args.n_used + k] =
+                probs[sel[k]] / sum * args.route_scale;
+        }
+    }
+}
+
+struct ds4_metal_args_inkling2_moe_expert {
+    int32_t n_used;
+    int32_t E;
+    int32_t ff;
+    int32_t q8_0;
+    float   situ_beta;
+    float   situ_linear_beta;
+};
+
+// Q8_0: 34-byte blocks, f16 scale then 32 signed bytes.
+static inline float inkling2_q8_dot_device(device const char *row,
+                                           device const float *x,
+                                           uint32_t n) {
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < n / 32u; b++) {
+        device const char *p = row + (uint64_t) b * 34u;
+        const float d = (float) as_type<half>(*(device const ushort *) p);
+        device const signed char *q = (device const signed char *) (p + 2u);
+        const uint32_t xb = b * 32u;
+        for (uint32_t j = 0; j < 32u; j++) {
+            acc += d * (float) q[j] * x[xb + j];
+        }
+    }
+    return acc;
+}
+
+static inline float inkling2_q8_dot_tg(device const char *row,
+                                       threadgroup const float *x,
+                                       uint32_t n) {
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < n / 32u; b++) {
+        device const char *p = row + (uint64_t) b * 34u;
+        const float d = (float) as_type<half>(*(device const ushort *) p);
+        device const signed char *q = (device const signed char *) (p + 2u);
+        const uint32_t xb = b * 32u;
+        for (uint32_t j = 0; j < 32u; j++) {
+            acc += d * (float) q[j] * x[xb + j];
+        }
+    }
+    return acc;
+}
+
+kernel void kernel_inkling2_moe_expert(
+        constant ds4_metal_args_inkling2_moe_expert & args,
+        device const float * x        [[buffer(1)]],
+        device const int   * ids      [[buffer(2)]],
+        device const float * weights  [[buffer(3)]],
+        device const char  * gate_up  [[buffer(4)]],
+        device const char  * down     [[buffer(5)]],
+        device       float * part     [[buffer(6)]],
+        uint tgpig [[threadgroup_position_in_grid]],
+        ushort ti  [[thread_index_in_threadgroup]],
+        ushort ntg [[threads_per_threadgroup]]) {
+    threadgroup float gu[2304];
+
+    const int t = (int) (tgpig / (uint) args.n_used);
+    const int k = (int) (tgpig % (uint) args.n_used);
+    const int e = ids[(uint64_t) t * args.n_used + k];
+    const float w = weights[(uint64_t) t * args.n_used + k];
+    const uint32_t E = (uint32_t) args.E;
+    const uint32_t ff = (uint32_t) args.ff;
+    const uint32_t up_rows = 2u * ff;
+
+    const uint64_t block_bytes = args.q8_0 ? 34u : 18u;
+    const uint64_t up_row_bytes = (uint64_t) (E / 32u) * block_bytes;
+    const uint64_t dn_row_bytes = (uint64_t) (ff / 32u) * block_bytes;
+    device const char *up = gate_up + (uint64_t) e * up_rows * up_row_bytes;
+    device const char *dn = down + (uint64_t) e * E * dn_row_bytes;
+    device const float *xr = x + (uint64_t) t * E;
+
+    for (uint32_t o = ti; o < up_rows; o += ntg) {
+        gu[o] = args.q8_0
+                    ? inkling2_q8_dot_device(up + (uint64_t) o * up_row_bytes, xr, E)
+                    : inkling2_iq4_dot_device(up + (uint64_t) o * up_row_bytes, xr, E);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint32_t i = ti; i < ff; i += ntg) {
+        const float g = gu[i];
+        const float u = gu[ff + i];
+        const float ga = args.situ_beta * tanh(g / args.situ_beta) *
+                         (1.0f / (1.0f + exp(-g)));
+        const float ua = args.situ_linear_beta > 0.0f
+                             ? args.situ_linear_beta * tanh(u / args.situ_linear_beta)
+                             : u;
+        gu[i] = ga * ua;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float *dst = part + (uint64_t) t * args.n_used * E + (uint64_t) k * E;
+    for (uint32_t o = ti; o < E; o += ntg) {
+        dst[o] = w * (args.q8_0
+                          ? inkling2_q8_dot_tg(dn + (uint64_t) o * dn_row_bytes, gu, ff)
+                          : inkling2_iq4_dot_tg(dn + (uint64_t) o * dn_row_bytes, gu, ff));
+    }
+}
+
+kernel void kernel_inkling2_moe_combine(
+        device const float * part [[buffer(0)]],
+        device       float * out  [[buffer(1)]],
+        constant int32_t   & n_used [[buffer(2)]],
+        constant int32_t   & E      [[buffer(3)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const int e = (int) gid.x;
+    const int t = (int) gid.y;
+    if (e >= E) return;
+    float acc = 0.0f;
+    for (int k = 0; k < n_used; k++) {
+        acc += part[((uint64_t) t * n_used + k) * E + e];
+    }
+    out[(uint64_t) t * E + e] = acc;
+}
+
+// Sigmoid gate: attn[i] *= sigmoid(gate[i]).
+struct ds4_metal_args_inkling2_gate {
+    int32_t n;
+};
+
+kernel void kernel_inkling2_gate_mul(
+        constant ds4_metal_args_inkling2_gate & args,
+        device       float * attn [[buffer(1)]],
+        device const float * gate [[buffer(2)]],
+        uint gid [[thread_position_in_grid]]) {
+    if ((int) gid >= args.n) return;
+    attn[gid] *= 1.0f / (1.0f + exp(-gate[gid]));
+}
+
+// Runtime refusal steering on the attention output:
+//   y -= sum_r dirs[r] * (dirs[r] . y)
+// One threadgroup per token; rank <= 8.
+struct ds4_metal_args_inkling2_steer {
+    int32_t T;
+    int32_t E;
+    int32_t rank;
+};
+
+kernel void kernel_inkling2_steer(
+        constant ds4_metal_args_inkling2_steer & args,
+        device       float * y    [[buffer(1)]],
+        device const float * dirs [[buffer(2)]],
+        uint tgpig [[threadgroup_position_in_grid]],
+        ushort ti  [[thread_index_in_threadgroup]],
+        ushort ntg [[threads_per_threadgroup]]) {
+    threadgroup float red[256];
+    threadgroup float dots[8];
+    const int E = args.E;
+    device float *row = y + (uint64_t) tgpig * E;
+
+    for (int r = 0; r < args.rank; r++) {
+        device const float *v = dirs + (uint64_t) r * E;
+        float ss = 0.0f;
+        for (int i = ti; i < E; i += ntg) ss += v[i] * row[i];
+        red[ti] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int stride = ntg / 2; stride > 0; stride >>= 1) {
+            if (ti < stride) red[ti] += red[ti + stride];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (ti == 0) dots[r] = red[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int i = ti; i < E; i += ntg) {
+        float v = row[i];
+        for (int r = 0; r < args.rank; r++) {
+            v -= dots[r] * dirs[(uint64_t) r * E + i];
+        }
+        row[i] = v;
     }
 }

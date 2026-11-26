@@ -27591,6 +27591,9 @@ extern "C" int ds4_gpu_inkling2_clip_tensor(...) { return 0; }
 extern "C" int ds4_gpu_inkling2_attn_tensor(...) { return 0; }
 extern "C" int ds4_gpu_inkling2_mix_tensor(...) { return 0; }
 extern "C" int ds4_gpu_inkling2_control_tensor(...) { return 0; }
+extern "C" int ds4_gpu_inkling2_moe_tensor(...) { return 0; }
+extern "C" int ds4_gpu_inkling2_gate_mul_tensor(...) { return 0; }
+extern "C" int ds4_gpu_inkling2_steer_tensor(...) { return 0; }
 
 /* ===== GLM 5.2 stubs (to be implemented; fail loudly) ===== */
 #pragma GCC diagnostic push

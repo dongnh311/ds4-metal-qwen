@@ -1187,10 +1187,80 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
     return 0;
 }
 
+static int run_inkling2_session(ds4_engine *engine, const cli_config *cfg) {
+    ds4_session *session = NULL;
+    ds4_tokens prompt = {0};
+    float *logits = NULL;
+    int rc = 1;
+    if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
+        fprintf(stderr, "ds4: Inkling session create failed\n");
+        return 1;
+    }
+    ds4_tokenize_rendered_chat(engine, cfg->gen.prompt ? cfg->gen.prompt : "", &prompt);
+    char err[256] = "";
+    if (ds4_session_sync(session, &prompt, err, sizeof(err)) != 0) {
+        fprintf(stderr, "ds4: %s\n", err[0] ? err : "Inkling session sync failed");
+        goto done;
+    }
+    const int n_predict = cfg->gen.n_predict > 0 ? cfg->gen.n_predict : 16;
+    const int eos = ds4_engine_eos_token(engine);
+    const int n_vocab = ds4_engine_vocab_valid_size(engine);
+    const int n_vocab_padded = ds4_engine_vocab_size(engine);
+    printf("\n");
+    fflush(stdout);
+    logits = malloc((size_t)n_vocab_padded * sizeof(logits[0]));
+    if (!logits) goto done;
+    for (int step = 0; step < n_predict; step++) {
+        const int best = ds4_session_argmax(session);
+        if (best < 0) {
+            fprintf(stderr, "ds4: Inkling session argmax failed\n");
+            goto done;
+        }
+        if (step == 0 && getenv("DS4_INKLING2_DEBUG") &&
+            ds4_session_copy_logits(session, logits, n_vocab_padded) == n_vocab_padded) {
+            int printed[5];
+            for (int k = 0; k < 5; k++) {
+                int bi = -1;
+                for (int i = 0; i < n_vocab; i++) {
+                    bool skip = false;
+                    for (int j = 0; j < k; j++) if (printed[j] == (int)i) skip = true;
+                    if (skip) continue;
+                    if (bi < 0 || logits[i] > logits[bi]) bi = (int)i;
+                }
+                printed[k] = bi;
+                fprintf(stderr, "ds4: top%d id=%d logit=%.4f\n", k, bi, logits[bi]);
+            }
+        }
+        size_t len = 0;
+        char *text = ds4_token_text(engine, best, &len);
+        if (text && len) fwrite(text, 1, len, stdout);
+        free(text);
+        fflush(stdout);
+        if (best == eos) break;
+        if (ds4_session_eval(session, best, err, sizeof(err)) != 0) {
+            fprintf(stderr, "ds4: %s\n", err[0] ? err : "Inkling session eval failed");
+            goto done;
+        }
+    }
+    printf("\n");
+    rc = 0;
+done:
+    free(logits);
+    ds4_tokens_free(&prompt);
+    ds4_session_free(session);
+    return rc;
+}
+
 static int run_inkling2_ref(ds4_engine *engine, const cli_config *cfg) {
     ds4_tokens prompt = {0};
     if (cfg->gen.inkling2_steer_path) {
         setenv("DS4_INK_STEER", cfg->gen.inkling2_steer_path, 1);
+    }
+    {
+        const char *session_env = getenv("DS4_INK_SESSION");
+        if (session_env && session_env[0] && session_env[0] != '0') {
+            return run_inkling2_session(engine, cfg);
+        }
     }
     ds4_tokenize_rendered_chat(engine, cfg->gen.prompt ? cfg->gen.prompt : "", &prompt);
     const int n_predict = cfg->gen.n_predict > 0 ? cfg->gen.n_predict : 16;

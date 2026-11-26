@@ -1223,6 +1223,38 @@ int ds4_gpu_dsv41_norm_bf16(
 #endif
 
 typedef struct {
+    int32_t n_used;
+    int32_t E;
+    int32_t ff;
+    int32_t q8_0;
+    float   situ_beta;
+    float   situ_linear_beta;
+} ds4_gpu_inkling2_moe_args;
+
+/* IQ4_NL routed-expert MoE.  x is [T][E] post-FFN-norm, router [n_expert][E]
+ * f32, bias [n_expert] f32, gate_up [n_expert][2*ff][E] IQ4_NL, down
+ * [n_expert][E][ff] IQ4_NL.  out [T][E] f32; the router weights are the
+ * renormalized sigmoid probabilities times route_scale. */
+int ds4_gpu_inkling2_moe_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *x,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                router_offset,
+        uint64_t                bias_offset,
+        uint64_t                gate_up_offset,
+        uint64_t                down_offset,
+        uint32_t                T,
+        uint32_t                E,
+        uint32_t                n_expert,
+        uint32_t                n_used,
+        uint32_t                ff,
+        uint32_t                expert_type,
+        float                   situ_beta,
+        float                   situ_linear_beta,
+        float                   route_scale);
+
+typedef struct {
     int32_t E;
     int32_t rank;
     float   eps;
@@ -1276,6 +1308,9 @@ typedef struct {
     int32_t extent;
     int32_t window;
     int32_t full;
+    int32_t use_tau;
+    int32_t log_floor;
+    float   log_alpha;
 } ds4_gpu_inkling2_attn_args;
 
 /* Relative-position bias attention with a zero-value sink.  q is
@@ -1298,13 +1333,41 @@ int ds4_gpu_inkling2_attn_tensor(
         uint32_t                n_rel,
         uint32_t                extent,
         uint32_t                window,
-        uint32_t                full);
+        uint32_t                full,
+        uint32_t                use_tau,
+        uint32_t                log_floor,
+        float                   log_alpha);
+
+typedef struct {
+    int32_t n;
+} ds4_gpu_inkling2_gate_args;
+
+/* In-place sigmoid gate: attn[i] *= sigmoid(gate[i]). */
+int ds4_gpu_inkling2_gate_mul_tensor(
+        ds4_gpu_tensor       *attn,
+        const ds4_gpu_tensor *gate,
+        uint32_t                n);
+
+typedef struct {
+    int32_t T;
+    int32_t E;
+    int32_t rank;
+} ds4_gpu_inkling2_steer_args;
+
+/* Runtime refusal steering: y -= sum_r dirs[r] * (dirs[r] . y), per token. */
+int ds4_gpu_inkling2_steer_tensor(
+        ds4_gpu_tensor       *y,
+        const ds4_gpu_tensor *dirs,
+        uint32_t                T,
+        uint32_t                E,
+        uint32_t                rank);
 
 typedef struct {
     int32_t rows;
     int32_t n;
     int32_t n_heads;
     int32_t has_scale;
+    int32_t use_tau;
     float   threshold;
 } ds4_gpu_inkling2_clip_args;
 
@@ -1321,7 +1384,9 @@ int ds4_gpu_inkling2_clip_tensor(
         uint32_t                rows,
         uint32_t                n,
         uint32_t                n_heads,
-        float                   threshold);
+        float                   threshold,
+        const ds4_gpu_tensor   *tau,
+        uint32_t                use_tau);
 
 typedef struct {
     int32_t T;
