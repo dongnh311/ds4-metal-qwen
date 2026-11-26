@@ -471,3 +471,53 @@ logits and greedy-token gates pass.
   (Qwen3.8 `refusal-4-44.f32`) must keep loading byte-identically.
 - **Scope**: vision, MTP/DSpark and 1M context are separate milestones; a
   text-only port is already a multi-week change.
+
+## Status update: decode parity and >40 tok/s (2026-11-26, later)
+
+The text-only decode path now beats the llama.cpp reference on the same
+IQ4_NL checkpoint and M5 Pro:
+
+| measurement | ds4 | llama.cpp |
+| --- | --- | --- |
+| 5-token prompt, 129 greedy tokens | **40.0-40.2 tok/s** (24.9-25.0 ms/token) | 38.0 tok/s |
+| 4K-token prompt, 33 greedy tokens | **35.28 tok/s** | 33.2 tok/s |
+| 4K prompt processing | ~80 tok/s | ~390 tok/s |
+
+Decode work after the first parity pass (commits `91d3d66b`, `c32e6e71`):
+
+- one dispatch for the Q/kc/r clips plus the V head RMS norm; the same
+  kernel writes the KV cache and the K/V history rings;
+- depth mix gathers the <=4 residual banks and the current row directly
+  (no staging blits); non-full layers feed K/V from the shared Q norm row;
+- residual adds folded into both short-conv epilogues; the FFN conv also
+  writes the attention/FFN history rings, so all six ring stores are gone;
+- K/V short-conv pair in one 3D dispatch; coalesced control apply;
+  split-rank control gate whose RMS reduction overlaps the rank dots;
+  two-warp router score dots; router top-k folded into the Q8 activation
+  copy;
+- GPU stage sum 35.2 -> 22.7 ms, encode 1.75 -> ~1.2 ms.
+
+Gate prompts, chunk 256/2048 parity, rank-2 steering, payload roundtrip
+(maxdiff 0) and sync replay all pass.
+
+### DSpark speculative decoding
+
+The checkpoint's drafter is a DSpark block drafter, not a chained MTP head:
+
+- `dspark-Inkling-2-Mini-Q8_0.gguf` (481 MiB): 3 dense layers, block_size 8,
+  `target_layers = [5, 23, 41, 48]`, markov head rank 256, mask embeddings,
+  `has_markov_context = true`.  The target's token embeddings and LM head
+  are borrowed; the drafter's projections are Q8_0 and the Markov head BF16.
+- llama.cpp PR #32218 is the reference implementation
+  (`src/models/dflash.cpp`, `src/models/dspark.cpp`).
+- Reference measurement here: 33.1 -> 39.6 tok/s (1.2x), mean accepted
+  length 2.96, per-position acceptance `(0.70, 0.48, 0.30, 0.26, 0.22)`
+  at `n_max=5`.
+
+It is **not a win for ds4 yet**: a 5-row verify batch costs ~35 ms fixed +
+~17 ms/row in the current T>1 graph (~120 ms) against the ~71 ms of the
+~3 tokens it replaces.  llama.cpp's verify is cheap because its batched
+prefill runs at ~390 tok/s (2.6 ms/token).  Prerequisite for MTP/DSpark:
+optimize the T>1 graph (grouped MoE GEMM, fewer per-visit dispatches) until
+an extra verify row costs <=5 ms; then port the drafter and the Markov
+chain on top of the existing chunked-prefill/verify path.
