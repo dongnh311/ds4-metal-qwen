@@ -5102,6 +5102,7 @@ static NSString *ds4_gpu_full_source(void) {
         @[@"DS4_METAL_QWEN4_SOURCE",      @"metal/qwen4.metal"],
         @[@"DS4_METAL_QWEN35_SOURCE",     @"metal/qwen35.metal"],
         @[@"DS4_METAL_QWEN4_VISION_SOURCE", @"metal/qwen4_vision.metal"],
+        @[@"DS4_METAL_INKLING2_SOURCE",   @"metal/inkling2.metal"],
     ];
 
     NSString *exe_dir = ds4_gpu_exe_dir();
@@ -23435,6 +23436,85 @@ static int ds4_gpu_rms_norm_weight_rows_impl(
         ds4_gpu_end_compute_encoder(cb, enc);
 
         if (!ds4_gpu_finish_command_buffer(cb, owned, "weighted RMS norm")) return 0;
+    }
+
+    return 1;
+}
+
+int ds4_gpu_inkling2_conv_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *x,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        const ds4_gpu_tensor *dynamic,
+        uint32_t                T,
+        uint32_t                C,
+        uint32_t                n_conv,
+        uint32_t                n_heads,
+        uint32_t                use_dynamic,
+        float                   scale) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!out || !x || T == 0 || C == 0 || n_conv == 0) return 0;
+    if (use_dynamic && (!dynamic || n_heads == 0 || C % n_heads != 0)) return 0;
+
+    @autoreleasepool {
+        id<MTLBuffer> xbuf = ds4_gpu_tensor_buffer(x);
+        id<MTLBuffer> obuf = ds4_gpu_tensor_buffer(out);
+        id<MTLBuffer> dbuf = use_dynamic ? ds4_gpu_tensor_buffer(dynamic) : nil;
+        const uint64_t act_bytes = (uint64_t)T * C * sizeof(float);
+        const uint64_t dyn_bytes = (uint64_t)T * n_conv * n_heads * sizeof(float);
+        if (!xbuf || !obuf ||
+            ds4_gpu_tensor_bytes(x) < act_bytes ||
+            ds4_gpu_tensor_bytes(out) < act_bytes ||
+            (use_dynamic && (!dbuf || ds4_gpu_tensor_bytes(dynamic) < dyn_bytes))) {
+            fprintf(stderr, "ds4: Metal Inkling conv received undersized buffers\n");
+            return 0;
+        }
+        const uint64_t wbytes = (uint64_t)C * n_conv * sizeof(float);
+        if (weight_offset > model_size || wbytes > model_size - weight_offset) {
+            fprintf(stderr, "ds4: Metal Inkling conv weight range is outside the mapped model\n");
+            return 0;
+        }
+
+        uint64_t inner_offset = 0;
+        id<MTLBuffer> wbuf = ds4_gpu_wrap_model_range(model_map,
+                                                       model_size,
+                                                       weight_offset,
+                                                       wbytes,
+                                                       &inner_offset);
+        if (!wbuf) return 0;
+
+        ds4_gpu_inkling2_conv_args args = {
+            .T = (int32_t)T,
+            .C = (int32_t)C,
+            .n_conv = (int32_t)n_conv,
+            .n_heads = (int32_t)n_heads,
+            .use_dynamic = (int32_t)(use_dynamic != 0),
+            .scale = scale,
+        };
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+
+        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline("kernel_inkling2_conv");
+        if (!pipeline) return 0;
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:1];
+        [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:2];
+        if (use_dynamic) {
+            [enc setBuffer:dbuf offset:ds4_gpu_tensor_offset(dynamic) atIndex:3];
+        } else {
+            [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:3];
+        }
+        [enc setBuffer:obuf offset:ds4_gpu_tensor_offset(out) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(C, T, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        if (!ds4_gpu_finish_command_buffer(cb, owned, "Inkling shortconv")) return 0;
     }
 
     return 1;

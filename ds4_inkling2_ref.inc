@@ -419,6 +419,44 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
                  DS4_N_SCONV, full);
 
 
+    if (dump && getenv("DS4_INK_GPU_TEST")) {
+        const uint64_t act_bytes = (uint64_t)T * kv_dim * sizeof(float);
+        ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc(act_bytes);
+        ds4_gpu_tensor *go = ds4_gpu_tensor_alloc(act_bytes);
+        ds4_gpu_tensor *gd = NULL;
+        if (full) {
+            gd = ds4_gpu_tensor_alloc((uint64_t)T * DS4_N_SCONV * KV * sizeof(float));
+        }
+        if (!gx || !go || (full && !gd)) {
+            fprintf(stderr, "inkgpu conv: buffer allocation failed\n");
+        } else {
+            ds4_gpu_tensor_write(gx, 0, c->k, act_bytes);
+            if (full) {
+                ds4_gpu_tensor_write(gd, 0, kdyn,
+                                     (uint64_t)T * DS4_N_SCONV * KV * sizeof(float));
+            }
+            const float gscale = full ? 1.0f / sqrtf((float)(2 * DS4_N_SCONV + 1))
+                                      : 1.0f / sqrtf((float)(DS4_N_SCONV + 1));
+            const int ok = ds4_gpu_inkling2_conv_tensor(
+                    go, gx, m->map, m->size, l->ink.attn_k_conv->abs_offset,
+                    gd, T, kv_dim, DS4_N_SCONV, KV, full ? 1u : 0u, gscale);
+            float *gpu_kc = xmalloc((size_t)act_bytes);
+            double maxdiff = 0.0;
+            if (ok && ds4_gpu_tensor_read(go, 0, gpu_kc, act_bytes) != 0) {
+                for (uint32_t i = 0; i < T * kv_dim; i++) {
+                    const double d = fabs((double)gpu_kc[i] - kc[i]);
+                    if (d > maxdiff) maxdiff = d;
+                }
+            }
+            fprintf(stderr, "inkgpu conv phys %u ok %d maxdiff %.6f\n",
+                    phys, ok, maxdiff);
+            free(gpu_kc);
+        }
+        ds4_gpu_tensor_free(gd);
+        ds4_gpu_tensor_free(go);
+        ds4_gpu_tensor_free(gx);
+    }
+
     /* Q/K/V/R clips and full-attention log scaling. */
     for (uint32_t t = 0; t < T; t++) {
         const float tau = full ? ink_ref_log_tau(t) : 1.0f;
@@ -506,6 +544,31 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
     ink_ref_conv(attn_conv, attn_out, l->ink.attn_post_conv, m, T, E, NULL, 0,
                  DS4_N_SCONV, false);
     if (dump) ink_ref_dump6("attn_post", attn_conv + (uint64_t)(T - 1) * E, E);
+    if (dump && getenv("DS4_INK_GPU_TEST")) {
+        const uint64_t act_bytes = (uint64_t)T * E * sizeof(float);
+        ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc(act_bytes);
+        ds4_gpu_tensor *go = ds4_gpu_tensor_alloc(act_bytes);
+        if (gx && go) {
+            ds4_gpu_tensor_write(gx, 0, attn_out, act_bytes);
+            const int ok = ds4_gpu_inkling2_conv_tensor(
+                    go, gx, m->map, m->size, l->ink.attn_post_conv->abs_offset,
+                    NULL, T, E, DS4_N_SCONV, 0, 0,
+                    1.0f / sqrtf((float)(DS4_N_SCONV + 1)));
+            float *gpu_c = xmalloc((size_t)act_bytes);
+            double maxdiff = 0.0;
+            if (ok && ds4_gpu_tensor_read(go, 0, gpu_c, act_bytes) != 0) {
+                for (uint32_t i = 0; i < T * E; i++) {
+                    const double d = fabs((double)gpu_c[i] - attn_conv[i]);
+                    if (d > maxdiff) maxdiff = d;
+                }
+            }
+            fprintf(stderr, "inkgpu attn_post phys %u ok %d maxdiff %.6f\n",
+                    phys, ok, maxdiff);
+            free(gpu_c);
+        }
+        ds4_gpu_tensor_free(go);
+        ds4_gpu_tensor_free(gx);
+    }
 
     const bool block_start = (phys % DS4_N_ATTN_RES_BLOCK) == 0;
     if (block_start) {

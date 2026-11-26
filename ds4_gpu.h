@@ -1222,6 +1222,32 @@ int ds4_gpu_dsv41_norm_bf16(
         float                   eps);
 #endif
 
+typedef struct {
+    int32_t T;
+    int32_t C;
+    int32_t n_conv;
+    int32_t n_heads;
+    int32_t use_dynamic;
+    float   scale;
+} ds4_gpu_inkling2_conv_args;
+
+/* Causal short convolution with optional input-dependent taps.  `w` is an
+ * [C][n_conv] f32 matrix in the mapped model; `dyn` is [T][n_heads][n_conv].
+ * Prefill semantics: history before t=0 is zero. */
+int ds4_gpu_inkling2_conv_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *x,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        const ds4_gpu_tensor *dynamic,
+        uint32_t                T,
+        uint32_t                C,
+        uint32_t                n_conv,
+        uint32_t                n_heads,
+        uint32_t                use_dynamic,
+        float                   scale);
+
 int ds4_gpu_rms_norm_weight_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *x,

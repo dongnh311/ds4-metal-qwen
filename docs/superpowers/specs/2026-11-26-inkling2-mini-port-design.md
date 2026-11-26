@@ -112,7 +112,10 @@ expert matmuls. New kernels or variants:
 - L2 clip with optional per-channel scale (`qk_clip`, `relative_clip`);
 - relative-position bias projection/gather (`attn_rel`, `attn_rel_bias`);
 - attention sink logits;
-- causal shortconv (static + input-dependent taps);
+- causal shortconv (static + input-dependent taps) — **done**:
+  `metal/inkling2.metal` + `ds4_gpu_inkling2_conv_tensor`; verified against
+  the CPU reference on a static 2304-channel post-conv and the dynamic
+  1024-channel K conv (maxdiff 0.0);
 - depth mix (concat block bank + RMS + query attention);
 - loop control (concat RMS + rank-64 down/gain/forget);
 - SiTU MoE activation with per-expert scales;
@@ -229,8 +232,11 @@ Steering gate:
 - The reference expert GEMVs and the relative-bias table are now parallel /
   bounded to the real distances: a 15-token forward dropped from ~12.5 s to
   ~3.1 s on the M5 Pro (greedy decode ~0.6 s/token, scalar CPU).
-- The Metal text graph and 48-visit KV/conv session state are still missing;
-  prefill recomputes the whole sequence per token until then.
+- First Metal slice landed: the shortconv kernel is dispatched from the
+  reference with `DS4_INK_GPU_TEST=1` and matches the scalar path exactly.
+  The remaining Metal kernels (clip+scale, relative-bias attention with sink,
+  depth mix, loop control, SiTU MoE) and the 48-visit session state are still
+  missing; prefill recomputes the whole sequence per token until then.
 
 ## Phases and gates
 
