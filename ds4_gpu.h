@@ -1463,6 +1463,9 @@ typedef struct {
     float   q_threshold;
     float   r_threshold;
     float   eps;
+    int32_t kv_dim;
+    int32_t kv_slot;
+    int32_t hist_slot;
 } ds4_gpu_inkling2_pre_attn_args;
 
 /* Fused decode pre-attention: Q/kc/r clips plus the V per-head RMS norm. */
@@ -1471,6 +1474,12 @@ int ds4_gpu_inkling2_pre_attn_tensor(
         ds4_gpu_tensor       *kc,
         ds4_gpu_tensor       *r,
         ds4_gpu_tensor       *vc,
+        const ds4_gpu_tensor *kraw,
+        const ds4_gpu_tensor *vraw,
+        ds4_gpu_tensor       *kcache,
+        ds4_gpu_tensor       *vcache,
+        ds4_gpu_tensor       *khist,
+        ds4_gpu_tensor       *vhist,
         const void             *model_map,
         uint64_t                model_size,
         uint64_t                q_scale_offset,
@@ -1485,6 +1494,9 @@ int ds4_gpu_inkling2_pre_attn_tensor(
         uint32_t                r_heads,
         uint32_t                v_rows,
         uint32_t                v_n,
+        uint32_t                kv_dim,
+        uint32_t                kv_slot,
+        uint32_t                hist_slot,
         float                   q_threshold,
         float                   r_threshold,
         float                   eps);
@@ -1590,6 +1602,43 @@ int ds4_gpu_inkling2_conv_tensor(
         uint32_t                use_hist,
         float                   scale,
         const ds4_gpu_tensor   *residual);
+
+/* Decode FFN post-conv + residual add + attention/FFN history ring stores. */
+int ds4_gpu_inkling2_conv_ffn_tensor(
+        ds4_gpu_tensor       *x,
+        const ds4_gpu_tensor *src,
+        const ds4_gpu_tensor *hist,
+        const ds4_gpu_tensor *asrc,
+        ds4_gpu_tensor       *adst,
+        ds4_gpu_tensor       *fdst,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint32_t                C,
+        uint32_t                n_conv,
+        uint32_t                pos,
+        float                   scale);
+
+/* Decode K/V pair of one-token short convolutions (same args for both). */
+int ds4_gpu_inkling2_conv_pair_tensor(
+        ds4_gpu_tensor       *out0,
+        const ds4_gpu_tensor *x0,
+        const ds4_gpu_tensor *dyn0,
+        const ds4_gpu_tensor *hist0,
+        ds4_gpu_tensor       *out1,
+        const ds4_gpu_tensor *x1,
+        const ds4_gpu_tensor *dyn1,
+        const ds4_gpu_tensor *hist1,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                w0_offset,
+        uint64_t                w1_offset,
+        uint32_t                C,
+        uint32_t                n_conv,
+        uint32_t                n_heads,
+        uint32_t                use_dynamic,
+        uint32_t                hist_pos,
+        float                   scale);
 
 int ds4_gpu_rms_norm_weight_tensor(
         ds4_gpu_tensor       *out,

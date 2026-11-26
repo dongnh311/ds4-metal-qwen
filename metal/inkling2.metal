@@ -103,6 +103,81 @@ kernel void kernel_inkling2_conv(
     out[t * args.C + c] = (x[t * args.C + c] + acc) * args.scale;
 }
 
+// Decode K/V short-conv pair: identical work for the two halves of a visit,
+// so one dispatch covers both with gid.z selecting the side.
+kernel void kernel_inkling2_conv_pair(
+        constant ds4_metal_args_inkling2_conv & args,
+        device const float * x0   [[buffer(1)]],
+        device const float * w0   [[buffer(2)]],
+        device const float * dyn0 [[buffer(3)]],
+        device       float * out0 [[buffer(4)]],
+        device const float * hist0[[buffer(5)]],
+        device const float * x1   [[buffer(6)]],
+        device const float * w1   [[buffer(7)]],
+        device const float * dyn1 [[buffer(8)]],
+        device       float * out1 [[buffer(9)]],
+        device const float * hist1[[buffer(10)]],
+        uint3 gid [[thread_position_in_grid]]) {
+    const int c = (int) gid.x;
+    const int t = (int) gid.y;
+    if (c >= args.C || t >= args.T) return;
+    if (args.use_hist != 1) return;
+    const int which = (int) gid.z;
+    device const float * x    = which ? x1 : x0;
+    device const float * w    = which ? w1 : w0;
+    device const float * dyn  = which ? dyn1 : dyn0;
+    device       float * out  = which ? out1 : out0;
+    device const float * hist = which ? hist1 : hist0;
+
+    float srcv[4];
+    for (int i = 0; i < 3; ++i) {
+        const int src = args.hist_pos - 3 + i;
+        srcv[i] = src >= 0 ? hist[(src & 3) * args.C + c] : 0.0f;
+    }
+    srcv[3] = x[c];
+    float acc = 0.0f;
+    for (int lag = 0; lag < args.n_conv; ++lag) {
+        acc += w[c * args.n_conv + lag] * srcv[lag];
+    }
+    if (args.use_dynamic && args.n_heads > 0) {
+        const int h = c / (args.C / args.n_heads);
+        for (int lag = 0; lag < args.n_conv; ++lag) {
+            acc += dyn[h * args.n_conv + lag] * srcv[3 - lag];
+        }
+    }
+    out[c] = (x[c] + acc) * args.scale;
+}
+
+// FFN post-conv with the residual add and the attention/FFN history stores
+// fused: one dispatch replaces conv + ahist/fhist ring writes.
+kernel void kernel_inkling2_conv_ffn(
+        constant ds4_metal_args_inkling2_conv & args,
+        device const float * src  [[buffer(1)]],
+        device const float * w    [[buffer(2)]],
+        device       float * x    [[buffer(3)]],
+        device const float * hist [[buffer(4)]],
+        device const float * asrc [[buffer(5)]],
+        device       float * adst [[buffer(6)]],
+        device       float * fdst [[buffer(7)]],
+        uint gid [[thread_position_in_grid]]) {
+    const int c = (int) gid;
+    if (c >= args.C) return;
+    float srcv[4];
+    for (int i = 0; i < 3; ++i) {
+        const int s = args.hist_pos - 3 + i;
+        srcv[i] = s >= 0 ? hist[(s & 3) * args.C + c] : 0.0f;
+    }
+    srcv[3] = src[c];
+    float acc = 0.0f;
+    for (int lag = 0; lag < args.n_conv; ++lag) {
+        acc += w[c * args.n_conv + lag] * srcv[lag];
+    }
+    x[c] = x[c] + (src[c] + acc) * args.scale;
+    const int slot = (int) (args.hist_pos & 3);
+    adst[(uint64_t) slot * args.C + c] = asrc[c];
+    fdst[(uint64_t) slot * args.C + c] = src[c];
+}
+
 // L2 clip with an optional per-head channel scale:
 //   x_i *= scale[h][i]; f = min(1, threshold / |x|); out_i = x_i * f
 // Used for Q (128 channels x 24 heads), K (128 x 8), V (no scale) and the
@@ -165,6 +240,9 @@ struct ds4_metal_args_inkling2_pre_attn {
     float   q_threshold;
     float   r_threshold;
     float   eps;
+    int32_t kv_dim;
+    int32_t kv_slot;
+    int32_t hist_slot;
 };
 
 kernel void kernel_inkling2_pre_attn(
@@ -175,6 +253,12 @@ kernel void kernel_inkling2_pre_attn(
         device       float * vc  [[buffer(4)]],
         device const float * q_scale [[buffer(5)]],
         device const float * r_scale [[buffer(6)]],
+        device const float * kraw [[buffer(7)]],
+        device const float * vraw [[buffer(8)]],
+        device       float * kcache [[buffer(9)]],
+        device       float * vcache [[buffer(10)]],
+        device       float * khist  [[buffer(11)]],
+        device       float * vhist  [[buffer(12)]],
         uint tgpig [[threadgroup_position_in_grid]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort ti   [[thread_index_in_threadgroup]]) {
@@ -203,7 +287,16 @@ kernel void kernel_inkling2_pre_attn(
         for (int i = 0; i < args.k_n; ++i) ss += x[i] * x[i];
         const float norm = sqrt(ss);
         const float f = norm > args.q_threshold ? args.q_threshold / norm : 1.0f;
-        for (int i = 0; i < args.k_n; ++i) x[i] *= f;
+        const uint64_t kvb = (uint64_t) args.kv_slot * args.kv_dim +
+                             (uint64_t) row * args.k_n;
+        const uint64_t hb = (uint64_t) args.hist_slot * args.kv_dim +
+                            (uint64_t) row * args.k_n;
+        for (int i = 0; i < args.k_n; ++i) {
+            const float v = x[i] * f;
+            x[i] = v;
+            kcache[kvb + i] = v;
+            khist[hb + i] = kraw[(uint64_t) row * args.k_n + i];
+        }
         return;
     }
     base += args.k_rows;
@@ -240,6 +333,17 @@ kernel void kernel_inkling2_pre_attn(
         float4 v = ((device float4 *) x)[lane];
         v *= scale;
         ((device float4 *) x)[lane] = v;
+        const uint64_t base = (uint64_t) row * args.v_n + (uint64_t) lane * 4u;
+        const uint64_t kvb = (uint64_t) args.kv_slot * args.kv_dim + base;
+        const uint64_t hb = (uint64_t) args.hist_slot * args.kv_dim + base;
+        vcache[kvb + 0] = v.x;
+        vcache[kvb + 1] = v.y;
+        vcache[kvb + 2] = v.z;
+        vcache[kvb + 3] = v.w;
+        vhist[hb + 0] = vraw[base + 0];
+        vhist[hb + 1] = vraw[base + 1];
+        vhist[hb + 2] = vraw[base + 2];
+        vhist[hb + 3] = vraw[base + 3];
     }
 }
 
@@ -951,33 +1055,40 @@ kernel void kernel_inkling2_control_gate(
         ushort lane[[thread_index_in_simdgroup]],
         ushort warp[[simdgroup_index_in_threadgroup]],
         ushort ntg [[threads_per_threadgroup]]) {
-    threadgroup float red[256];
+    /* Four ranks per threadgroup, each rank's 2E dot split over two warps
+     * (one for the cur half, one for the msg half).  The two warps of rank 0
+     * also produce the RMS reduction while the other warps run their dots,
+     * so the norm and the rank gates overlap instead of serialising. */
+    threadgroup float dots[8];
+    threadgroup float norm2[2];
     const int E = args.E;
     const int R = args.rank;
+    const int khalf = (int) warp & 1;
+    const int wrel = (int) warp >> 1;
+    const int r = (int) tgpig * 4 + wrel;
+    device const float *src = khalf ? msg : cur;
+    float acc = 0.0f;
     float ss = 0.0f;
-    for (int i = ti; i < E; i += ntg) {
-        ss += cur[i] * cur[i] + msg[i] * msg[i];
-    }
-    red[ti] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int stride = (int) ntg / 2; stride > 0; stride >>= 1) {
-        if (ti < stride) red[ti] += red[ti + stride];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    threadgroup float scale;
-    if (ti == 0) scale = rsqrt(red[0] / (float)(2 * E) + args.eps);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const int r = (int) tgpig * 8 + (int) warp;
     if (r < R) {
-        float acc = 0.0f;
-        device const float *dr = down + (uint64_t) r * 2 * E;
+        device const float *dr = down + (uint64_t) r * 2 * E + (uint64_t) khalf * E;
         for (int i = (int) lane; i < E; i += 32) {
-            acc += dr[i] * cur[i];
-            acc += dr[E + i] * msg[i];
+            acc += dr[i] * src[i];
+            if (wrel == 0) ss += src[i] * src[i];
         }
-        const float total = simd_sum(acc);
-        if (lane == 0) gates[r] = total * scale;
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0) dots[warp] = total;
+    if (wrel == 0) {
+        const float ssum = simd_sum(ss);
+        if (lane == 0) norm2[khalf] = ssum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ti == 0) {
+        const float scale = rsqrt((norm2[0] + norm2[1]) / (float)(2 * E) + args.eps);
+        for (int k = 0; k < 4; ++k) {
+            const int rr = (int) tgpig * 4 + k;
+            if (rr < R) gates[rr] = (dots[2 * k] + dots[2 * k + 1]) * scale;
+        }
     }
 }
 
@@ -989,16 +1100,27 @@ kernel void kernel_inkling2_control_apply(
         device const float * forget [[buffer(4)]],
         device const float * gates  [[buffer(5)]],
         device       float * out    [[buffer(6)]],
-        uint gid [[thread_position_in_grid]]) {
-    const int e = (int) gid;
+        uint tgpig [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort warp [[simdgroup_index_in_threadgroup]]) {
+    /* One warp per output element: the rank dimension is spread across the
+     * lanes so the gain/forget rows are read as contiguous 128-byte lines
+     * (the old one-thread-per-row form fetched 32 sectors per load). */
+    const int e = (int) tgpig * 8 + (int) warp;
     if (e >= args.E) return;
     const int R = args.rank;
+    const uint64_t row = (uint64_t) e * R;
     float ag = 0.0f, af = 0.0f;
-    for (int r = 0; r < R; ++r) {
-        ag += gain[(uint64_t) e * R + r] * gates[r];
-        af += forget[(uint64_t) e * R + r] * gates[r];
+    for (int r = (int) lane; r < R; r += 32) {
+        const float g = gates[r];
+        ag += gain[row + r] * g;
+        af += forget[row + r] * g;
     }
-    out[e] = (1.0f - tanh(af)) * cur[e] + tanh(ag) * msg[e];
+    ag = simd_sum(ag);
+    af = simd_sum(af);
+    if (lane == 0) {
+        out[e] = (1.0f - tanh(af)) * cur[e] + tanh(ag) * msg[e];
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,31 +1260,69 @@ kernel void kernel_inkling2_router_scores(
         device       float * scores [[buffer(4)]],
         device       float * probs  [[buffer(5)]],
         uint tgpig [[threadgroup_position_in_grid]],
+        ushort ti  [[thread_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort warp [[simdgroup_index_in_threadgroup]]) {
-    const int e = (int) tgpig * 8 + (int) warp;
-    if (e >= args.n_expert) return;
-    device const float *wr = router + (uint64_t) e * 2304u;
+    /* Two warps per expert (K split in half) so the 2304-wide dot is 36
+     * loads per lane and twice as many SMs are busy. */
+    threadgroup float part[8];
+    const int khalf = (int) warp & 1;
+    const int wrel = (int) warp >> 1;
+    const int e = (int) tgpig * 4 + wrel;
     float acc = 0.0f;
-    for (int i = (int) lane; i < 2304; i += 32) acc += wr[i] * x[i];
+    if (e < args.n_expert) {
+        const int n = 2304;
+        const int hs = n / 2;
+        device const float *wr = router + (uint64_t) e * (uint64_t) n +
+                                 (uint64_t) khalf * (uint64_t) hs;
+        device const float *xr = x + (uint64_t) khalf * (uint64_t) hs;
+        for (int i = (int) lane; i < hs; i += 32) acc += wr[i] * xr[i];
+    }
     const float total = simd_sum(acc);
-    if (lane == 0u) {
-        const float p = 1.0f / (1.0f + exp(-total));
-        probs[e] = p;
-        scores[e] = p + bias[e];
+    if (lane == 0u) part[warp] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ti == 0) {
+        for (int k = 0; k < 4; ++k) {
+            const int ee = (int) tgpig * 4 + k;
+            if (ee >= args.n_expert) continue;
+            const float t = part[2 * k] + part[2 * k + 1];
+            const float p = 1.0f / (1.0f + exp(-t));
+            probs[ee] = p;
+            scores[ee] = p + bias[ee];
+        }
     }
 }
 
+inline void inkling2_router_topk_body(
+        const constant ds4_metal_args_inkling2_router_split & args,
+        device const float * scores,
+        device const float * probs,
+        device       int   * ids,
+        device       float * weights,
+        ushort lane);
+
 // Q8_0 activation copy for the Q8 expert layers (same blocks/scales as the
-// old fused router quantizer).
+// old fused router quantizer).  Warp 0 also runs the router top-k, so one
+// dispatch covers quantize + top-k.
 kernel void kernel_inkling2_quantize_x_q8(
-        device const float * x  [[buffer(1)]],
-        device       char  * xq [[buffer(2)]],
-        device       float * xs [[buffer(3)]],
-        uint gid [[thread_position_in_grid]]) {
-    const int b = (int) gid;
+        constant ds4_metal_args_inkling2_router_split & args,
+        device const float * x      [[buffer(1)]],
+        device       char  * xq     [[buffer(2)]],
+        device       float * xs     [[buffer(3)]],
+        device const float * scores [[buffer(4)]],
+        device const float * probs  [[buffer(5)]],
+        device       int   * ids    [[buffer(6)]],
+        device       float * weights[[buffer(7)]],
+        uint gid [[thread_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort warp [[simdgroup_index_in_threadgroup]]) {
+    if (warp == 0) {
+        inkling2_router_topk_body(args, scores, probs, ids, weights, lane);
+        return;
+    }
+    const int b = (int) gid - 32;
     const int E = 2304;
-    if (b * 32 >= E) return;
+    if (b < 0 || b * 32 >= E) return;
     float amax = 0.0f;
     for (int j = 0; j < 32; j++) amax = max(amax, fabs(x[b * 32 + j]));
     const float d = amax / 127.0f;
@@ -1173,13 +1333,13 @@ kernel void kernel_inkling2_quantize_x_q8(
     xs[b] = d;
 }
 
-kernel void kernel_inkling2_router_topk(
-        constant ds4_metal_args_inkling2_router_split & args,
-        device const float * scores [[buffer(1)]],
-        device const float * probs  [[buffer(2)]],
-        device       int   * ids    [[buffer(3)]],
-        device       float * weights[[buffer(4)]],
-        ushort lane [[thread_index_in_simdgroup]]) {
+inline void inkling2_router_topk_body(
+        const constant ds4_metal_args_inkling2_router_split & args,
+        device const float * scores,
+        device const float * probs,
+        device       int   * ids,
+        device       float * weights,
+        ushort lane) {
     uint4 used = uint4(0);
     int sel[16];
     const int per_lane = (args.n_expert + 31) / 32;
@@ -1219,6 +1379,16 @@ kernel void kernel_inkling2_router_topk(
             weights[k] = probs[sel[k]] / sum * args.route_scale;
         }
     }
+}
+
+kernel void kernel_inkling2_router_topk(
+        constant ds4_metal_args_inkling2_router_split & args,
+        device const float * scores [[buffer(1)]],
+        device const float * probs  [[buffer(2)]],
+        device       int   * ids    [[buffer(3)]],
+        device       float * weights[[buffer(4)]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    inkling2_router_topk_body(args, scores, probs, ids, weights, lane);
 }
 
 struct ds4_metal_args_inkling2_moe_expert {

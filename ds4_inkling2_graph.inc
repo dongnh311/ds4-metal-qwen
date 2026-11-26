@@ -1198,34 +1198,31 @@ static int ink_gpu_layer_decode(ink_gpu_ctx *c, ink_gpu_state *st,
     }
     const float dyn_scale = full ? 1.0f / sqrtf((float)(2 * DS4_N_SCONV + 1))
                                  : 1.0f / sqrtf((float)(DS4_N_SCONV + 1));
-    if (!ds4_gpu_inkling2_conv_tensor(
-            c->kc, c->k, m->map, m->size, l->ink.attn_k_conv->abs_offset,
-            full ? c->kdyn : NULL, 1, (uint32_t)kv_dim, DS4_N_SCONV, KV,
-            full ? 1u : 0u, st->khist[visit], pos, 1, dyn_scale, NULL) ||
-        !ds4_gpu_inkling2_conv_tensor(
-            c->vc, c->v, m->map, m->size, l->ink.attn_v_conv->abs_offset,
-            full ? c->vdyn : NULL, 1, (uint32_t)kv_dim, DS4_N_SCONV, KV,
-            full ? 1u : 0u, st->vhist[visit], pos, 1, dyn_scale, NULL)) {
+    if (!ds4_gpu_inkling2_conv_pair_tensor(
+            c->kc, c->k, full ? c->kdyn : NULL, st->khist[visit],
+            c->vc, c->v, full ? c->vdyn : NULL, st->vhist[visit],
+            m->map, m->size,
+            l->ink.attn_k_conv->abs_offset, l->ink.attn_v_conv->abs_offset,
+            (uint32_t) kv_dim, DS4_N_SCONV, KV,
+            full ? 1u : 0u, pos, dyn_scale)) {
         return 0;
     }
 
     if (c->trace && !ink_gpu_trace_copy(c, c->q, 13)) return 0;
     if (!ds4_gpu_inkling2_pre_attn_tensor(
-            c->q, c->kc, c->r, c->vc, m->map, m->size,
+            c->q, c->kc, c->r, c->vc,
+            c->k, c->v,
+            st->kcache[visit], st->vcache[visit],
+            st->khist[visit], st->vhist[visit],
+            m->map, m->size,
             l->ink.attn_q_clip->abs_offset,
             l->ink.attn_rel_clip->abs_offset,
             1 * H, (uint32_t)c->hd, H,
             1 * KV, (uint32_t)c->hd,
             1 * H, (uint32_t)rel, H,
             1 * KV, (uint32_t)c->hd,
+            (uint32_t) kv_dim, pos % capv, pos & 3u,
             DS4_QK_CLIP, DS4_REL_CLIP, eps)) {
-        return 0;
-    }
-    if (!ds4_gpu_inkling2_ring_store_all_tensor(
-            st->kcache[visit], st->vcache[visit], st->khist[visit],
-            st->vhist[visit], st->ahist[visit], st->fhist[visit],
-            c->kc, c->vc, c->k, c->v, c->attnout, c->ffn_out,
-            pos, capv, (uint32_t) kv_dim, E, 0)) {
         return 0;
     }
 
@@ -1321,28 +1318,22 @@ static int ink_gpu_layer_decode(ink_gpu_ctx *c, ink_gpu_state *st,
     }
     if (prof) (void) ds4_gpu_stage_flush("ink", "moe", visit, pos, 1);
     if (c->trace && !ink_gpu_trace_copy(c, c->ffn_out, 6)) return 0;
-    /* In-place residual: x still holds the pre-FFN hidden here. */
-    if (!ds4_gpu_inkling2_conv_tensor(
-            c->x, c->ffn_out, m->map, m->size,
-            l->ink.ffn_post_conv->abs_offset, NULL, 1, E, DS4_N_SCONV, 0, 0,
-            st->fhist[visit], pos, 1,
-            1.0f / sqrtf((float)(DS4_N_SCONV + 1)), c->x)) {
+    /* In-place residual: x still holds the pre-FFN hidden here.  The same
+     * dispatch writes the attention/FFN history rings. */
+    if (!ds4_gpu_inkling2_conv_ffn_tensor(
+            c->x, c->ffn_out, st->fhist[visit], c->attnout,
+            st->ahist[visit], st->fhist[visit],
+            m->map, m->size, l->ink.ffn_post_conv->abs_offset,
+            E, DS4_N_SCONV, pos,
+            1.0f / sqrtf((float)(DS4_N_SCONV + 1)))) {
         return 0;
     }
     if (c->trace) {
         if (!ink_gpu_trace_copy(c, c->x, 7)) return 0;
         c->trace_slot++;
     }
-    const int add_ok = 1;
-    if (add_ok && !ds4_gpu_inkling2_ring_store_all_tensor(
-            st->kcache[visit], st->vcache[visit], st->khist[visit],
-            st->vhist[visit], st->ahist[visit], st->fhist[visit],
-            c->kc, c->vc, c->k, c->v, c->attnout, c->ffn_out,
-            pos, capv, (uint32_t) kv_dim, E, 1)) {
-        return 0;
-    }
     if (prof) (void) ds4_gpu_stage_flush("ink", "ffn_done", visit, pos, 1);
-    return add_ok;
+    return 1;
 }
 
 static int inkling2_gpu_decode(const ds4_model *m, const ds4_weights *w,
