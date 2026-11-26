@@ -1241,6 +1241,30 @@ typedef struct {
     float   situ_linear_beta;
 } ds4_gpu_inkling2_moe_split_args;
 
+typedef struct {
+    int32_t n_expert;
+    int32_t n_used;
+    float   route_scale;
+} ds4_gpu_inkling2_router_split_args;
+
+typedef struct {
+    int32_t  out_rows;
+    int32_t  in_dim;
+    uint64_t row_bytes;
+    uint64_t expert_stride;
+    int32_t  n_used;
+    int32_t  per_pair;
+    int32_t  debug;
+    int32_t  nsg;
+} ds4_gpu_inkling2_gemv_iq4_args;
+
+typedef struct {
+    int32_t n_pairs;
+    int32_t ff;
+    float   situ_beta;
+    float   situ_linear_beta;
+} ds4_gpu_inkling2_moe_situ_args;
+
 /* IQ4_NL routed-expert MoE.  x is [T][E] post-FFN-norm, router [n_expert][E]
  * f32, bias [n_expert] f32, gate_up [n_expert][2*ff][E] IQ4_NL, down
  * [n_expert][E][ff] IQ4_NL.  out [T][E] f32; the router weights are the
@@ -1325,6 +1349,7 @@ typedef struct {
     int32_t kv_cap;
     int32_t kv_base;
     int32_t kv_linear;
+    int32_t split;
     float   log_alpha;
 } ds4_gpu_inkling2_attn_args;
 

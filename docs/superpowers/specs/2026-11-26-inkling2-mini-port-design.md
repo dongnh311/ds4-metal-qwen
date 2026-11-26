@@ -409,6 +409,38 @@ Steering gate:
   depth mix, loop control, SiTU MoE) and the 48-visit session state are still
   missing; prefill recomputes the whole sequence per token until then.
 
+## Progress 2026-11-26 (decode performance)
+
+- The llama.cpp reference on this exact IQ4_NL checkpoint and M5 Pro measures
+  **37.8 tok/s generation** (67.7 tok/s prompt), which is the non-speculative
+  ceiling observed so far.
+- Starting from ~10 tok/s, the decode graph was profiled by committing a
+  command buffer at each stage (`DS4_METAL_GPU_STAGE_TIMESTAMPS=1`):
+  pre-attention, attention, gate/out, residual, FFN mix/control/norm, MoE.
+- Decode attention now has three layers of parallelism: one warp per head,
+  then eight warps per head, then a two-stage key split with an adaptive
+  4..32 threadgroups per head (4 for the 1024-row SWA visits, 8/16/32 for
+  full visits as the position grows) plus a combine kernel that adds the
+  sink once.  At pos 1450 the attention stage fell from 46.5 ms to ~3.2 ms;
+  the total token is ~36.8 ms at 4K versus ~35.2 ms at short context.
+- The IQ4 expert path now uses llama.cpp's `mul_mv_iq4_nl` row tile (two
+  rows per simdgroup, K split across the lane, threadgroup IQ4 table,
+  float4 activation loads) through a grouped gate/up + SiTU + grouped down
+  decomposition.  The router was split into an 8-group score kernel and a
+  top-k kernel; the loop control into an 8-group rank-gate kernel and a
+  full-E apply kernel.  Those three changes cut the control stages from
+  14.2 ms to 3.1 ms and the router/MoE stage from 23.7 ms to 20.4 ms.
+- Current numbers: 129 greedy tokens in 5.96 s wall including model load and
+  prefill; the last token's GPU stage sum is 35.2 ms (~28 tok/s); 4K decode
+  is 36.8 ms/token; a 64-token CLI run is 3.01 s.  16-token greedy text and
+  single-token logits are identical to the all-old path; gate script passes.
+- The remaining budget is ~20.4 ms MoE + ~13.5 ms dense/small kernels + ~3 ms
+  attention.  Reaching >40 tok/s needs either a ~2x MoE kernel (tensor-core
+  tile or speculative weight reuse) or MTP/speculative decoding.  The
+  0.59 GiB `mtp.safetensors` (3 dense layers + Markov head) has been
+  downloaded; the reference cycle semantics are documented by the oMLX
+  runtime, but the Inkling MTP forward/verify path is not implemented yet.
+
 ## Phases and gates
 
 | Phase | Work | Gate |
