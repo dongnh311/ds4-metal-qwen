@@ -223,9 +223,16 @@ Steering gate:
   wraps the 1024-row SWA rings produces identical output on both paths.
 - A sync whose prompt extends the checkpoint reuses the state and feeds only
   the new suffix through decode; a divergent prompt rebuilds from scratch.
-- Full-sequence prefill accepts up to 32K tokens (T-sized transients, ~13 GiB
-  of scratch at 32K plus the per-visit caches); decode stays O(1) per token.
-  Chunked prefill is the remaining 32K/1M prerequisite.
+- Chunked prefill (`DS4_INK_PREFILL_CHUNK`, default 2048, balanced so the
+  final chunk is never a tiny tail) bounds the transient scratch: each chunk
+  writes its post-clip K/V into the per-visit caches, reads sliding-window
+  visits through a linear `[pos0-1023, pos0+T)` gather, and carries the four
+  short-conv history rings across boundaries.  A 1441-token prompt produces
+  identical text and logits with chunk sizes 256, 512 and 2048; at 4K it runs
+  at ~80 tok/s with a chunk-sized working set.  Full attention still needs
+  `ctx` rows per visit, so 32K remains the memory-bounded text target (the
+  per-visit caches are ~10.7 GiB at 32K); 1M needs a different attention
+  scheme and is a separate milestone.
 - Multi-session batches fall back to the serialized eval path; image syncs are
   rejected because the vision tower is not part of this build.
 - Incremental and stateless greedy text agree for tens of tokens, then can

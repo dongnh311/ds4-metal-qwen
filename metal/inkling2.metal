@@ -33,12 +33,12 @@ kernel void kernel_inkling2_conv(
     const int t = (int) gid.y;
     if (c >= args.C || t >= args.T) return;
 
-    if (args.use_hist) {
+    if (args.use_hist == 1) {
         // One new token: history holds the previous positions in a 4-row ring.
         float srcv[4];
         for (int i = 0; i < 3; ++i) {
-            const int slot = (args.hist_pos - 3 + i) & 3;
-            srcv[i] = hist[slot * args.C + c];
+            const int src = args.hist_pos - 3 + i;
+            srcv[i] = src >= 0 ? hist[(src & 3) * args.C + c] : 0.0f;
         }
         srcv[3] = x[c];
         float acc = 0.0f;
@@ -52,6 +52,34 @@ kernel void kernel_inkling2_conv(
             }
         }
         out[c] = (x[c] + acc) * args.scale;
+        return;
+    }
+
+    if (args.use_hist == 2) {
+        // Chunked prefill: t is local to the chunk, hist_pos is the absolute
+        // position of x[0]; older taps come from the 4-row history ring.
+        const int t0 = (int) gid.y;
+        const int h = args.n_heads > 0 ? c / (args.C / args.n_heads) : 0;
+        float acc = 0.0f;
+        for (int lag = 0; lag < args.n_conv; ++lag) {
+            const int src = args.hist_pos + t0 - (args.n_conv - 1 - lag);
+            if (src < 0) continue;
+            const float v = src < args.hist_pos
+                                ? hist[(src & 3) * args.C + c]
+                                : x[(src - args.hist_pos) * args.C + c];
+            acc += w[c * args.n_conv + lag] * v;
+        }
+        if (args.use_dynamic && args.n_heads > 0) {
+            for (int lag = 0; lag < args.n_conv; ++lag) {
+                const int src = args.hist_pos + t0 - lag;
+                if (src < 0) continue;
+                const float v = src < args.hist_pos
+                                    ? hist[(src & 3) * args.C + c]
+                                    : x[(src - args.hist_pos) * args.C + c];
+                acc += dyn[((uint64_t) t0 * args.n_heads + h) * args.n_conv + lag] * v;
+            }
+        }
+        out[(uint64_t) t0 * args.C + c] = (x[(uint64_t) t0 * args.C + c] + acc) * args.scale;
         return;
     }
 
@@ -138,6 +166,8 @@ struct ds4_metal_args_inkling2_attn {
     int32_t pos0;
     int32_t n_kv;
     int32_t kv_cap;
+    int32_t kv_base;
+    int32_t kv_linear;
     float   log_alpha;
 };
 
@@ -172,7 +202,8 @@ kernel void kernel_inkling2_attn(
 
     float mx = 0.0f; // the sink
     for (int j = first; j <= pos; ++j) {
-        device const float * kj = k + ((uint64_t) (j % args.kv_cap) * args.KV + kvh) * args.hd;
+        const int jj = args.kv_linear ? (j - args.kv_base) : (j % args.kv_cap);
+        device const float * kj = k + ((uint64_t) jj * args.KV + kvh) * args.hd;
         float dot = 0.0f;
         for (int d = 0; d < args.hd; ++d) dot += qv[d] * kj[d];
         float score = dot * inv_sqrt;
@@ -192,7 +223,8 @@ kernel void kernel_inkling2_attn(
     for (int d = 0; d < 128; ++d) acc[d] = 0.0f;
     float denom = exp(-mx); // the zero-value sink
     for (int j = first; j <= pos; ++j) {
-        device const float * kj = k + ((uint64_t) (j % args.kv_cap) * args.KV + kvh) * args.hd;
+        const int jj = args.kv_linear ? (j - args.kv_base) : (j % args.kv_cap);
+        device const float * kj = k + ((uint64_t) jj * args.KV + kvh) * args.hd;
         float dot = 0.0f;
         for (int d = 0; d < args.hd; ++d) dot += qv[d] * kj[d];
         float score = dot * inv_sqrt;
@@ -207,7 +239,7 @@ kernel void kernel_inkling2_attn(
         score = score * tau - sk;
         const float e = exp(score - mx);
         denom += e;
-        device const float * vj = v + ((uint64_t) (j % args.kv_cap) * args.KV + kvh) * args.hd;
+        device const float * vj = v + ((uint64_t) jj * args.KV + kvh) * args.hd;
         for (int d = 0; d < args.hd; ++d) acc[d] += e * vj[d];
     }
     const float inv = 1.0f / denom;
@@ -720,6 +752,32 @@ kernel void kernel_inkling2_steer(
         }
         row[i] = v;
     }
+}
+
+// Build a linear sliding-window view for chunked prefill:
+//   dst[r] = (base + r < pos0) ? ring[(base + r) % cap] : chunk[base + r - pos0]
+// so the attention kernel can read absolute positions without wrapping.
+struct ds4_metal_args_inkling2_gather {
+    int32_t rows;
+    int32_t width;
+    int32_t cap;
+    int32_t base;
+    int32_t pos0;
+};
+
+kernel void kernel_inkling2_gather(
+        constant ds4_metal_args_inkling2_gather & args,
+        device const float * chunk [[buffer(1)]],
+        device const float * ring  [[buffer(2)]],
+        device       float * dst   [[buffer(3)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const int c = (int) gid.x;
+    const int r = (int) gid.y;
+    if (r >= args.rows || c >= args.width) return;
+    const int abs = args.base + r;
+    const int src = abs < args.pos0 ? (abs % args.cap) : (abs - args.pos0);
+    device const float * row = abs < args.pos0 ? ring : chunk;
+    dst[(uint64_t) r * args.width + c] = row[(uint64_t) src * args.width + c];
 }
 
 // Ring store: dst[(pos0 + r) % cap][wid] = src[r][wid].  Used to seed the

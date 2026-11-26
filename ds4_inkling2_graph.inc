@@ -137,6 +137,10 @@ typedef struct {
     ds4_gpu_tensor    *tau, *tokens, *dirs, *logits;
     ds4_gpu_tensor    *trace;
     uint32_t           trace_slot;
+    uint32_t           pos0;
+    int                chunked;
+    ds4_gpu_tensor    *swa_k;
+    ds4_gpu_tensor    *swa_v;
     ink_gpu_state     *st;
 } ink_gpu_ctx;
 
@@ -162,6 +166,8 @@ static void ink_gpu_ctx_free(ink_gpu_ctx *c) {
     ds4_gpu_tensor_free(c->tokens);
     ds4_gpu_tensor_free(c->tau);
     ds4_gpu_tensor_free(c->messages);
+    ds4_gpu_tensor_free(c->swa_v);
+    ds4_gpu_tensor_free(c->swa_k);
     ds4_gpu_tensor_free(c->mixed);
     ds4_gpu_tensor_free(c->states);
     ds4_gpu_tensor_free(c->vdyn);
@@ -328,14 +334,17 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
     }
     const float dyn_scale = full ? 1.0f / sqrtf((float)(2 * DS4_N_SCONV + 1))
                                  : 1.0f / sqrtf((float)(DS4_N_SCONV + 1));
+    ds4_gpu_tensor *khist = (c->chunked && c->st) ? c->st->khist[visit] : NULL;
+    ds4_gpu_tensor *vhist = (c->chunked && c->st) ? c->st->vhist[visit] : NULL;
+    const uint32_t conv_hist = (c->chunked && c->st) ? 2u : 0u;
     if (!ds4_gpu_inkling2_conv_tensor(
             c->kc, c->k, m->map, m->size, l->ink.attn_k_conv->abs_offset,
             full ? c->kdyn : NULL, T, (uint32_t)kv_dim, DS4_N_SCONV, KV,
-            full ? 1u : 0u, NULL, 0, 0, dyn_scale) ||
+            full ? 1u : 0u, khist, c->pos0, conv_hist, dyn_scale) ||
         !ds4_gpu_inkling2_conv_tensor(
             c->vc, c->v, m->map, m->size, l->ink.attn_v_conv->abs_offset,
             full ? c->vdyn : NULL, T, (uint32_t)kv_dim, DS4_N_SCONV, KV,
-            full ? 1u : 0u, NULL, 0, 0, dyn_scale)) {
+            full ? 1u : 0u, vhist, c->pos0, conv_hist, dyn_scale)) {
         return 0;
     }
 
@@ -353,14 +362,70 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
         return 0;
     }
 
+    ds4_gpu_tensor *attn_k = c->kc;
+    ds4_gpu_tensor *attn_v = c->vc;
+    uint32_t a_pos0 = 0, a_nkv = T, a_cap = T, a_base = 0, a_linear = 0;
+    if (c->chunked && c->st) {
+        const uint32_t capv = c->st->cap_v[visit];
+        if (full) {
+            /* Full-attention visits keep every row: write before reading. */
+            if (!ds4_gpu_inkling2_ring_store_tensor(
+                    c->st->kcache[visit], c->kc, T, (uint32_t)kv_dim, capv,
+                    c->pos0, 0) ||
+                !ds4_gpu_inkling2_ring_store_tensor(
+                    c->st->vcache[visit], c->vc, T, (uint32_t)kv_dim, capv,
+                    c->pos0, 0)) {
+                return 0;
+            }
+            attn_k = c->st->kcache[visit];
+            attn_v = c->st->vcache[visit];
+            a_pos0 = c->pos0;
+            a_nkv = c->pos0 + T;
+            a_cap = capv;
+        } else {
+            /* Sliding-window visits read a linear [base, pos0+T) view built
+             * from the ring plus the current chunk, so writing the whole
+             * chunk first cannot clobber keys an earlier query still needs. */
+            a_base = c->pos0 > DS4_N_SWA - 1
+                         ? c->pos0 - (DS4_N_SWA - 1) : 0;
+            const uint32_t rows = c->pos0 + T - a_base;
+            if (!ds4_gpu_inkling2_gather_tensor(
+                    c->swa_k, c->kc, c->st->kcache[visit], rows,
+                    (uint32_t)kv_dim, capv, a_base, c->pos0) ||
+                !ds4_gpu_inkling2_gather_tensor(
+                    c->swa_v, c->vc, c->st->vcache[visit], rows,
+                    (uint32_t)kv_dim, capv, a_base, c->pos0)) {
+                return 0;
+            }
+            attn_k = c->swa_k;
+            attn_v = c->swa_v;
+            a_pos0 = c->pos0;
+            a_nkv = c->pos0 + T;
+            a_cap = rows;
+            a_linear = 1;
+        }
+    }
+
     if (!ink_gpu_mm(m, c->sink, l->ink.attn_sink_proj, E64, H, c->qin, T)) return 0;
 
     if (!ds4_gpu_inkling2_attn_tensor(
-            c->attn, c->q, c->kc, c->vc, c->r, c->sink, m->map, m->size,
+            c->attn, c->q, attn_k, attn_v, c->r, c->sink, m->map, m->size,
             l->ink.attn_rel_bias->abs_offset, T, H, KV, (uint32_t)c->hd,
             DS4_N_REL, DS4_N_REL_EXTENT, DS4_N_SWA, full ? 1u : 0u,
-            full ? 1u : 0u, DS4_N_LOG_SCALE_FLOOR, 0, T, T, DS4_LOG_SCALE_ALPHA)) {
+            full ? 1u : 0u, DS4_N_LOG_SCALE_FLOOR, a_pos0, a_nkv, a_cap,
+            a_base, a_linear, DS4_LOG_SCALE_ALPHA)) {
         return 0;
+    }
+
+    if (c->chunked && c->st && !full) {
+        if (!ds4_gpu_inkling2_ring_store_tensor(
+                c->st->kcache[visit], c->kc, T, (uint32_t)kv_dim,
+                c->st->cap_v[visit], c->pos0, 0) ||
+            !ds4_gpu_inkling2_ring_store_tensor(
+                c->st->vcache[visit], c->vc, T, (uint32_t)kv_dim,
+                c->st->cap_v[visit], c->pos0, 0)) {
+            return 0;
+        }
     }
 
     if (!ink_gpu_mm(m, c->gate, l->ink.attn_gate, E64, q_dim, c->qin, T) ||
@@ -381,10 +446,11 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
     }
 
     if (tdbg && !ink_gpu_trace_copy(c, c->attnout, 2)) return 0;
+    ds4_gpu_tensor *ahist = (c->chunked && c->st) ? c->st->ahist[visit] : NULL;
     if (!ds4_gpu_inkling2_conv_tensor(
             c->conv, c->attnout, m->map, m->size,
             l->ink.attn_post_conv->abs_offset, NULL, T, E, DS4_N_SCONV, 0, 0,
-            NULL, 0, 0,
+            ahist, c->pos0, conv_hist,
             1.0f / sqrtf((float)(DS4_N_SCONV + 1)))) {
         return 0;
     }
@@ -440,36 +506,32 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
         return 0;
     }
     if (tdbg && !ink_gpu_trace_copy(c, c->ffn_out, 6)) return 0;
+    ds4_gpu_tensor *fhist = (c->chunked && c->st) ? c->st->fhist[visit] : NULL;
     if (!ds4_gpu_inkling2_conv_tensor(
             c->conv, c->ffn_out, m->map, m->size,
             l->ink.ffn_post_conv->abs_offset, NULL, T, E, DS4_N_SCONV, 0, 0,
-            NULL, 0, 0,
+            fhist, c->pos0, conv_hist,
             1.0f / sqrtf((float)(DS4_N_SCONV + 1)))) {
         return 0;
     }
     if (!ds4_gpu_add_tensor(c->x, c->ffn_res, c->conv, (uint32_t)(T * E))) {
         return 0;
     }
-    if (c->st) {
+    if (c->st && c->chunked) {
         ink_gpu_state *st = c->st;
-        const uint32_t capv = st->cap_v[visit];
         const uint32_t hist_rows = T < 4 ? T : 4;
+        const uint32_t hist0 = c->pos0 + T - hist_rows;
+        const uint32_t src0 = T - hist_rows;
         if (!ds4_gpu_inkling2_ring_store_tensor(
-                st->kcache[visit], c->kc, T, (uint32_t)kv_dim, capv, 0, 0) ||
-            !ds4_gpu_inkling2_ring_store_tensor(
-                st->vcache[visit], c->vc, T, (uint32_t)kv_dim, capv, 0, 0) ||
-            !ds4_gpu_inkling2_ring_store_tensor(
                 st->khist[visit], c->k, hist_rows, (uint32_t)kv_dim, 4,
-                T - hist_rows, T - hist_rows) ||
+                hist0, src0) ||
             !ds4_gpu_inkling2_ring_store_tensor(
                 st->vhist[visit], c->v, hist_rows, (uint32_t)kv_dim, 4,
-                T - hist_rows, T - hist_rows) ||
+                hist0, src0) ||
             !ds4_gpu_inkling2_ring_store_tensor(
-                st->ahist[visit], c->attnout, hist_rows, E, 4, T - hist_rows,
-                T - hist_rows) ||
+                st->ahist[visit], c->attnout, hist_rows, E, 4, hist0, src0) ||
             !ds4_gpu_inkling2_ring_store_tensor(
-                st->fhist[visit], c->ffn_out, hist_rows, E, 4, T - hist_rows,
-                T - hist_rows)) {
+                st->fhist[visit], c->ffn_out, hist_rows, E, 4, hist0, src0)) {
             return 0;
         }
     }
@@ -480,22 +542,23 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
     return 1;
 }
 
-static int inkling2_gpu_forward(const ds4_model *m, const ds4_weights *w,
-                                const int *tokens, int T, float *logits,
-                                const float *steer, uint32_t steer_rank,
-                                ink_gpu_state *st) {
-    if (!m || !w || !tokens || T <= 0 || !logits) return 1;
-    /* Full-sequence prefill keeps T-sized transients: ~13 GiB of scratch at
-     * 32K on top of the per-visit caches.  Chunked prefill is future work. */
-    if (T > 32768) return 1;
-    const int metal_ok = ds4_gpu_tensor_api_available();
-    if (!metal_ok) return 1;
+static int inkling2_gpu_forward_chunk(const ds4_model *m, const ds4_weights *w,
+                                      const int *tokens, int T, float *logits,
+                                      const float *steer, uint32_t steer_rank,
+                                      ink_gpu_state *st, uint32_t pos0,
+                                      int write_logits) {
+    if (!m || !w || !tokens || T <= 0 || (write_logits && !logits) || !st) {
+        return 1;
+    }
+    if (pos0 + (uint32_t)T > st->cap) return 1;
 
     ink_gpu_ctx c;
     memset(&c, 0, sizeof(c));
     c.m = m;
     c.w = w;
     c.T = (uint32_t)T;
+    c.pos0 = pos0;
+    c.chunked = 1;
     c.E = DS4_N_EMBD;
     c.H = DS4_N_HEAD;
     c.KV = DS4_N_HEAD_KV;
@@ -532,6 +595,8 @@ static int inkling2_gpu_forward(const ds4_model *m, const ds4_weights *w,
     c.sink = ink_gpu_alloc_rows(T, c.H);
     c.kdyn = ink_gpu_alloc_rows(T, (uint64_t)DS4_N_SCONV * c.KV);
     c.vdyn = ink_gpu_alloc_rows(T, (uint64_t)DS4_N_SCONV * c.KV);
+    c.swa_k = ink_gpu_alloc_rows((uint64_t)T + DS4_N_SWA - 1, c.kv_dim);
+    c.swa_v = ink_gpu_alloc_rows((uint64_t)T + DS4_N_SWA - 1, c.kv_dim);
     c.states = ink_gpu_alloc_rows((uint64_t)8 * T, c.E);
     c.mixed = ink_gpu_alloc_rows((uint64_t)4 * T, c.E);
     c.messages = ink_gpu_alloc_rows((uint64_t)4 * T, c.E);
@@ -559,8 +624,9 @@ static int inkling2_gpu_forward(const ds4_model *m, const ds4_weights *w,
     const ds4_gpu_tensor *all[] = {
         c.x, c.prelude, c.prev_end, c.inp, c.norm, c.ffn_in, c.ffn_res,
         c.ffn_out, c.conv, c.qin, c.kin, c.vin, c.q, c.k, c.v, c.kc, c.vc,
-        c.r, c.attn, c.gate, c.attnout, c.sink, c.kdyn, c.vdyn, c.states,
-        c.mixed, c.messages, c.bank[0], c.bank[1], c.bank[2], c.bank[3],
+        c.r, c.attn, c.gate, c.attnout, c.sink, c.kdyn, c.vdyn, c.swa_k,
+        c.swa_v, c.states, c.mixed, c.messages, c.bank[0], c.bank[1],
+        c.bank[2], c.bank[3],
         c.ctrl[0], c.ctrl[1], c.ctrl[2], c.tau, c.tokens, c.logits,
     };
     for (uint32_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
@@ -581,7 +647,8 @@ static int inkling2_gpu_forward(const ds4_model *m, const ds4_weights *w,
     float *tau_host = xmalloc((size_t)T * sizeof(float));
     for (int t = 0; t < T; t++) {
         tau_host[t] = 1.0f + DS4_LOG_SCALE_ALPHA *
-                      logf(fmaxf(1.0f, (float)(t + 1) / (float)DS4_N_LOG_SCALE_FLOOR));
+                      logf(fmaxf(1.0f, (float)(pos0 + (uint32_t)t + 1) /
+                                       (float)DS4_N_LOG_SCALE_FLOOR));
     }
     const int tau_ok = ds4_gpu_tensor_write(c.tau, 0, tau_host,
                                             (uint64_t)T * sizeof(float));
@@ -692,13 +759,16 @@ static int inkling2_gpu_forward(const ds4_model *m, const ds4_weights *w,
     if (prog) fprintf(stderr, "inkprog postlude ok %d\n", ok);
     if (dbg && ok) ink_gpu_debug_row("outmix", c.ffn_in, (uint64_t)T - 1, c.E);
     if (dbg && ok) ink_gpu_debug_row("outnorm", c.norm, (uint64_t)T - 1, c.E);
-    ds4_gpu_tensor *last = ds4_gpu_tensor_view(c.norm,
-            (uint64_t)(T - 1) * c.E * sizeof(float),
-            (uint64_t)c.E * sizeof(float));
-    if (ok && last && !ds4_gpu_matmul_q8_0_tensor(
-            c.logits, m->map, m->size, w->output->abs_offset, c.E,
-            DS4_N_VOCAB, last, 1)) {
-        ok = 0;
+    ds4_gpu_tensor *last = NULL;
+    if (ok && write_logits) {
+        last = ds4_gpu_tensor_view(c.norm,
+                (uint64_t)(T - 1) * c.E * sizeof(float),
+                (uint64_t)c.E * sizeof(float));
+        if (!last || !ds4_gpu_matmul_q8_0_tensor(
+                c.logits, m->map, m->size, w->output->abs_offset, c.E,
+                DS4_N_VOCAB, last, 1)) {
+            ok = 0;
+        }
     }
     ds4_gpu_tensor_free(last);
 
@@ -706,17 +776,17 @@ static int inkling2_gpu_forward(const ds4_model *m, const ds4_weights *w,
     if (dbg) fprintf(stderr, "inkgraph: encoded ok %d T %u n_bank %u\n", ok, c.T, c.n_bank);
     if (ds4_gpu_end_commands() == 0) ok = 0;
 
-    if (ok) {
+    if (ok && write_logits) {
         ok = ds4_gpu_tensor_read(c.logits, 0, logits,
                                  (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
     }
-    if (dbg && ok) {
+    if (dbg && ok && write_logits) {
         int bi = 0;
         for (uint32_t i = 1; i < DS4_N_VOCAB; i++) if (logits[i] > logits[bi]) bi = (int)i;
         fprintf(stderr, "inkgraph: logits %.4f %.4f %.4f argmax %d %.4f\n",
                 logits[0], logits[1], logits[2], bi, logits[bi]);
     }
-    if (getenv("DS4_INK_GRAPH_SUMMARY") && ok) {
+    if (getenv("DS4_INK_GRAPH_SUMMARY") && ok && write_logits) {
         int bi = 0;
         double ss = 0.0;
         for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
@@ -754,16 +824,66 @@ static int inkling2_gpu_forward(const ds4_model *m, const ds4_weights *w,
         }
         free(row);
     }
-    if (ok && DS4_LOGIT_SOFTCAP != 0.0f) {
+    if (ok && write_logits && DS4_LOGIT_SOFTCAP != 0.0f) {
         const float cap = DS4_LOGIT_SOFTCAP;
         for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
             logits[i] = cap * tanhf(logits[i] / cap);
         }
     }
 
-    if (ok && st) st->pos = (uint32_t)T;
     ink_gpu_ctx_free(&c);
     return ok ? 0 : 1;
+}
+
+/* Chunked prefill: run the full 48-visit graph over sub-sequences of
+ * DS4_INK_PREFILL_CHUNK tokens.  Every chunk reads/writes the per-visit KV
+ * caches and conv history rings, so the transient scratch is chunk-sized
+ * instead of T-sized while the state after the last chunk is identical. */
+static int inkling2_gpu_forward(const ds4_model *m, const ds4_weights *w,
+                                const int *tokens, int T, float *logits,
+                                const float *steer, uint32_t steer_rank,
+                                ink_gpu_state *st) {
+    if (!m || !w || !tokens || T <= 0 || !logits) return 1;
+    if (T > 32768) return 1;
+    if (!ds4_gpu_tensor_api_available()) return 1;
+    if ((uint32_t)T > 0x7fffffffu) return 1;
+
+    ink_gpu_state *tmp = NULL;
+    if (!st) {
+        tmp = inkling2_gpu_state_new(w, (uint32_t)T);
+        if (!tmp) return 1;
+        st = tmp;
+    } else if (st->pos != 0 || (uint32_t)T > st->cap) {
+        return 1;
+    }
+
+    uint32_t chunk = 2048;
+    const char *chunk_env = getenv("DS4_INK_PREFILL_CHUNK");
+    if (chunk_env && chunk_env[0]) {
+        const long v = strtol(chunk_env, NULL, 10);
+        if (v > 0 && v <= 65536) chunk = (uint32_t)v;
+    }
+    if (chunk > (uint32_t)T) chunk = (uint32_t)T;
+    /* Balance the chunks so the last one is never a tiny tail: the dense
+     * matmul path rounds differently for very small token counts, and a
+     * one-token tail would move every logit a little. */
+    if ((uint32_t)T > chunk) {
+        const uint32_t nchunks = ((uint32_t)T + chunk - 1) / chunk;
+        chunk = ((uint32_t)T + nchunks - 1) / nchunks;
+    }
+
+    int rc = 0;
+    for (uint32_t off = 0; off < (uint32_t)T && rc == 0; off += chunk) {
+        const uint32_t tc = (uint32_t)T - off < chunk
+                                ? (uint32_t)T - off : chunk;
+        const int last = off + tc == (uint32_t)T;
+        rc = inkling2_gpu_forward_chunk(
+                m, w, tokens + off, (int)tc, last ? logits : NULL,
+                steer, steer_rank, st, off, last);
+    }
+    if (rc == 0) st->pos = (uint32_t)T;
+    inkling2_gpu_state_free(tmp);
+    return rc;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -973,7 +1093,7 @@ static int ink_gpu_layer_decode(ink_gpu_ctx *c, ink_gpu_state *st,
             m->map, m->size, l->ink.attn_rel_bias->abs_offset, 1, H, KV,
             (uint32_t)c->hd, DS4_N_REL, DS4_N_REL_EXTENT, DS4_N_SWA,
             full ? 1u : 0u, full ? 1u : 0u, DS4_N_LOG_SCALE_FLOOR,
-            pos, pos + 1, capv, DS4_LOG_SCALE_ALPHA)) {
+            pos, pos + 1, capv, 0, 0, DS4_LOG_SCALE_ALPHA)) {
         return 0;
     }
 

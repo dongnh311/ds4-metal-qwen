@@ -1313,6 +1313,8 @@ typedef struct {
     int32_t pos0;
     int32_t n_kv;
     int32_t kv_cap;
+    int32_t kv_base;
+    int32_t kv_linear;
     float   log_alpha;
 } ds4_gpu_inkling2_attn_args;
 
@@ -1342,6 +1344,8 @@ int ds4_gpu_inkling2_attn_tensor(
         uint32_t                pos0,
         uint32_t                n_kv,
         uint32_t                kv_cap,
+        uint32_t                kv_base,
+        uint32_t                kv_linear,
         float                   log_alpha);
 
 typedef struct {
@@ -1398,6 +1402,26 @@ typedef struct {
     int32_t rows;
     int32_t width;
     int32_t cap;
+    int32_t base;
+    int32_t pos0;
+} ds4_gpu_inkling2_gather_args;
+
+/* dst[r] = ring[(base+r)%cap] for base+r < pos0, else chunk[base+r-pos0].
+ * Builds the linear sliding-window view used by chunked prefill. */
+int ds4_gpu_inkling2_gather_tensor(
+        ds4_gpu_tensor       *dst,
+        const ds4_gpu_tensor *chunk,
+        const ds4_gpu_tensor *ring,
+        uint32_t                rows,
+        uint32_t                width,
+        uint32_t                cap,
+        uint32_t                base,
+        uint32_t                pos0);
+
+typedef struct {
+    int32_t rows;
+    int32_t width;
+    int32_t cap;
     int32_t pos0;
     int32_t src0;
 } ds4_gpu_inkling2_ring_store_args;
@@ -1425,7 +1449,9 @@ typedef struct {
 
 /* Causal short convolution with optional input-dependent taps.  `w` is an
  * [C][n_conv] f32 matrix in the mapped model; `dyn` is [T][n_heads][n_conv].
- * Prefill semantics: history before t=0 is zero. */
+ * `use_hist` 0 starts with zero history, 1 convolves one token from the
+ * 4-row decode ring, 2 convolves a chunk starting at absolute `hist_pos`.
+ * History before position 0 is zero. */
 int ds4_gpu_inkling2_conv_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *x,
