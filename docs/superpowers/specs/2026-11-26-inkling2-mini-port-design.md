@@ -226,6 +226,11 @@ Steering gate:
 - Full-sequence prefill accepts up to 32K tokens (T-sized transients, ~13 GiB
   of scratch at 32K plus the per-visit caches); decode stays O(1) per token.
   Chunked prefill is the remaining 32K/1M prerequisite.
+- Multi-session batches fall back to the serialized eval path; image syncs are
+  rejected because the vision tower is not part of this build.
+- Incremental and stateless greedy text agree for tens of tokens, then can
+  diverge at a near-tie: their per-step logits differ by ~1e-5 from float
+  accumulation order.  Both paths are individually deterministic.
 - Session payloads serialize the checkpoint, logits and the full 48-visit
   state (live KV rows plus the four history rings).  A Metal round-trip
   restores bit-identical logits: 7.9 MB after a 5-token prompt and 436 MB

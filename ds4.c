@@ -80384,6 +80384,10 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
     if (ds4_model_is_inkling2()) {
         ds4_engine *e = s->engine;
         if (!e) return 1;
+        if (s->sync_image_count > 0) {
+            snprintf(err, errlen, "Inkling 2 Mini vision is not supported by this build");
+            return 1;
+        }
         for (int i = 0; i < prompt->len; i++) {
             if (prompt->v[i] < 0 || prompt->v[i] >= (int)DS4_N_VOCAB) {
                 snprintf(err, errlen, "token id %d at position %d is outside the vocabulary",
@@ -84365,6 +84369,7 @@ static bool ds4_sessions_eval_batch_metal_supported(
      * no native batch path knows the family, so never reach the DeepSeek
      * checks below. */
     if (ds4_model_is_qwen35moe()) return false;
+    if (ds4_model_is_inkling2()) return false;
 #if defined(__APPLE__)
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41)
         return ds41_sessions_batch_supported(items, count, e);
@@ -84983,7 +84988,7 @@ static bool ds4_sessions_eval_batch_with_prefill_metal_supported(
         ds4_session *prefill_session,
         const ds4_tokens *prefill_prompt) {
     if (!items || count <= 0 || !prefill_session || !prefill_prompt ||
-        !prefill_session->engine) {
+        !prefill_session->engine || ds4_model_is_inkling2()) {
         return false;
     }
     ds4_engine *e = prefill_session->engine;
