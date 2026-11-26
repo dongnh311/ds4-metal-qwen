@@ -74,6 +74,7 @@ typedef struct {
     bool min_p_set;
     uint64_t seed;
     bool dump_tokens;
+    const char *inkling2_steer_path;
     const char *dump_logits_path;
     const char *dump_logprobs_path;
     int dump_logprobs_top_k;
@@ -1188,6 +1189,9 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
 
 static int run_inkling2_ref(ds4_engine *engine, const cli_config *cfg) {
     ds4_tokens prompt = {0};
+    if (cfg->gen.inkling2_steer_path) {
+        setenv("DS4_INK_STEER", cfg->gen.inkling2_steer_path, 1);
+    }
     ds4_tokenize_rendered_chat(engine, cfg->gen.prompt ? cfg->gen.prompt : "", &prompt);
     const int n_predict = cfg->gen.n_predict > 0 ? cfg->gen.n_predict : 16;
     const int n_vocab = ds4_engine_vocab_valid_size(engine);
@@ -2066,6 +2070,8 @@ static cli_config parse_options(int argc, char **argv) {
             }
         } else if (!strcmp(arg, "-sys") || !strcmp(arg, "--system")) {
             c.gen.system = need_arg(&i, argc, argv, arg);
+        } else if (!strcmp(arg, "--inkling2-steer")) {
+            c.gen.inkling2_steer_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--raw") || !strcmp(arg, "--raw-prompt")) {
             c.gen.raw_prompt = true;
         } else if (!strcmp(arg, "-m") || !strcmp(arg, "--model")) {

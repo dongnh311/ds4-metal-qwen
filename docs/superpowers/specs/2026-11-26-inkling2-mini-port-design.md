@@ -209,7 +209,11 @@ Steering gate:
   `y -= sum_r v_r (v_r . y)` to the attention output before the post-conv.
   The converted `inkling2-refusal-attn-r2-4-23.f32` loads and changes logits
   without NaNs. Refusal/quality sweeps are still pending.
-- The Metal text graph and 48-visit KV/conv session state are still missing.
+- The reference expert GEMVs and the relative-bias table are now parallel /
+  bounded to the real distances: a 15-token forward dropped from ~12.5 s to
+  ~3.1 s on the M5 Pro (greedy decode ~0.6 s/token, scalar CPU).
+- The Metal text graph and 48-visit KV/conv session state are still missing;
+  prefill recomputes the whole sequence per token until then.
 
 ## Phases and gates
 

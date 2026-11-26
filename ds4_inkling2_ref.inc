@@ -44,6 +44,27 @@ static void ink_ref_matvec_any(float *out, const ds4_model *m, const ds4_tensor 
 
 /* One expert slice of an IQ4_NL tensor. Row order follows GGUF:
  * expert stride = dim[1] rows, row stride = row_bytes. */
+typedef struct {
+    const uint8_t *base;
+    const float   *x;
+    uint64_t       row0;
+    uint64_t       row_bytes;
+    uint64_t       in_dim;
+    float         *out;
+} ink_ref_iq4_ctx;
+
+static void ink_ref_iq4_worker(void *vctx, uint64_t r0, uint64_t r1) {
+    ink_ref_iq4_ctx *ctx = vctx;
+    float *tmp = xmalloc((size_t)ctx->in_dim * sizeof(tmp[0]));
+    for (uint64_t o = r0; o < r1; o++) {
+        dq_iq4_nl(ctx->base + (ctx->row0 + o) * ctx->row_bytes, ctx->in_dim, tmp);
+        float acc = 0.0f;
+        for (uint64_t i = 0; i < ctx->in_dim; i++) acc += tmp[i] * ctx->x[i];
+        ctx->out[o] = acc;
+    }
+    free(tmp);
+}
+
 static void ink_ref_matvec_iq4_expert(float *out, const ds4_model *m, const ds4_tensor *w,
                                       const float *x, uint32_t expert,
                                       uint64_t row0, uint64_t rows) {
@@ -52,16 +73,15 @@ static void ink_ref_matvec_iq4_expert(float *out, const ds4_model *m, const ds4_
     }
     const uint64_t in_dim = w->dim[0];
     const uint64_t row_bytes = routed_expert_row_bytes(w);
-    const uint8_t *base = tensor_data(m, w) +
-                          (uint64_t)expert * w->dim[1] * row_bytes;
-    float *tmp = xmalloc((size_t)in_dim * sizeof(tmp[0]));
-    for (uint64_t o = 0; o < rows; o++) {
-        dq_iq4_nl(base + (row0 + o) * row_bytes, in_dim, tmp);
-        float acc = 0.0f;
-        for (uint64_t i = 0; i < in_dim; i++) acc += tmp[i] * x[i];
-        out[o] = acc;
-    }
-    free(tmp);
+    ink_ref_iq4_ctx ctx = {
+        .base = tensor_data(m, w) + (uint64_t)expert * w->dim[1] * row_bytes,
+        .x = x,
+        .row0 = row0,
+        .row_bytes = row_bytes,
+        .in_dim = in_dim,
+        .out = out,
+    };
+    ds4_parallel_for(rows, ink_ref_iq4_worker, &ctx);
 }
 
 static void ink_ref_matvec_expert_all(float *out, const ds4_model *m, const ds4_tensor *w,
@@ -216,9 +236,11 @@ static void ink_ref_attention(float *out, const float *q, const float *k,
     const float inv_sqrt = 1.0f / sqrtf((float)hd);
 
     float *table = xmalloc((size_t)T * H * extent * sizeof(table[0]));
+    const uint32_t max_dist = T - 1 < extent ? T - 1 : extent - 1;
     for (uint32_t t = 0; t < T; t++) {
         for (uint32_t h = 0; h < H; h++) {
-            for (uint32_t d = 0; d < extent; d++) {
+            const uint32_t fill = t < max_dist ? t : max_dist;
+            for (uint32_t d = 0; d <= fill; d++) {
                 double sum = 0.0;
                 for (uint32_t rr = 0; rr < DS4_N_REL; rr++) {
                     sum += (double)rel_bias[rr + (uint64_t)d * DS4_N_REL] *
@@ -237,6 +259,8 @@ static void ink_ref_attention(float *out, const float *q, const float *k,
             const uint32_t first = (full || t + 1 <= window) ? 0 : t + 1 - window;
             /* the attention sink has score 0 and value 0, so it takes part
              * in the softmax maximum and denominator. */
+            const uint32_t n_scores = t - first + 1;
+            float *scores = xmalloc((size_t)n_scores * sizeof(scores[0]));
             float mx = 0.0f;
             for (uint32_t j = first; j <= t; j++) {
                 const float *kv = k + (uint64_t)j * kv_dim + (uint64_t)kvh * hd;
@@ -244,32 +268,22 @@ static void ink_ref_attention(float *out, const float *q, const float *k,
                 for (uint32_t d = 0; d < hd; d++) dot += qv[d] * kv[d];
                 float score = dot * inv_sqrt;
                 const uint32_t dist = t - j;
-                if (dist < extent) {
-                    score += table[((uint64_t)t * H + h) * extent + dist];
-                } else {
-                    score -= sink[(uint64_t)t * H + h];
-                }
+                score += dist < extent
+                             ? table[((uint64_t)t * H + h) * extent + dist]
+                             : -sink[(uint64_t)t * H + h];
+                scores[j - first] = score;
                 if (score > mx) mx = score;
             }
             double denom = exp((double)-mx); /* the zero-value attention sink */
             float *dst = out + (uint64_t)t * q_dim + (uint64_t)h * hd;
             memset(dst, 0, (size_t)hd * sizeof(dst[0]));
             for (uint32_t j = first; j <= t; j++) {
-                const float *kv = k + (uint64_t)j * kv_dim + (uint64_t)kvh * hd;
-                float dot = 0.0f;
-                for (uint32_t d = 0; d < hd; d++) dot += qv[d] * kv[d];
-                float score = dot * inv_sqrt;
-                const uint32_t dist = t - j;
-                if (dist < extent) {
-                    score += table[((uint64_t)t * H + h) * extent + dist];
-                } else {
-                    score -= sink[(uint64_t)t * H + h];
-                }
-                const double e = exp((double)score - mx);
+                const double e = exp((double)scores[j - first] - mx);
                 denom += e;
                 const float *vv = v + (uint64_t)j * kv_dim + (uint64_t)kvh * hd;
                 for (uint32_t d = 0; d < hd; d++) dst[d] += (float)(e * vv[d]);
             }
+            free(scores);
             const float inv = (float)(1.0 / denom);
             for (uint32_t d = 0; d < hd; d++) dst[d] *= inv;
         }
