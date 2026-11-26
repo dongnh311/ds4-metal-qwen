@@ -223,6 +223,9 @@ Steering gate:
   wraps the 1024-row SWA rings produces identical output on both paths.
 - A sync whose prompt extends the checkpoint reuses the state and feeds only
   the new suffix through decode; a divergent prompt rebuilds from scratch.
+- Full-sequence prefill accepts up to 32K tokens (T-sized transients, ~13 GiB
+  of scratch at 32K plus the per-visit caches); decode stays O(1) per token.
+  Chunked prefill is the remaining 32K/1M prerequisite.
 - Session payloads serialize the checkpoint, logits and the full 48-visit
   state (live KV rows plus the four history rings).  A Metal round-trip
   restores bit-identical logits: 7.9 MB after a 5-token prompt and 436 MB

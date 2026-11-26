@@ -485,7 +485,9 @@ static int inkling2_gpu_forward(const ds4_model *m, const ds4_weights *w,
                                 const float *steer, uint32_t steer_rank,
                                 ink_gpu_state *st) {
     if (!m || !w || !tokens || T <= 0 || !logits) return 1;
-    if (T > 8192) return 1;
+    /* Full-sequence prefill keeps T-sized transients: ~13 GiB of scratch at
+     * 32K on top of the per-visit caches.  Chunked prefill is future work. */
+    if (T > 32768) return 1;
     const int metal_ok = ds4_gpu_tensor_api_available();
     if (!metal_ok) return 1;
 
