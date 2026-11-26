@@ -174,3 +174,151 @@ kernel void kernel_inkling2_attn(
     device float * dst = out + ((uint64_t) t * args.H + h) * args.hd;
     for (int d = 0; d < args.hd; ++d) dst[d] = acc[d] * inv;
 }
+
+// Depth mix: RMS-normalize every block state and the current row, score them
+// against 1..3 learned queries, softmax over states and return the weighted
+// sum for each query.  states is [n_states][T][E] with cur as the last plane.
+
+struct ds4_metal_args_inkling2_mix {
+    int32_t n_states;
+    int32_t T;
+    int32_t E;
+    int32_t nq;
+    float   eps;
+    float   score_scale;
+};
+
+kernel void kernel_inkling2_mix(
+        constant ds4_metal_args_inkling2_mix & args,
+        device const float * states [[buffer(1)]],
+        device const float * query  [[buffer(2)]],
+        device       float * out    [[buffer(3)]],
+        uint tgpig  [[threadgroup_position_in_grid]],
+        ushort ti   [[thread_index_in_threadgroup]],
+        ushort ntg  [[threads_per_threadgroup]]) {
+    threadgroup float red[256];
+    threadgroup float norm_scale[8];
+    threadgroup float scores[8];
+    threadgroup float weights[8];
+
+    const int t  = (int) (tgpig / (uint) args.nq);
+    const int qi = (int) (tgpig % (uint) args.nq);
+    const int E  = args.E;
+    const int ns = args.n_states;
+
+    // RMS scale of each state at this token.
+    for (int s = 0; s < ns; ++s) {
+        float ss = 0.0f;
+        device const float * row = states + ((uint64_t) s * args.T + t) * E;
+        for (int e = ti; e < E; e += ntg) ss += row[e] * row[e];
+        red[ti] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int stride = ntg / 2; stride > 0; stride >>= 1) {
+            if (ti < stride) red[ti] += red[ti + stride];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (ti == 0) norm_scale[s] = rsqrt(red[0] / (float) E + args.eps);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Query scores against the normalized states.
+    device const float * qv = query + (uint64_t) qi * E;
+    for (int s = 0; s < ns; ++s) {
+        float dot = 0.0f;
+        device const float * row = states + ((uint64_t) s * args.T + t) * E;
+        for (int e = ti; e < E; e += ntg) dot += row[e] * norm_scale[s] * qv[e];
+        red[ti] = dot;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int stride = ntg / 2; stride > 0; stride >>= 1) {
+            if (ti < stride) red[ti] += red[ti + stride];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (ti == 0) scores[s] = red[0] * args.score_scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (ti == 0) {
+        float mx = -1e30f;
+        for (int s = 0; s < ns; ++s) mx = max(mx, scores[s]);
+        float sum = 0.0f;
+        for (int s = 0; s < ns; ++s) {
+            weights[s] = exp(scores[s] - mx);
+            sum += weights[s];
+        }
+        const float inv = 1.0f / sum;
+        for (int s = 0; s < ns; ++s) weights[s] *= inv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float * dst = out + ((uint64_t) qi * args.T + t) * E;
+    for (int e = ti; e < E; e += ntg) {
+        float acc = 0.0f;
+        for (int s = 0; s < ns; ++s) {
+            acc += weights[s] * norm_scale[s] *
+                   states[((uint64_t) s * args.T + t) * E + e];
+        }
+        dst[e] = acc;
+    }
+}
+
+// Loop control: concatenated RMS over [cur; message], a rank-64 bottleneck,
+// then out = (1 - tanh(forget . g)) * cur + tanh(gain . g) * message.
+
+struct ds4_metal_args_inkling2_control {
+    int32_t E;
+    int32_t rank;
+    float   eps;
+};
+
+kernel void kernel_inkling2_control(
+        constant ds4_metal_args_inkling2_control & args,
+        device const float * cur    [[buffer(1)]],
+        device const float * msg    [[buffer(2)]],
+        device const float * down   [[buffer(3)]],
+        device const float * gain   [[buffer(4)]],
+        device const float * forget [[buffer(5)]],
+        device       float * out    [[buffer(6)]],
+        uint tgpig  [[threadgroup_position_in_grid]],
+        ushort ti   [[thread_index_in_threadgroup]],
+        ushort ntg  [[threads_per_threadgroup]]) {
+    threadgroup float red[256];
+    threadgroup float gate[64];
+
+    const uint64_t row = (uint64_t) tgpig * args.E;
+    const int E = args.E;
+    const int R = args.rank;
+
+    float ss = 0.0f;
+    for (int i = ti; i < E; i += ntg) {
+        ss += cur[row + i] * cur[row + i] + msg[row + i] * msg[row + i];
+    }
+    red[ti] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int stride = ntg / 2; stride > 0; stride >>= 1) {
+        if (ti < stride) red[ti] += red[ti + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float scale;
+    if (ti == 0) scale = rsqrt(red[0] / (float)(2 * E) + args.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int r = ti; r < R; r += ntg) {
+        float acc = 0.0f;
+        device const float * dr = down + (uint64_t) r * 2 * E;
+        for (int i = 0; i < E; ++i) {
+            acc += dr[i] * cur[row + i];
+            acc += dr[E + i] * msg[row + i];
+        }
+        gate[r] = acc * scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int e = ti; e < E; e += ntg) {
+        float ag = 0.0f, af = 0.0f;
+        for (int r = 0; r < R; ++r) {
+            ag += gain[(uint64_t) e * R + r] * gate[r];
+            af += forget[(uint64_t) e * R + r] * gate[r];
+        }
+        out[row + e] = (1.0f - tanh(af)) * cur[row + e] + tanh(ag) * msg[row + e];
+    }
+}

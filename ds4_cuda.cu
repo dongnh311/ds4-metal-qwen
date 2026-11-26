@@ -27589,6 +27589,8 @@ static int cuda_current_tier(void) {
 extern "C" int ds4_gpu_inkling2_conv_tensor(...) { return 0; }
 extern "C" int ds4_gpu_inkling2_clip_tensor(...) { return 0; }
 extern "C" int ds4_gpu_inkling2_attn_tensor(...) { return 0; }
+extern "C" int ds4_gpu_inkling2_mix_tensor(...) { return 0; }
+extern "C" int ds4_gpu_inkling2_control_tensor(...) { return 0; }
 
 /* ===== GLM 5.2 stubs (to be implemented; fail loudly) ===== */
 #pragma GCC diagnostic push

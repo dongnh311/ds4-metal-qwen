@@ -122,6 +122,81 @@ static void ink_ref_dump6(const char *tag, const float *p, uint32_t n) {
 }
 
 
+/* Debug: run the Metal loop control on the same inputs and compare. */
+static void ink_ref_gpu_control_test(const ds4_model *m, const float *cur,
+                                     const float *msg, const ds4_tensor *down,
+                                     const ds4_tensor *gain, const ds4_tensor *forget,
+                                     const float *expect, uint32_t T, uint32_t E,
+                                     const char *tag, uint32_t phys) {
+    const uint64_t abytes = (uint64_t)T * E * sizeof(float);
+    ds4_gpu_tensor *gc = ds4_gpu_tensor_alloc(abytes);
+    ds4_gpu_tensor *gm = ds4_gpu_tensor_alloc(abytes);
+    ds4_gpu_tensor *go = ds4_gpu_tensor_alloc(abytes);
+    if (gc && gm && go) {
+        ds4_gpu_tensor_write(gc, 0, cur, abytes);
+        ds4_gpu_tensor_write(gm, 0, msg, abytes);
+        const int ok = ds4_gpu_inkling2_control_tensor(
+                go, gc, gm, m->map, m->size, down->abs_offset, gain->abs_offset,
+                forget->abs_offset, T, E, DS4_N_LOOP_RANK, DS4_RMS_EPS);
+        float *out = xmalloc((size_t)abytes);
+        double maxdiff = 0.0;
+        if (ok && ds4_gpu_tensor_read(go, 0, out, abytes) != 0) {
+            for (uint32_t i = 0; i < T * E; i++) {
+                const double d = fabs((double)out[i] - expect[i]);
+                if (d > maxdiff) maxdiff = d;
+            }
+        }
+        fprintf(stderr, "inkgpu ctrl-%s phys %u ok %d maxdiff %.6f\n",
+                tag, phys, ok, maxdiff);
+        free(out);
+    }
+    ds4_gpu_tensor_free(go);
+    ds4_gpu_tensor_free(gm);
+    ds4_gpu_tensor_free(gc);
+}
+
+/* Debug: run the Metal depth mix on the same inputs and compare. */
+static void ink_ref_gpu_mix_test(const ds4_model *m, float *const *bank,
+                                 uint32_t n_bank, const float *cur,
+                                 const float *expect, uint32_t nq, uint32_t T,
+                                 uint32_t E, uint64_t query_off, const char *tag,
+                                 uint32_t phys) {
+    const uint32_t ns = n_bank + 1;
+    if (ns > 8) return;
+    const uint64_t st_bytes = (uint64_t)ns * T * E * sizeof(float);
+    const uint64_t out_bytes = (uint64_t)nq * T * E * sizeof(float);
+    float *states = xmalloc((size_t)st_bytes);
+    for (uint32_t b = 0; b < n_bank; b++) {
+        memcpy(states + (uint64_t)b * T * E, bank[b], (size_t)T * E * sizeof(float));
+    }
+    memcpy(states + (uint64_t)n_bank * T * E, cur, (size_t)T * E * sizeof(float));
+    ds4_gpu_tensor *gs = ds4_gpu_tensor_alloc(st_bytes);
+    ds4_gpu_tensor *go = ds4_gpu_tensor_alloc(out_bytes);
+    if (gs && go) {
+        ds4_gpu_tensor_write(gs, 0, states, st_bytes);
+        const int ok = ds4_gpu_inkling2_mix_tensor(
+                go, gs, m->map, m->size, query_off, ns, T, E, nq, DS4_RMS_EPS);
+        float *out = xmalloc((size_t)out_bytes);
+        double maxdiff = 0.0;
+        double per_q[8] = {0};
+        if (ok && ds4_gpu_tensor_read(go, 0, out, out_bytes) != 0) {
+            for (uint64_t i = 0; i < (uint64_t)nq * T * E; i++) {
+                const double d = fabs((double)out[i] - expect[i]);
+                if (d > maxdiff) maxdiff = d;
+                const uint32_t q = (uint32_t)(i / ((uint64_t)T * E));
+                if (q < 8 && d > per_q[q]) per_q[q] = d;
+            }
+        }
+        fprintf(stderr, "inkgpu mix-%s phys %u nq %u ns %u ok %d maxdiff %.6f"
+                        " q0 %.6f q1 %.6f q2 %.6f\n",
+                tag, phys, nq, ns, ok, maxdiff, per_q[0], per_q[1], per_q[2]);
+        free(out);
+    }
+    ds4_gpu_tensor_free(go);
+    ds4_gpu_tensor_free(gs);
+    free(states);
+}
+
 /* Depth mix: RMS each bank state plus cur, score with learned queries, softmax,
  * weighted sum. out layout [nq][T][E]. */
 static void ink_ref_mix(float *out, float **blocks, uint32_t n_blocks,
@@ -173,8 +248,15 @@ static void ink_ref_control(float *out, const float *cur, const float *msg,
     float *gate = xmalloc((size_t)rank * sizeof(gate[0]));
     float *g = xmalloc((size_t)E * sizeof(g[0]));
     float *f = xmalloc((size_t)E * sizeof(f[0]));
-    rms_norm_no_weight(cat, cur, E, DS4_RMS_EPS);
-    rms_norm_no_weight(cat + E, msg, E, DS4_RMS_EPS);
+    double ss = 0.0;
+    for (uint32_t i = 0; i < E; i++) {
+        ss += (double)cur[i] * cur[i] + (double)msg[i] * msg[i];
+    }
+    const float rms_scale = 1.0f / sqrtf((float)(ss / (double)(2 * E)) + DS4_RMS_EPS);
+    for (uint32_t i = 0; i < E; i++) {
+        cat[i] = cur[i] * rms_scale;
+        cat[E + i] = msg[i] * rms_scale;
+    }
     matvec_f32(gate, m, down, cat);
     matvec_f32(g, m, gain, gate);
     matvec_f32(f, m, forget, gate);
@@ -337,6 +419,10 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
         ink_ref_mix(mixed, c->bank, c->n_bank, x,
                     tensor_data(m, l->ink.attn_res_query), nq, T, E);
         if (dump) ink_ref_dump6("mixq", mixed + (uint64_t)(T - 1) * E, E);
+        if (dump && getenv("DS4_INK_GPU_TEST")) {
+            ink_ref_gpu_mix_test(m, c->bank, c->n_bank, x, mixed, nq, T, E,
+                                 l->ink.attn_res_query->abs_offset, "attn", phys);
+        }
         for (uint32_t j = 0; j < 3; j++) {
             const uint32_t src = full ? j : 0;
             inputs[j] = mixed + (uint64_t)src * T * E;
@@ -359,6 +445,11 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
                 ink_ref_control(dst + (uint64_t)t * E, inputs[j] + (uint64_t)t * E,
                                 msg + (uint64_t)t * E, down, gain, forget, m, E,
                                 DS4_N_LOOP_RANK);
+            }
+            if (dump && getenv("DS4_INK_GPU_TEST")) {
+                ink_ref_gpu_control_test(m, inputs[j], msg, down, gain, forget,
+                                         dst, T, E,
+                                         j == 0 ? "q" : j == 1 ? "k" : "v", phys);
             }
             inputs[j] = dst;
         }
@@ -690,6 +781,10 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
     if (l->ink.ffn_res_query) {
         ink_ref_mix(ffn_in, c->bank, c->n_bank, x,
                     tensor_data(m, l->ink.ffn_res_query), 1, T, E);
+        if (dump && getenv("DS4_INK_GPU_TEST")) {
+            ink_ref_gpu_mix_test(m, c->bank, c->n_bank, x, ffn_in, 1, T, E,
+                                 l->ink.ffn_res_query->abs_offset, "ffn", phys);
+        }
     } else {
         memcpy(ffn_in, x, (size_t)T * E * sizeof(ffn_in[0]));
     }
@@ -701,6 +796,12 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
                             msg + (uint64_t)t * E,
                             l->ink.loop_ffn_ctrl_down, l->ink.loop_ffn_ctrl_gain,
                             l->ink.loop_ffn_ctrl_forget, m, E, DS4_N_LOOP_RANK);
+        }
+        if (dump && getenv("DS4_INK_GPU_TEST")) {
+            ink_ref_gpu_control_test(m, ffn_in, msg, l->ink.loop_ffn_ctrl_down,
+                                     l->ink.loop_ffn_ctrl_gain,
+                                     l->ink.loop_ffn_ctrl_forget,
+                                     controlled, T, E, "ffn", phys);
         }
         memcpy(ffn_in, controlled, (size_t)T * E * sizeof(controlled[0]));
         free(controlled);

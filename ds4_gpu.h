@@ -1223,6 +1223,51 @@ int ds4_gpu_dsv41_norm_bf16(
 #endif
 
 typedef struct {
+    int32_t E;
+    int32_t rank;
+    float   eps;
+} ds4_gpu_inkling2_control_args;
+
+/* out = (1 - tanh(forget . g)) * cur + tanh(gain . g) * message, g the
+ * rank-wide projection of the concatenated RMS-normalized [cur; message]. */
+int ds4_gpu_inkling2_control_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *cur,
+        const ds4_gpu_tensor *message,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                down_offset,
+        uint64_t                gain_offset,
+        uint64_t                forget_offset,
+        uint32_t                T,
+        uint32_t                E,
+        uint32_t                rank,
+        float                   eps);
+
+typedef struct {
+    int32_t n_states;
+    int32_t T;
+    int32_t E;
+    int32_t nq;
+    float   eps;
+    float   score_scale;
+} ds4_gpu_inkling2_mix_args;
+
+/* Depth mix over [n_states][T][E] normalized states (cur is the last plane)
+ * with [nq][E] learned queries; output [nq][T][E]. */
+int ds4_gpu_inkling2_mix_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *states,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                query_offset,
+        uint32_t                n_states,
+        uint32_t                T,
+        uint32_t                E,
+        uint32_t                nq,
+        float                   eps);
+
+typedef struct {
     int32_t T;
     int32_t H;
     int32_t KV;

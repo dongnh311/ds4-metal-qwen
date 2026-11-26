@@ -121,8 +121,12 @@ expert matmuls. New kernels or variants:
   `metal/inkling2.metal` + `ds4_gpu_inkling2_conv_tensor`; verified against
   the CPU reference on a static 2304-channel post-conv and the dynamic
   1024-channel K conv (maxdiff 0.0);
-- depth mix (concat block bank + RMS + query attention);
-- loop control (concat RMS + rank-64 down/gain/forget);
+- depth mix (concat block bank + RMS + query attention) — **done**:
+  `kernel_inkling2_mix`; verified nq=1 and nq=3 (maxdiff 4e-6);
+- loop control (concat RMS + rank-64 down/gain/forget) — **done**:
+  `kernel_inkling2_control`; verified all four controls (maxdiff 5e-5).
+  The reference now RMS-normalizes the concatenated [cur; message], matching
+  llama.cpp instead of normalizing each half separately;
 - SiTU MoE activation with per-expert scales;
 - final logit softcap (may already exist for GLM).
 
