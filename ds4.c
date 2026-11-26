@@ -528,6 +528,7 @@ typedef enum {
     DS4_MODEL_FAMILY_DEEPSEEK41 = 2,
     DS4_MODEL_FAMILY_QWEN4_EXP = 3,
     DS4_MODEL_FAMILY_QWEN35_MOE = 4,
+    DS4_MODEL_FAMILY_INKLING2 = 5,
 } ds4_model_family;
 
 typedef enum {
@@ -539,6 +540,7 @@ typedef enum {
     DS4_VARIANT_QWEN4_EXP = 5,
     DS4_VARIANT_QWEN4_MINI = 6,
     DS4_VARIANT_QWEN35_MOE = 7,
+    DS4_VARIANT_INKLING2 = 8,
 } ds4_variant;
 
 typedef struct {
@@ -599,6 +601,22 @@ typedef struct {
     float compress_rope_freq_base;
     float kda_gate_lower_bound;
     uint64_t rope_orig_ctx;
+    /* Inkling 2 Mini: 24 physical blocks run as 48 visits through the loop
+     * core, with a relative-position attention bias and a short convolution. */
+    uint32_t n_phys_layer;
+    uint32_t n_loop_start;
+    uint32_t n_loop_end;
+    uint32_t n_loop_passes;
+    uint32_t n_loop_rank;
+    uint32_t n_attn_res_block;
+    uint32_t n_rel;
+    uint32_t n_rel_extent;
+    uint32_t n_sconv;
+    uint32_t n_vocab_valid;
+    float situ_beta;
+    float situ_linear_beta;
+    float route_scale;
+    float logit_softcap;
 } ds4_shape;
 
 static const ds4_shape DS4_SHAPE_FLASH = {
@@ -911,6 +929,46 @@ static const ds4_shape DS4_SHAPE_QWEN35_MOE = {
     .rope_orig_ctx = 262144,
 };
 
+/* Inkling 2 Mini: 24 physical blocks, the middle 12 run 3 passes. The engine
+ * sees 48 visits: every visit owns its KV/conv state, visits 24..47 share the
+ * physical weights of blocks 6..17. No RoPE: full-attention layers use the
+ * relative-position bias table. */
+static const ds4_shape DS4_SHAPE_INKLING2 = {
+    .name = "Inkling 2 Mini",
+    .family = DS4_MODEL_FAMILY_INKLING2,
+    .variant = DS4_VARIANT_INKLING2,
+    .n_layer = 48,
+    .n_embd = 2304,
+    .n_vocab = 201024,
+    .n_vocab_valid = 200058,
+    .n_head = 24,
+    .n_head_kv = 8,
+    .n_head_dim = 128,
+    .n_value_dim = 128,
+    .n_rot = 0,
+    .n_expert = 128,
+    .n_expert_used = 8,
+    .n_expert_shared = 0,
+    .n_ff_exp = 1152,
+    .n_swa = 1024,
+    .n_hc = 1,
+    .n_phys_layer = 24,
+    .n_loop_start = 6,
+    .n_loop_end = 18,
+    .n_loop_passes = 3,
+    .n_loop_rank = 64,
+    .n_attn_res_block = 6,
+    .n_rel = 16,
+    .n_rel_extent = 1024,
+    .n_sconv = 4,
+    .situ_beta = 4.0f,
+    .situ_linear_beta = 25.0f,
+    .route_scale = 8.0f,
+    .logit_softcap = 30.0f,
+    .rms_eps = 1.0e-6f,
+    .rope_orig_ctx = 1048576,
+};
+
 static ds4_shape g_ds4_shape = {
     .name = "DeepSeek V4 Flash",
     .family = DS4_MODEL_FAMILY_DEEPSEEK4,
@@ -998,6 +1056,20 @@ static uint32_t g_ds4_compress_ratios[DS4_MAX_LAYER] = {0};
 #define DS4_COMPRESS_ROPE_FREQ_BASE   (g_ds4_shape.compress_rope_freq_base)
 #define DS4_KDA_GATE_LOWER_BOUND       (g_ds4_shape.kda_gate_lower_bound)
 #define DS4_ROPE_ORIG_CTX             (g_ds4_shape.rope_orig_ctx)
+#define DS4_N_PHYS_LAYER              (g_ds4_shape.n_phys_layer)
+#define DS4_N_LOOP_START              (g_ds4_shape.n_loop_start)
+#define DS4_N_LOOP_END                (g_ds4_shape.n_loop_end)
+#define DS4_N_LOOP_PASSES             (g_ds4_shape.n_loop_passes)
+#define DS4_N_LOOP_RANK               (g_ds4_shape.n_loop_rank)
+#define DS4_N_ATTN_RES_BLOCK          (g_ds4_shape.n_attn_res_block)
+#define DS4_N_REL                     (g_ds4_shape.n_rel)
+#define DS4_N_REL_EXTENT              (g_ds4_shape.n_rel_extent)
+#define DS4_N_SCONV                   (g_ds4_shape.n_sconv)
+#define DS4_N_VOCAB_VALID             (g_ds4_shape.n_vocab_valid)
+#define DS4_SITU_BETA                 (g_ds4_shape.situ_beta)
+#define DS4_SITU_LINEAR_BETA          (g_ds4_shape.situ_linear_beta)
+#define DS4_ROUTE_SCALE               (g_ds4_shape.route_scale)
+#define DS4_LOGIT_SOFTCAP             (g_ds4_shape.logit_softcap)
 #define DS4_N_HC_LOWRANK              (g_ds4_shape.n_hc_lowrank)
 #define DS4_N_LIN_K_HEAD              (g_ds4_shape.n_lin_k_head)
 #define DS4_N_LIN_V_HEAD              (g_ds4_shape.n_lin_v_head)
@@ -1045,6 +1117,17 @@ static bool ds4_glm53_layer_is_kda(uint32_t il) {
 
 static bool ds4_model_is_qwen4(void) {
     return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN4_EXP;
+}
+
+static bool ds4_model_is_inkling2(void) {
+    return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2;
+}
+
+/* Cache slot -> physical block for the looped model. */
+static uint32_t ds4_inkling2_phys(uint32_t visit) {
+    if (visit < DS4_N_PHYS_LAYER) return visit;
+    return DS4_N_LOOP_START +
+           (visit - DS4_N_PHYS_LAYER) % (DS4_N_LOOP_END - DS4_N_LOOP_START);
 }
 
 /* Trunk layers repeat 3 GDN + 1 full attention; the MTP block is attention. */
@@ -4998,15 +5081,55 @@ typedef struct {
     ds4_tensor *nextn_hc_head_norm;
     ds4_tensor *nextn_hc_head_down;
     ds4_tensor *nextn_hc_head_up;
+    /* Inkling 2 Mini-only tensors. Kept in a nested struct so the shared
+     * family fields above stay untouched. The loop visits reuse the same
+     * pointers for blocks 6..17. */
+    struct {
+        ds4_tensor *attn_gate;
+        ds4_tensor *attn_q_clip;
+        ds4_tensor *attn_rel;
+        ds4_tensor *attn_rel_bias;
+        ds4_tensor *attn_rel_clip;
+        ds4_tensor *attn_sink_proj;
+        ds4_tensor *attn_k_conv;
+        ds4_tensor *attn_v_conv;
+        ds4_tensor *attn_post_conv;
+        ds4_tensor *ffn_post_conv;
+        ds4_tensor *attn_q_inp_norm;
+        ds4_tensor *attn_k_inp_norm;
+        ds4_tensor *attn_v_inp_norm;
+        ds4_tensor *attn_k_conv_proj;
+        ds4_tensor *attn_v_conv_proj;
+        ds4_tensor *attn_res_query;
+        ds4_tensor *ffn_res_query;
+        ds4_tensor *loop_msg_query;
+        ds4_tensor *loop_q_ctrl_down;
+        ds4_tensor *loop_q_ctrl_gain;
+        ds4_tensor *loop_q_ctrl_forget;
+        ds4_tensor *loop_k_ctrl_down;
+        ds4_tensor *loop_k_ctrl_gain;
+        ds4_tensor *loop_k_ctrl_forget;
+        ds4_tensor *loop_v_ctrl_down;
+        ds4_tensor *loop_v_ctrl_gain;
+        ds4_tensor *loop_v_ctrl_forget;
+        ds4_tensor *loop_ffn_ctrl_down;
+        ds4_tensor *loop_ffn_ctrl_gain;
+        ds4_tensor *loop_ffn_ctrl_forget;
+        ds4_tensor *ffn_gate_up_exps;
+        ds4_tensor *ffn_gate_up_exps_scale;
+        ds4_tensor *ffn_down_exps_scale;
+    } ink;
 } ds4_layer_weights;
 
 typedef struct {
     ds4_tensor *token_embd;
+    ds4_tensor *token_norm;
     ds4_tensor *output_hc_base;
     ds4_tensor *output_hc_fn;
     ds4_tensor *output_hc_scale;
     ds4_tensor *output_norm;
     ds4_tensor *output;
+    ds4_tensor *output_res_query;
     ds4_tensor *output_hc_norm;
     ds4_tensor *output_hc_down;
     ds4_tensor *output_hc_up;
@@ -5644,7 +5767,8 @@ static void tensor_expect_routed_expert(
 static bool weights_have_output_head(const ds4_weights *w) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 ||
-        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35_MOE) {
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35_MOE ||
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2) {
         return w && w->output_norm && w->output;
     }
     if (ds4_model_is_qwen4()) {
@@ -5661,7 +5785,8 @@ static bool weights_have_output_head(const ds4_weights *w) {
 static bool weights_have_partial_output_head(const ds4_weights *w) {
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 ||
-        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35_MOE) {
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35_MOE ||
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2) {
         return w && (w->output_norm || w->output);
     }
     if (ds4_model_is_qwen4()) {
@@ -6388,12 +6513,143 @@ static void weights_validate_qwen35moe_layout(const ds4_weights *w, uint32_t lay
             DS4_MODEL_SHAPE_NAME, DS4_N_LAYER - DS4_N_NEXTN_PREDICT, n_q5k, n_q4k);
 }
 
+static void weights_validate_inkling2_layout(const ds4_weights *w,
+                                             uint32_t layer_start, uint32_t layer_end,
+                                             bool require_token_embd, bool require_output) {
+    if (!w) ds4_die("internal error: missing weights while validating Inkling layout");
+    if (layer_end == UINT32_MAX) layer_end = DS4_N_PHYS_LAYER - 1u;
+    if (layer_start > layer_end || layer_end >= DS4_N_PHYS_LAYER) {
+        ds4_die("invalid Inkling physical layer range");
+    }
+    if (require_token_embd && !w->token_embd) ds4_die("required token embedding tensor is missing");
+    if (w->token_embd) {
+        tensor_expect_qwen4_dense_layout(w->token_embd, 2, DS4_N_EMBD, DS4_N_VOCAB, 0);
+        tensor_expect_layout(w->token_norm, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+    }
+    const bool have_output = weights_have_output_head(w);
+    if (require_output && !have_output) ds4_die("required output head tensors are missing");
+    if (have_output) {
+        tensor_expect_layout(w->output_norm, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+        tensor_expect_layout(w->output_res_query, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+        tensor_expect_qwen4_dense_layout(w->output, 2, DS4_N_EMBD, DS4_N_VOCAB, 0);
+    }
+
+    for (uint32_t il = layer_start; il <= layer_end; il++) {
+        const ds4_layer_weights *l = &w->layer[il];
+        const bool full_attn = l->ink.attn_q_inp_norm != NULL;
+        if (!l->attn_q || !l->attn_k || !l->attn_v || !l->attn_output || !l->ink.attn_gate ||
+            !l->ink.attn_rel || !l->ink.attn_rel_bias || !l->ink.attn_rel_clip ||
+            !l->ink.attn_sink_proj || !l->ink.attn_k_conv || !l->ink.attn_v_conv ||
+            !l->ink.attn_post_conv || !l->ink.ffn_post_conv || !l->ink.ffn_res_query ||
+            !l->ffn_norm || !l->ffn_gate_inp || !l->ffn_exp_probs_b ||
+            !l->ink.ffn_gate_up_exps || !l->ffn_down_exps) {
+            fprintf(stderr, "ds4: required Inkling tensors for layer %u are missing\n", il);
+            exit(1);
+        }
+        if (full_attn) {
+            tensor_expect_layout(l->ink.attn_q_inp_norm, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+            tensor_expect_layout(l->ink.attn_k_inp_norm, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+            tensor_expect_layout(l->ink.attn_v_inp_norm, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+            tensor_expect_qwen4_dense_layout(l->ink.attn_k_conv_proj, 2, DS4_N_EMBD,
+                                             (uint64_t)DS4_N_SCONV * DS4_N_HEAD_KV, 0);
+            tensor_expect_qwen4_dense_layout(l->ink.attn_v_conv_proj, 2, DS4_N_EMBD,
+                                             (uint64_t)DS4_N_SCONV * DS4_N_HEAD_KV, 0);
+        } else {
+            tensor_expect_layout(l->attn_norm, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+        }
+        if (il > 0) {
+            if (full_attn) {
+                tensor_expect_layout(l->ink.attn_res_query, DS4_TENSOR_F32, 2, DS4_N_EMBD, 3, 0);
+            } else {
+                tensor_expect_layout(l->ink.attn_res_query, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+            }
+        }
+
+        tensor_expect_qwen4_dense_layout(l->attn_q, 2, DS4_N_EMBD,
+                                         (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM, 0);
+        tensor_expect_qwen4_dense_layout(l->attn_k, 2, DS4_N_EMBD,
+                                         (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM, 0);
+        tensor_expect_qwen4_dense_layout(l->attn_v, 2, DS4_N_EMBD,
+                                         (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM, 0);
+        tensor_expect_qwen4_dense_layout(l->attn_output, 2,
+                                         (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM, DS4_N_EMBD, 0);
+        tensor_expect_qwen4_dense_layout(l->ink.attn_gate, 2, DS4_N_EMBD,
+                                         (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM, 0);
+        tensor_expect_qwen4_dense_layout(l->ink.attn_rel, 2, DS4_N_EMBD,
+                                         (uint64_t)DS4_N_REL * DS4_N_HEAD, 0);
+        tensor_expect_layout(l->ink.attn_rel_bias, DS4_TENSOR_F32, 2, DS4_N_REL,
+                             DS4_N_REL_EXTENT, 0);
+        tensor_expect_layout(l->ink.attn_rel_clip, DS4_TENSOR_F32, 2, DS4_N_REL,
+                             DS4_N_HEAD, 0);
+        tensor_expect_layout(l->ink.attn_q_clip, DS4_TENSOR_F32, 2, DS4_N_HEAD_DIM,
+                             DS4_N_HEAD, 0);
+        if (l->ink.attn_sink_proj->type != DS4_TENSOR_Q8_0 &&
+            l->ink.attn_sink_proj->type != DS4_TENSOR_BF16) {
+            ds4_die("Inkling attn_sink_proj must be Q8_0 or BF16");
+        }
+        tensor_expect_layout(l->ink.attn_sink_proj, l->ink.attn_sink_proj->type, 2,
+                             DS4_N_EMBD, DS4_N_HEAD, 0);
+        tensor_expect_layout(l->ink.attn_k_conv, DS4_TENSOR_F32, 2, DS4_N_SCONV,
+                             (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM, 0);
+        tensor_expect_layout(l->ink.attn_v_conv, DS4_TENSOR_F32, 2, DS4_N_SCONV,
+                             (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM, 0);
+        tensor_expect_layout(l->ink.attn_post_conv, DS4_TENSOR_F32, 2, DS4_N_SCONV, DS4_N_EMBD, 0);
+        tensor_expect_layout(l->ink.ffn_post_conv, DS4_TENSOR_F32, 2, DS4_N_SCONV, DS4_N_EMBD, 0);
+        tensor_expect_layout(l->ink.ffn_res_query, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+
+        tensor_expect_layout(l->ffn_norm, DS4_TENSOR_F32, 1, DS4_N_EMBD, 0, 0);
+        tensor_expect_layout(l->ffn_gate_inp, DS4_TENSOR_F32, 2, DS4_N_EMBD, DS4_N_EXPERT, 0);
+        tensor_expect_layout(l->ffn_exp_probs_b, DS4_TENSOR_F32, 1, DS4_N_EXPERT, 0, 0);
+        tensor_expect_qwen4_expert_layout(l->ink.ffn_gate_up_exps, DS4_N_EMBD,
+                                          2u * DS4_N_FF_EXP, DS4_N_EXPERT);
+        tensor_expect_qwen4_expert_layout(l->ffn_down_exps, DS4_N_FF_EXP,
+                                          DS4_N_EMBD, DS4_N_EXPERT);
+        tensor_expect_optional(l->ink.ffn_gate_up_exps_scale, DS4_TENSOR_F32, 1,
+                               DS4_N_EXPERT, 0, 0);
+        tensor_expect_optional(l->ink.ffn_down_exps_scale, DS4_TENSOR_F32, 1,
+                               DS4_N_EXPERT, 0, 0);
+
+        if (il >= DS4_N_LOOP_START && il < DS4_N_LOOP_END) {
+            tensor_expect_layout(l->ink.loop_msg_query, DS4_TENSOR_F32, 2, DS4_N_EMBD, 4, 0);
+            tensor_expect_layout(l->ink.loop_q_ctrl_down, DS4_TENSOR_F32, 2, 2u * DS4_N_EMBD,
+                                 DS4_N_LOOP_RANK, 0);
+            tensor_expect_layout(l->ink.loop_k_ctrl_down, DS4_TENSOR_F32, 2, 2u * DS4_N_EMBD,
+                                 DS4_N_LOOP_RANK, 0);
+            tensor_expect_layout(l->ink.loop_v_ctrl_down, DS4_TENSOR_F32, 2, 2u * DS4_N_EMBD,
+                                 DS4_N_LOOP_RANK, 0);
+            tensor_expect_layout(l->ink.loop_ffn_ctrl_down, DS4_TENSOR_F32, 2, 2u * DS4_N_EMBD,
+                                 DS4_N_LOOP_RANK, 0);
+            tensor_expect_layout(l->ink.loop_q_ctrl_gain, DS4_TENSOR_F32, 2, DS4_N_LOOP_RANK,
+                                 DS4_N_EMBD, 0);
+            tensor_expect_layout(l->ink.loop_k_ctrl_gain, DS4_TENSOR_F32, 2, DS4_N_LOOP_RANK,
+                                 DS4_N_EMBD, 0);
+            tensor_expect_layout(l->ink.loop_v_ctrl_gain, DS4_TENSOR_F32, 2, DS4_N_LOOP_RANK,
+                                 DS4_N_EMBD, 0);
+            tensor_expect_layout(l->ink.loop_ffn_ctrl_gain, DS4_TENSOR_F32, 2, DS4_N_LOOP_RANK,
+                                 DS4_N_EMBD, 0);
+            tensor_expect_layout(l->ink.loop_q_ctrl_forget, DS4_TENSOR_F32, 2, DS4_N_LOOP_RANK,
+                                 DS4_N_EMBD, 0);
+            tensor_expect_layout(l->ink.loop_k_ctrl_forget, DS4_TENSOR_F32, 2, DS4_N_LOOP_RANK,
+                                 DS4_N_EMBD, 0);
+            tensor_expect_layout(l->ink.loop_v_ctrl_forget, DS4_TENSOR_F32, 2, DS4_N_LOOP_RANK,
+                                 DS4_N_EMBD, 0);
+            tensor_expect_layout(l->ink.loop_ffn_ctrl_forget, DS4_TENSOR_F32, 2, DS4_N_LOOP_RANK,
+                                 DS4_N_EMBD, 0);
+        }
+    }
+}
+
 static void weights_validate_layout(
         const ds4_weights *w,
         uint32_t           layer_start,
         uint32_t           layer_end,
         bool               require_token_embd,
         bool               require_output) {
+    if (ds4_model_is_inkling2()) {
+        weights_validate_inkling2_layout(w, layer_start, layer_end,
+                                         require_token_embd, require_output);
+        return;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         weights_validate_glm_dsa_layout(w,
                                         layer_start,
@@ -7831,6 +8087,98 @@ static void config_validate_qwen35moe_model(const ds4_model *m) {
     qwen35_rope_configure((uint32_t)DS4_ROPE_ORIG_CTX);
 }
 
+static void config_expect_u32_array_all(const ds4_model *m, const char *key,
+                                        uint32_t want, uint32_t n) {
+    ds4_array_ref arr;
+    if (!model_get_array(m, key, &arr)) {
+        fprintf(stderr, "ds4: required metadata array is missing: %s\n", key);
+        exit(1);
+    }
+    if (arr.len != n ||
+        (arr.type != GGUF_VALUE_UINT32 && arr.type != GGUF_VALUE_INT32)) {
+        fprintf(stderr, "ds4: %s must be %u integers\n", key, n);
+        exit(1);
+    }
+    ds4_cursor c = cursor_at(m, arr.data_pos);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t v = 0;
+        if (arr.type == GGUF_VALUE_UINT32) {
+            if (!cursor_u32(&c, &v)) {
+                fprintf(stderr, "ds4: cannot read %s[%u]\n", key, i);
+                exit(1);
+            }
+        } else {
+            int32_t sv = 0;
+            if (!cursor_read(&c, &sv, sizeof(sv)) || sv < 0) {
+                fprintf(stderr, "ds4: cannot read %s[%u]\n", key, i);
+                exit(1);
+            }
+            v = (uint32_t)sv;
+        }
+        if (v != want) {
+            fprintf(stderr, "ds4: %s[%u] is %u, expected %u\n", key, i, v, want);
+            exit(1);
+        }
+    }
+}
+
+static void config_validate_inkling2_model(const ds4_model *m) {
+    g_ds4_shape = DS4_SHAPE_INKLING2;
+    memset(g_ds4_compress_ratios, 0, sizeof(g_ds4_compress_ratios));
+    config_expect_u32("block_count", required_u32(m, "inkling2_loop.block_count"), DS4_N_PHYS_LAYER);
+    config_expect_u32("embedding_length", required_u32(m, "inkling2_loop.embedding_length"), DS4_N_EMBD);
+    config_expect_u32("vocab_size", required_u32(m, "inkling2_loop.vocab_size"), DS4_N_VOCAB);
+    config_expect_u32("vocab_size_unpadded",
+                      required_u32(m, "inkling2_loop.vocab_size_unpadded"), DS4_N_VOCAB_VALID);
+    config_expect_u32_array_all(m, "inkling2_loop.attention.head_count",
+                                DS4_N_HEAD, DS4_N_PHYS_LAYER);
+    config_expect_u32_array_all(m, "inkling2_loop.attention.head_count_kv",
+                                DS4_N_HEAD_KV, DS4_N_PHYS_LAYER);
+    config_expect_u32("attention.key_length",
+                      required_u32(m, "inkling2_loop.attention.key_length"), DS4_N_HEAD_DIM);
+    config_expect_u32("attention.value_length",
+                      required_u32(m, "inkling2_loop.attention.value_length"), DS4_N_VALUE_DIM);
+    config_expect_u32("expert_count",
+                      required_u32(m, "inkling2_loop.expert_count"), DS4_N_EXPERT);
+    config_expect_u32("expert_used_count",
+                      required_u32(m, "inkling2_loop.expert_used_count"), DS4_N_EXPERT_USED);
+    config_expect_u32("expert_feed_forward_length",
+                      required_u32(m, "inkling2_loop.expert_feed_forward_length"), DS4_N_FF_EXP);
+    config_expect_u32("loop.start", required_u32(m, "inkling2_loop.loop.start"), DS4_N_LOOP_START);
+    config_expect_u32("loop.end", required_u32(m, "inkling2_loop.loop.end"), DS4_N_LOOP_END);
+    config_expect_u32("loop.count", required_u32(m, "inkling2_loop.loop.count"), DS4_N_LOOP_PASSES);
+    config_expect_u32("loop.gate_rank",
+                      required_u32(m, "inkling2_loop.loop.gate_rank"), DS4_N_LOOP_RANK);
+    config_expect_u32("attn_res.block_size",
+                      required_u32(m, "inkling2_loop.attn_res.block_size"), DS4_N_ATTN_RES_BLOCK);
+    config_expect_u32("attention.relative_length",
+                      required_u32(m, "inkling2_loop.attention.relative_length"), DS4_N_REL);
+    config_expect_u32("attention.relative_extent",
+                      required_u32(m, "inkling2_loop.attention.relative_extent"), DS4_N_REL_EXTENT);
+    config_expect_u32("shortconv.l_cache",
+                      required_u32(m, "inkling2_loop.shortconv.l_cache"), DS4_N_SCONV);
+    config_expect_u32("attention.sliding_window",
+                      required_u32(m, "inkling2_loop.attention.sliding_window"), DS4_N_SWA);
+    config_expect_f32("attention.layer_norm_rms_epsilon",
+                      required_f32(m, "inkling2_loop.attention.layer_norm_rms_epsilon"), DS4_RMS_EPS);
+    config_expect_f32("activation.situ_beta",
+                      required_f32(m, "inkling2_loop.activation.situ_beta"), DS4_SITU_BETA);
+    config_expect_f32("activation.situ_linear_beta",
+                      required_f32(m, "inkling2_loop.activation.situ_linear_beta"), DS4_SITU_LINEAR_BETA);
+    config_expect_f32("expert_weights_scale",
+                      required_f32(m, "inkling2_loop.expert_weights_scale"), DS4_ROUTE_SCALE);
+    config_expect_f32("final_logit_softcapping",
+                      required_f32(m, "inkling2_loop.final_logit_softcapping"), DS4_LOGIT_SOFTCAP);
+
+    ds4_array_ref pattern;
+    if (!model_get_array(m, "inkling2_loop.attention.sliding_window_pattern", &pattern) ||
+        pattern.len != DS4_N_PHYS_LAYER ||
+        (pattern.type != GGUF_VALUE_UINT32 && pattern.type != GGUF_VALUE_INT32 &&
+         pattern.type != GGUF_VALUE_BOOL)) {
+        ds4_die("inkling2: attention.sliding_window_pattern must be 24 integers or bools");
+    }
+}
+
 static void config_validate_model(const ds4_model *m) {
     g_ds4_flash_vision_exp = false;
     ds4_str arch = {0};
@@ -7853,6 +8201,10 @@ static void config_validate_model(const ds4_model *m) {
         }
         if (ds4_streq(arch, "qwen35moe")) {
             config_validate_qwen35moe_model(m);
+            return;
+        }
+        if (ds4_streq(arch, "inkling2_loop")) {
+            config_validate_inkling2_model(m);
             return;
         }
     }
@@ -8345,14 +8697,23 @@ static void weights_bind_output(
         }
     } else if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA ||
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 ||
-        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35_MOE) {
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_QWEN35_MOE ||
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2) {
 
         if (required) {
             w->output_norm = required_tensor(m, "output_norm.weight");
             w->output      = required_tensor(m, "output.weight");
+            if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2) {
+                w->token_norm = required_tensor(m, "token_embd_norm.weight");
+                w->output_res_query = required_tensor(m, "output_res_query.weight");
+            }
         } else if (optional) {
             w->output_norm = model_find_tensor(m, "output_norm.weight");
             w->output      = model_find_tensor(m, "output.weight");
+            if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2) {
+                w->token_norm = model_find_tensor(m, "token_embd_norm.weight");
+                w->output_res_query = model_find_tensor(m, "output_res_query.weight");
+            }
         }
     } else if (required) {
         w->output_hc_base   = required_tensor(m, "output_hc_base.weight");
@@ -8548,7 +8909,65 @@ static void weights_bind_qwen35moe_layer(ds4_layer_weights *l, const ds4_model *
     }
 }
 
+static void weights_bind_inkling2_layer(ds4_layer_weights *l, const ds4_model *m, uint32_t il) {
+    l->ink.attn_q_inp_norm = tensor_by_namef(m, "blk.%u.attn_q_inp_norm.weight", il);
+    const bool full_attn = l->ink.attn_q_inp_norm != NULL;
+    if (full_attn) {
+        l->ink.attn_k_inp_norm = required_tensorf(m, "blk.%u.attn_k_inp_norm.weight", il);
+        l->ink.attn_v_inp_norm = required_tensorf(m, "blk.%u.attn_v_inp_norm.weight", il);
+        l->ink.attn_k_conv_proj = required_tensorf(m, "blk.%u.attn_k_conv_proj.weight", il);
+        l->ink.attn_v_conv_proj = required_tensorf(m, "blk.%u.attn_v_conv_proj.weight", il);
+    } else {
+        l->attn_norm = required_tensorf(m, "blk.%u.attn_norm.weight", il);
+    }
+
+    l->attn_q = required_tensorf(m, "blk.%u.attn_q.weight", il);
+    l->attn_k = required_tensorf(m, "blk.%u.attn_k.weight", il);
+    l->attn_v = required_tensorf(m, "blk.%u.attn_v.weight", il);
+    l->attn_output = required_tensorf(m, "blk.%u.attn_output.weight", il);
+    l->ink.attn_gate = required_tensorf(m, "blk.%u.attn_gate.weight", il);
+    l->ink.attn_q_clip = required_tensorf(m, "blk.%u.attn_q_clip.weight", il);
+    l->ink.attn_rel = required_tensorf(m, "blk.%u.attn_rel.weight", il);
+    l->ink.attn_rel_bias = required_tensorf(m, "blk.%u.attn_rel_bias.weight", il);
+    l->ink.attn_rel_clip = required_tensorf(m, "blk.%u.attn_rel_clip.weight", il);
+    l->ink.attn_sink_proj = required_tensorf(m, "blk.%u.attn_sink_proj.weight", il);
+    l->ink.attn_k_conv = required_tensorf(m, "blk.%u.attn_k_conv.weight", il);
+    l->ink.attn_v_conv = required_tensorf(m, "blk.%u.attn_v_conv.weight", il);
+    l->ink.attn_post_conv = required_tensorf(m, "blk.%u.attn_post_conv.weight", il);
+    l->ink.ffn_post_conv = required_tensorf(m, "blk.%u.ffn_post_conv.weight", il);
+    l->ink.attn_res_query = il > 0 ? required_tensorf(m, "blk.%u.attn_res_query.weight", il) : NULL;
+    l->ink.ffn_res_query = required_tensorf(m, "blk.%u.ffn_res_query.weight", il);
+
+    l->ffn_norm = required_tensorf(m, "blk.%u.ffn_norm.weight", il);
+    l->ffn_gate_inp = required_tensorf(m, "blk.%u.ffn_gate_inp.weight", il);
+    l->ffn_exp_probs_b = required_tensorf(m, "blk.%u.exp_probs_b.bias", il);
+    l->ink.ffn_gate_up_exps = required_tensorf(m, "blk.%u.ffn_gate_up_exps.weight", il);
+    l->ffn_down_exps = required_tensorf(m, "blk.%u.ffn_down_exps.weight", il);
+    l->ink.ffn_gate_up_exps_scale = tensor_by_namef(m, "blk.%u.ffn_gate_up_exps.scale", il);
+    l->ink.ffn_down_exps_scale = tensor_by_namef(m, "blk.%u.ffn_down_exps.scale", il);
+
+    if (il >= DS4_N_LOOP_START && il < DS4_N_LOOP_END) {
+        l->ink.loop_msg_query = required_tensorf(m, "blk.%u.loop_msg_query.weight", il);
+        l->ink.loop_q_ctrl_down = required_tensorf(m, "blk.%u.loop_q_ctrl_down.weight", il);
+        l->ink.loop_q_ctrl_gain = required_tensorf(m, "blk.%u.loop_q_ctrl_gain.weight", il);
+        l->ink.loop_q_ctrl_forget = required_tensorf(m, "blk.%u.loop_q_ctrl_forget.weight", il);
+        l->ink.loop_k_ctrl_down = required_tensorf(m, "blk.%u.loop_k_ctrl_down.weight", il);
+        l->ink.loop_k_ctrl_gain = required_tensorf(m, "blk.%u.loop_k_ctrl_gain.weight", il);
+        l->ink.loop_k_ctrl_forget = required_tensorf(m, "blk.%u.loop_k_ctrl_forget.weight", il);
+        l->ink.loop_v_ctrl_down = required_tensorf(m, "blk.%u.loop_v_ctrl_down.weight", il);
+        l->ink.loop_v_ctrl_gain = required_tensorf(m, "blk.%u.loop_v_ctrl_gain.weight", il);
+        l->ink.loop_v_ctrl_forget = required_tensorf(m, "blk.%u.loop_v_ctrl_forget.weight", il);
+        l->ink.loop_ffn_ctrl_down = required_tensorf(m, "blk.%u.loop_ffn_ctrl_down.weight", il);
+        l->ink.loop_ffn_ctrl_gain = required_tensorf(m, "blk.%u.loop_ffn_ctrl_gain.weight", il);
+        l->ink.loop_ffn_ctrl_forget = required_tensorf(m, "blk.%u.loop_ffn_ctrl_forget.weight", il);
+    }
+}
+
 static void weights_bind_layer(ds4_layer_weights *l, const ds4_model *m, uint32_t il) {
+    if (ds4_model_is_inkling2()) {
+        weights_bind_inkling2_layer(l, m, il);
+        return;
+    }
     if (ds4_model_is_qwen4()) {
         weights_bind_qwen4_layer(l, m, il);
         return;
@@ -8669,6 +9088,21 @@ static void weights_bind(
                                    : model_find_tensor(m, "per_layer_token_embd.weight");
     }
     weights_bind_output(w, m, require_output, optional_output);
+
+    if (ds4_model_is_inkling2()) {
+        if (load_slice) ds4_die("Inkling SSD streaming is not implemented yet");
+        for (uint32_t il = 0; il < DS4_N_PHYS_LAYER; il++) {
+            weights_bind_layer(&w->layer[il], m, il);
+        }
+        /* Visits 24..47 reuse the loop-core weights; each visit still gets its
+         * own KV/conv state because the graph and cache index by visit. */
+        for (uint32_t il = DS4_N_PHYS_LAYER; il < DS4_N_LAYER; il++) {
+            w->layer[il] = w->layer[ds4_inkling2_phys(il)];
+        }
+        weights_validate_layout(w, 0, DS4_N_PHYS_LAYER - 1u,
+                                require_token_embd, require_output);
+        return;
+    }
 
     for (uint32_t il = start; il <= end; il++) {
         weights_bind_layer(&w->layer[il], m, il);
@@ -76705,6 +77139,11 @@ static int ds4_session_tp_register(ds4_session *s) {
 
 int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
     if (!out || !e || ctx_size <= 0) return 1;
+    if (ds4_model_is_inkling2()) {
+        /* The loader and tensor map exist; the text graph is the next milestone. */
+        fprintf(stderr, "ds4: Inkling 2 Mini text graph is not implemented yet\n");
+        return 1;
+    }
     if (e->backend == DS4_BACKEND_CPU) {
         if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
             fprintf(stderr, "ds4: GLM sessions currently require a graph backend\n");
