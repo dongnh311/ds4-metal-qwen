@@ -99,6 +99,7 @@ typedef struct {
     cli_generation_options gen;
     char *prompt_owned;
     bool inspect;
+    bool prefill_chunk_set;
     /* CLI flag wiring: raw argv values for --gpu-vram and --gpu-devices.
      * Resolved post-parse via parse_gpu_vram_arg(). */
     const char *gpu_vram_arg;
@@ -1220,6 +1221,35 @@ static int run_inkling2_session(ds4_engine *engine, const cli_config *cfg) {
         fprintf(stderr, "ds4: %s\n", err[0] ? err : "Inkling session sync failed");
         goto done;
     }
+    if (getenv("DS4_INK_SYNC_TEST")) {
+        const char *suffix_env = getenv("DS4_INK_SYNC_SUFFIX");
+        const char *suffix = suffix_env && suffix_env[0] ? suffix_env
+                              : " The capital of Japan is Tokyo and the capital "
+                                "of France is Paris and Germany is Berlin.";
+        ds4_tokens ext = {0};
+        ds4_tokens add = {0};
+        ds4_tokens_copy(&ext, &prompt);
+        ds4_tokenize_rendered_chat(engine, suffix, &add);
+        for (int i = 0; i < add.len; i++) ds4_tokens_push(&ext, add.v[i]);
+        ds4_tokens_free(&add);
+        ds4_session *fresh = NULL;
+        int replay_argmax = -1;
+        int rc = ds4_session_sync(session, &ext, err, sizeof(err));
+        const int extended_argmax = rc == 0 ? ds4_session_argmax(session) : -1;
+        if (rc == 0 && ds4_session_create(&fresh, engine, cfg->gen.ctx_size) == 0 &&
+            ds4_session_sync(fresh, &ext, err, sizeof(err)) == 0) {
+            replay_argmax = ds4_session_argmax(fresh);
+        }
+        fprintf(stderr, "ds4: sync-test suffix %d extended argmax %d replay %d\n",
+                ext.len - prompt.len, extended_argmax, replay_argmax);
+        ds4_session_free(fresh);
+        ds4_tokens_free(&ext);
+        if (rc != 0 || ds4_session_sync(session, &prompt, err, sizeof(err)) != 0) {
+            fprintf(stderr, "ds4: sync-test restore failed: %s\n",
+                    err[0] ? err : "unknown");
+            goto done;
+        }
+    }
     const int n_predict = cfg->gen.n_predict > 0 ? cfg->gen.n_predict : 16;
     const int eos = ds4_engine_eos_token(engine);
     const int n_vocab = ds4_engine_vocab_valid_size(engine);
@@ -1261,6 +1291,9 @@ static int run_inkling2_session(ds4_engine *engine, const cli_config *cfg) {
     fflush(stdout);
     logits = malloc((size_t)n_vocab_padded * sizeof(logits[0]));
     if (!logits) goto done;
+    const bool ink_think =
+        ds4_think_mode_enabled(cli_effective_think_mode(&cfg->gen));
+    int ink_end_messages = 0;
     for (int step = 0; step < n_predict; step++) {
         const int best = ds4_session_argmax(session);
         if (best < 0) {
@@ -1284,10 +1317,17 @@ static int run_inkling2_session(ds4_engine *engine, const cli_config *cfg) {
         }
         size_t len = 0;
         char *text = ds4_token_text(engine, best, &len);
+        const bool ink_end = text && len == 15 &&
+                             memcmp(text, "<|end_message|>", 15) == 0;
         if (text && len) fwrite(text, 1, len, stdout);
         free(text);
         fflush(stdout);
-        if (best == eos) break;
+        if (ink_end) ink_end_messages++;
+        /* A direct turn ends at the first message marker; a thinking turn
+         * closes the thinking block first and the answer second. */
+        if (best == eos || (ink_end && (!ink_think || ink_end_messages >= 2))) {
+            break;
+        }
         if (ds4_session_eval(session, best, err, sizeof(err)) != 0) {
             fprintf(stderr, "ds4: %s\n", err[0] ? err : "Inkling session eval failed");
             goto done;
@@ -1307,6 +1347,11 @@ static int run_inkling2_ref(ds4_engine *engine, const cli_config *cfg) {
     if (cfg->gen.inkling2_steer_path) {
         setenv("DS4_INK_STEER", cfg->gen.inkling2_steer_path, 1);
     }
+    if (cfg->prefill_chunk_set && cfg->engine.prefill_chunk > 0) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%u", cfg->engine.prefill_chunk);
+        setenv("DS4_INK_PREFILL_CHUNK", buf, 1);
+    }
     {
         const char *session_env = getenv("DS4_INK_SESSION");
         if (session_env && session_env[0] && session_env[0] != '0') {
@@ -1325,6 +1370,9 @@ static int run_inkling2_ref(ds4_engine *engine, const cli_config *cfg) {
     }
     printf("\n");
     fflush(stdout);
+    const bool ink_think =
+        ds4_think_mode_enabled(cli_effective_think_mode(&cfg->gen));
+    int ink_end_messages = 0;
     for (int step = 0; step < n_predict; step++) {
         if (ds4_inkling2_ref_logits(engine, prompt.v, prompt.len, logits) != 0) {
             fprintf(stderr, "ds4: Inkling reference forward failed\n");
@@ -1352,11 +1400,16 @@ static int run_inkling2_ref(ds4_engine *engine, const cli_config *cfg) {
         }
         size_t len = 0;
         char *text = ds4_token_text(engine, best, &len);
+        const bool ink_end = text && len == 15 &&
+                             memcmp(text, "<|end_message|>", 15) == 0;
         if (text && len) fwrite(text, 1, len, stdout);
         free(text);
         fflush(stdout);
         ds4_tokens_push(&prompt, best);
-        if (best == eos) break;
+        if (ink_end) ink_end_messages++;
+        if (best == eos || (ink_end && (!ink_think || ink_end_messages >= 2))) {
+            break;
+        }
     }
     printf("\n");
     free(logits);
@@ -2282,6 +2335,7 @@ static cli_config parse_options(int argc, char **argv) {
                 exit(2);
             }
             c.engine.prefill_chunk = (uint32_t)v;
+            c.prefill_chunk_set = true;
         } else if (!strcmp(arg, "--power")) {
             c.engine.power_percent = parse_int(need_arg(&i, argc, argv, arg), arg);
             if (c.engine.power_percent < 1 || c.engine.power_percent > 100) {
@@ -2525,8 +2579,10 @@ int main(int argc, char **argv) {
         free(cfg.prompt_owned);
         return 1;
     }
-    if (ds4_think_mode_level(cfg.gen.think_mode) >= 0 && !ds4_engine_is_deepseek41(engine)) {
-        fprintf(stderr, "ds4: --think-level requires a DeepSeek V4.1 model\n");
+    if (ds4_think_mode_level(cfg.gen.think_mode) >= 0 &&
+        !ds4_engine_is_deepseek41(engine) &&
+        !ds4_engine_is_inkling2(engine)) {
+        fprintf(stderr, "ds4: --think-level requires a DeepSeek V4.1 or Inkling 2 model\n");
         ds4_engine_close(engine);
         ds4_dist_options_free(cfg.dist);
         ds4_prompt_prefix_free(&cfg.gen.prefix);

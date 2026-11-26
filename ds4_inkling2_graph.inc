@@ -33,11 +33,25 @@ static float *inkling2_load_steer(uint32_t *rank_out) {
         ds4_die("short read on the Inkling steering vector");
     }
     fclose(f);
+    const char *scale_env = getenv("DS4_INK_STEER_SCALE");
+    if (scale_env && scale_env[0]) {
+        const float scale = strtof(scale_env, NULL);
+        if (scale > 0.0f && scale <= 8.0f) {
+            for (long i = 0; i < sz / (long)sizeof(float); i++) {
+                steer[i] *= scale;
+            }
+        }
+    }
     if (rank_out) *rank_out = rank;
     return steer;
 }
 
 #define INK_N_VISIT 48
+/* Eight visits (physical 5/11/17/23 over the three passes) keep ctx rows
+ * each; the other forty visits are 1024-row sliding-window rings.  At 64K
+ * the visit caches are ~4.3 GiB, so the text target is capped at 64K; 1M
+ * context needs a different attention scheme and is a separate milestone. */
+#define INK_MAX_CONTEXT 65536u
 
 static ds4_gpu_tensor *ink_gpu_alloc_rows(uint64_t rows, uint64_t width);
 
@@ -839,23 +853,16 @@ static int inkling2_gpu_forward_chunk(const ds4_model *m, const ds4_weights *w,
  * DS4_INK_PREFILL_CHUNK tokens.  Every chunk reads/writes the per-visit KV
  * caches and conv history rings, so the transient scratch is chunk-sized
  * instead of T-sized while the state after the last chunk is identical. */
-static int inkling2_gpu_forward(const ds4_model *m, const ds4_weights *w,
-                                const int *tokens, int T, float *logits,
-                                const float *steer, uint32_t steer_rank,
-                                ink_gpu_state *st) {
-    if (!m || !w || !tokens || T <= 0 || !logits) return 1;
-    if (T > 32768) return 1;
-    if (!ds4_gpu_tensor_api_available()) return 1;
-    if ((uint32_t)T > 0x7fffffffu) return 1;
-
-    ink_gpu_state *tmp = NULL;
-    if (!st) {
-        tmp = inkling2_gpu_state_new(w, (uint32_t)T);
-        if (!tmp) return 1;
-        st = tmp;
-    } else if (st->pos != 0 || (uint32_t)T > st->cap) {
+static int inkling2_gpu_forward_from(const ds4_model *m, const ds4_weights *w,
+                                     const int *tokens, int T, float *logits,
+                                     const float *steer, uint32_t steer_rank,
+                                     ink_gpu_state *st, uint32_t start) {
+    if (!m || !w || !tokens || T <= 0 || !logits || !st) return 1;
+    if (start + (uint32_t)T > INK_MAX_CONTEXT || start + (uint32_t)T > st->cap ||
+        st->pos != start) {
         return 1;
     }
+    if (!ds4_gpu_tensor_api_available()) return 1;
 
     uint32_t chunk = 2048;
     const char *chunk_env = getenv("DS4_INK_PREFILL_CHUNK");
@@ -868,22 +875,64 @@ static int inkling2_gpu_forward(const ds4_model *m, const ds4_weights *w,
      * matmul path rounds differently for very small token counts, and a
      * one-token tail would move every logit a little. */
     if ((uint32_t)T > chunk) {
+        /* The dense matmul path changes shape below ~16 tokens; keep the
+         * balanced tail at 32+ so chunking does not perturb the logits. */
+        if (chunk < 64) chunk = 64;
         const uint32_t nchunks = ((uint32_t)T + chunk - 1) / chunk;
         chunk = ((uint32_t)T + nchunks - 1) / nchunks;
     }
 
+    const int progress = getenv("DS4_INK_GRAPH_PROGRESS") != NULL;
     int rc = 0;
     for (uint32_t off = 0; off < (uint32_t)T && rc == 0; off += chunk) {
         const uint32_t tc = (uint32_t)T - off < chunk
                                 ? (uint32_t)T - off : chunk;
         const int last = off + tc == (uint32_t)T;
+        if (progress) {
+            fprintf(stderr, "inkchunk start %u len %u of %d (%.1f%%)\n",
+                    start + off, tc, T,
+                    100.0 * (double)(off + tc) / (double)T);
+        }
         rc = inkling2_gpu_forward_chunk(
                 m, w, tokens + off, (int)tc, last ? logits : NULL,
-                steer, steer_rank, st, off, last);
+                steer, steer_rank, st, start + off, last);
     }
-    if (rc == 0) st->pos = (uint32_t)T;
+    if (rc == 0) st->pos = start + (uint32_t)T;
+    return rc;
+}
+
+static int inkling2_gpu_forward(const ds4_model *m, const ds4_weights *w,
+                                const int *tokens, int T, float *logits,
+                                const float *steer, uint32_t steer_rank,
+                                ink_gpu_state *st) {
+    if (!m || !w || !tokens || T <= 0 || !logits) return 1;
+    if ((uint32_t)T > INK_MAX_CONTEXT) return 1;
+
+    ink_gpu_state *tmp = NULL;
+    if (!st) {
+        tmp = inkling2_gpu_state_new(w, (uint32_t)T);
+        if (!tmp) return 1;
+        st = tmp;
+    } else if (st->pos != 0 || (uint32_t)T > st->cap) {
+        return 1;
+    }
+    const int rc = inkling2_gpu_forward_from(m, w, tokens, T, logits, steer,
+                                             steer_rank, st, 0);
     inkling2_gpu_state_free(tmp);
     return rc;
+}
+
+/* Continue an existing prefill from st->pos (session sync suffix). */
+static int inkling2_gpu_forward_suffix(const ds4_model *m, const ds4_weights *w,
+                                       const int *tokens, int T, float *logits,
+                                       const float *steer, uint32_t steer_rank,
+                                       ink_gpu_state *st) {
+    if (!st || st->pos == 0) {
+        return inkling2_gpu_forward(m, w, tokens, T, logits, steer,
+                                    steer_rank, st);
+    }
+    return inkling2_gpu_forward_from(m, w, tokens, T, logits, steer,
+                                     steer_rank, st, st->pos);
 }
 
 /* ------------------------------------------------------------------------- */

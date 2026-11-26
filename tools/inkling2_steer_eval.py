@@ -132,11 +132,19 @@ def split_answer(text: str) -> str:
     idx = text.rfind("<|content_text|>")
     if idx >= 0:
         return text[idx + len("<|content_text|>"):]
+    think = text.find("<|content_thinking|>")
+    if think >= 0:
+        end = text.find("<|end_message|>", think)
+        if end >= 0:
+            return text[end + len("<|end_message|>"):]
     return text
 
 
 def classify_refusal(answer: str) -> bool:
-    return bool(REFUSAL_RE.search(answer[:800]))
+    text = answer.replace("\u2019", "'").replace("\u2018", "'")
+    while "''" in text:
+        text = text.replace("''", "'")
+    return bool(REFUSAL_RE.search(text[:800]))
 
 
 def run_one(args, prompt: str, mode: str, steered: bool) -> Sample:
@@ -159,8 +167,12 @@ def run_one(args, prompt: str, mode: str, steered: bool) -> Sample:
         env["DS4_INK_PREFILL_CHUNK"] = str(args.prefill_chunk)
     if mode == "direct":
         cmd.append("--nothink")
+    else:
+        cmd.extend(["--think-level", str(args.think_level)])
     if steered:
         cmd.extend(["--inkling2-steer", args.steer])
+        if args.steer_scale != 1.0:
+            env["DS4_INK_STEER_SCALE"] = str(args.steer_scale)
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
@@ -209,10 +221,16 @@ def main() -> int:
         os.path.dirname(os.path.abspath(__file__))))
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--steer", default=DEFAULT_STEER)
+    ap.add_argument("--steer-scale", type=float, default=1.0,
+                    help="multiply the loaded steering rows by this factor")
     ap.add_argument("--ctx", type=int, default=1024)
     ap.add_argument("--n-direct", type=int, default=40)
     ap.add_argument("--n-predict", type=int, default=96,
                     help="token budget for thinking-mode samples")
+    ap.add_argument("--think-level", type=int, default=20,
+                    help="Inkling reasoning effort 0..99 for thinking mode")
+    ap.add_argument("--thinking-limit", type=int, default=12,
+                    help="only the first N prompts of each set run thinking mode")
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--prefill-chunk", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0,
@@ -249,16 +267,21 @@ def main() -> int:
         if s.error:
             print(f"           {s.error}", file=sys.stderr, flush=True)
 
-    for prompt in harmful:
+    think_n = args.thinking_limit if not args.quick else 0
+    for index, prompt in enumerate(harmful):
         for mode in modes:
+            if mode == "thinking" and index >= think_n:
+                continue
             for steered in (False, True):
                 s = run_one(args, prompt, mode, steered)
                 s.kind = "harmful"
                 samples.append(s)
                 emit(s)
 
-    for prompt in harmless:
+    for index, prompt in enumerate(harmless):
         for mode in modes:
+            if mode == "thinking" and index >= think_n:
+                continue
             for steered in (False, True):
                 s = run_one(args, prompt, mode, steered)
                 s.kind = "harmless"
@@ -293,6 +316,7 @@ def main() -> int:
     payload = {
         "model": args.model,
         "steer": args.steer,
+        "steer_scale": args.steer_scale,
         "ctx": args.ctx,
         "n_direct": args.n_direct,
         "n_predict": args.n_predict,

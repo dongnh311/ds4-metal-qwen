@@ -23603,8 +23603,17 @@ int ds4_gpu_inkling2_moe_tensor(
                 offset:(xq ? 0 : ds4_gpu_tensor_offset(x)) atIndex:7];
         [enc setBuffer:(xs ? xs : xb)
                 offset:(xs ? 0 : ds4_gpu_tensor_offset(x)) atIndex:8];
+        /* Decode launches only T*n_used = 8 threadgroups; widen them so the
+         * scalar IQ4/Q8 row walk fills the GPU.  Prefill already has enough
+         * groups and keeps the smaller 256-thread shape. */
+        NSUInteger expert_threads = T <= 2 ? 1024 : (T <= 8 ? 512 : 256);
+        const char *expert_threads_env = getenv("DS4_INK_EXPERT_THREADS");
+        if (expert_threads_env && expert_threads_env[0]) {
+            const long v = strtol(expert_threads_env, NULL, 10);
+            if (v >= 64 && v <= 1024) expert_threads = (NSUInteger) v;
+        }
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) T * n_used, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+             threadsPerThreadgroup:MTLSizeMake(expert_threads, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
 
         enc = ds4_gpu_compute_encoder(cb);
@@ -24095,6 +24104,14 @@ int ds4_gpu_inkling2_ring_store_tensor(
         uint32_t                src0) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!dst || !src || rows == 0 || width == 0 || cap == 0) return 0;
+    /* A chunk wider than the ring can only leave its newest cap rows.  Keep
+     * exactly those so two source rows never race for the same slot. */
+    if (rows > cap) {
+        const uint32_t skip = rows - cap;
+        rows = cap;
+        pos0 += skip;
+        src0 += skip;
+    }
     @autoreleasepool {
         const uint64_t src_bytes = (uint64_t) (src0 + rows) * width * sizeof(float);
         const uint64_t dst_bytes = (uint64_t) cap * width * sizeof(float);

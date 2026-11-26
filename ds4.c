@@ -41083,6 +41083,47 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         bool        ssd_streaming) {
     ds4_context_memory m = {0};
     uint32_t ctx = ctx_size > 0 ? (uint32_t)ctx_size : 1u;
+    if (ds4_backend_uses_graph(backend) && ds4_model_is_inkling2()) {
+        /* 48 visit caches: full-attention visits keep ctx rows, sliding-window
+         * visits keep min(ctx, 1024), plus four 4-row history rings per
+         * visit.  Prefill transients scale with the chunk, not the context. */
+        const uint64_t T = prefill_chunk ? prefill_chunk : 2048u;
+        const uint64_t E = DS4_N_EMBD;
+        const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+        const uint64_t q_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+        const uint64_t rel_dim = (uint64_t)DS4_N_REL * DS4_N_HEAD;
+        const uint32_t n_visit = DS4_N_PHYS_LAYER +
+            (DS4_N_LOOP_PASSES - 1u) *
+                (DS4_N_LOOP_END - DS4_N_LOOP_START);
+        uint32_t n_full = 0, n_swa = 0;
+        for (uint32_t v = 0; v < n_visit; v++) {
+            const uint32_t phys = v < DS4_N_PHYS_LAYER
+                ? v
+                : DS4_N_LOOP_START + (v - DS4_N_PHYS_LAYER) %
+                      (DS4_N_LOOP_END - DS4_N_LOOP_START);
+            /* The checkpoint carries attn_{q,k,v}_inp_norm only on physical
+             * 5/11/17/23; those are the full-attention visits. */
+            if ((phys + 1u) % DS4_N_ATTN_RES_BLOCK == 0u) n_full++;
+            else n_swa++;
+        }
+        const uint64_t swa_cap = ctx < DS4_N_SWA ? ctx : DS4_N_SWA;
+        const uint64_t kv_row = 2u * kv_dim * sizeof(float);
+        m.raw_cap = ctx;
+        m.prefill_cap = (uint32_t)T;
+        m.raw_bytes = (uint64_t)n_full * ctx * kv_row +
+                      (uint64_t)n_swa * swa_cap * kv_row;
+        m.raw_bytes += (uint64_t)n_visit * 4u * 2u * kv_dim * sizeof(float);
+        m.raw_bytes += (uint64_t)n_visit * 4u * 2u * E * sizeof(float);
+        m.scratch_bytes = T *
+            (12u * E + 2u * q_dim + 4u * kv_dim + rel_dim + q_dim + E +
+             (uint64_t)DS4_N_HEAD + 8u * E + 4u * E + 4u * E + 4u * E +
+             3u * E) * sizeof(float);
+        m.scratch_bytes += 2u * (T + DS4_N_SWA) * kv_dim * sizeof(float);
+        m.scratch_bytes += T * DS4_N_EXPERT_USED * E * sizeof(float);
+        m.scratch_bytes += T * E + T * (E / 32u) * sizeof(float);
+        m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes;
+        return m;
+    }
     if (ds4_backend_uses_graph(backend) && ds4_model_is_qwen4()) {
         /* per-token f16 K/V and raw indexer keys per attention layer, pooled
          * block keys, rope positions; transients scale with the prefill chunk */
@@ -46310,6 +46351,7 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
         if (!strcmp(role, "system") || !strcmp(role, "developer")) id = vocab->system_id;
         else if (!strcmp(role, "assistant")) id = vocab->assistant_id;
         else if (!strcmp(role, "tool")) id = vocab->observation_id;
+        if (id < 0) id = vocab->user_id;
         token_vec_push(tokens, id);
         if (vocab->content_text_id >= 0) token_vec_push(tokens, vocab->content_text_id);
         bpe_tokenize_text(vocab, content, tokens);
@@ -68401,8 +68443,9 @@ int ds4_dump_chat_tokenization(const char *model_path,
     model_open(&model, model_path, false, false);
     config_validate_model(&model);
     if (ds4_think_mode_level(think_mode) >= 0 &&
-        DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41) {
-        fprintf(stderr, "ds4: --think-level requires a DeepSeek V4.1 model\n");
+        DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK41 &&
+        DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_INKLING2) {
+        fprintf(stderr, "ds4: --think-level requires a DeepSeek V4.1 or Inkling 2 model\n");
         model_close(&model);
         return 2;
     }
@@ -75126,6 +75169,28 @@ static int ds4_engine_open_internal(ds4_engine **out,
             return 1;
         }
     }
+    if (ds4_model_is_inkling2() && !opt->inspect_only) {
+        const char *bad =
+            (e->backend != DS4_BACKEND_METAL && e->backend != DS4_BACKEND_CPU)
+                ? "a non-Metal backend" :
+            opt->ssd_streaming ? "--ssd-streaming" :
+            (opt->tp.role != DS4_TP_NONE || opt->cuda_tensor_parallel) ? "tensor parallelism" :
+            (gpu_cfg && gpu_cfg->n_gpus > 1) ? "--gpu placement" :
+            opt->distributed.role != DS4_DISTRIBUTED_NONE ? "distributed inference" :
+            load_slice ? "a layer slice" :
+            opt->dspark ? "--dspark" :
+            (opt->mtp_path && opt->mtp_path[0]) ? "--mtp-model" :
+            (opt->vision_path && opt->vision_path[0]) ? "--vision-model" :
+            e->power_percent != 100 ? "--power" : NULL;
+        if (bad) {
+            fprintf(stderr,
+                    "ds4: Inkling 2 Mini runs on a single host (Metal or CPU); "
+                    "%s is not supported\n", bad);
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
+    }
     if (ds4_model_is_qwen35moe() && !opt->inspect_only) {
         const char *bad =
             e->backend != DS4_BACKEND_METAL ? "a non-Metal backend" :
@@ -80460,6 +80525,11 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             snprintf(err, errlen, "Inkling 2 Mini vision is not supported by this build");
             return 1;
         }
+        if ((uint32_t)s->ctx_size > 65536u) {
+            snprintf(err, errlen,
+                     "Inkling 2 Mini supports at most 65536 context tokens");
+            return 1;
+        }
         for (int i = 0; i < prompt->len; i++) {
             if (prompt->v[i] < 0 || prompt->v[i] >= (int)DS4_N_VOCAB) {
                 snprintf(err, errlen, "token id %d at position %d is outside the vocabulary",
@@ -80476,12 +80546,28 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             prompt->len >= s->checkpoint.len &&
             ds4_tokens_starts_with(prompt, &s->checkpoint);
         if (reuse) {
-            for (int i = s->checkpoint.len; i < prompt->len; i++) {
-                rc = inkling2_gpu_decode(&e->model, &e->weights, s->ink_state,
-                                         prompt->v[i], s->logits,
-                                         steer, steer_rank);
-                if (rc != 0) break;
-                token_vec_push(&s->checkpoint, prompt->v[i]);
+            const int suffix = prompt->len - s->checkpoint.len;
+            if (e->backend == DS4_BACKEND_METAL && s->ink_state && suffix >= 16) {
+                /* A long extension is cheaper as a chunked prefill than as
+                 * one decode at a time; the state already sits at the
+                 * checkpoint and the history rings carry over. */
+                rc = inkling2_gpu_forward_suffix(
+                        &e->model, &e->weights,
+                        prompt->v + s->checkpoint.len, suffix, s->logits,
+                        steer, steer_rank, s->ink_state);
+                if (rc == 0) {
+                    for (int i = s->checkpoint.len; i < prompt->len; i++) {
+                        token_vec_push(&s->checkpoint, prompt->v[i]);
+                    }
+                }
+            } else {
+                for (int i = s->checkpoint.len; i < prompt->len; i++) {
+                    rc = inkling2_gpu_decode(&e->model, &e->weights,
+                                             s->ink_state, prompt->v[i],
+                                             s->logits, steer, steer_rank);
+                    if (rc != 0) break;
+                    token_vec_push(&s->checkpoint, prompt->v[i]);
+                }
             }
         } else {
             s->checkpoint.len = 0;
@@ -82624,6 +82710,9 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
                     s->ink_state = inkling2_gpu_state_new(&e->weights,
                                                           (uint32_t)s->ctx_size);
                 }
+                /* A rewind or a payload load can leave the state behind the
+                 * checkpoint; the full forward rebuilds it from position 0. */
+                if (s->ink_state) s->ink_state->pos = 0;
                 rc = s->ink_state
                          ? inkling2_gpu_forward(&e->model, &e->weights,
                                                 s->checkpoint.v,
@@ -82639,10 +82728,11 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
         }
         free(steer);
         if (rc != 0) {
+            const int fail_pos = s->checkpoint.len;
             s->checkpoint.len = 0;
             s->checkpoint_valid = false;
             if (errlen) snprintf(err, errlen, "Inkling decode failed at position %d",
-                                 s->checkpoint.len);
+                                 fail_pos);
             return 1;
         }
         if (incremental) token_vec_push(&s->checkpoint, token);

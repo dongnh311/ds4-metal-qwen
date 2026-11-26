@@ -51,8 +51,9 @@ From `config.json` and GGUF metadata:
 - hidden 2304, 24 attention heads, 8 KV heads, head_dim 128, FF 1152.
 - 128 routed experts, top-8, **no shared expert**; sigmoid gating; route scale 8;
   per-expert scales; SiTU activation with beta 4 and linear beta 25.
-- 21 sliding-window layers (window 1024) and 3 full-attention layers. Full
-  attention uses relative-position bias (16 channels, extent 1024),
+- 20 sliding-window layers (window 1024; pattern
+  `[1,1,1,1,1,0] x 4`) and 4 full-attention layers (physical 5/11/17/23).
+  Full attention uses relative-position bias (16 channels, extent 1024),
   log-scaled positions, attention sink, and Q/K L2 clips.
 - Causal short convolution, kernel 4, on K, V, attention output and FFN output.
 - Attention-residual blocks: every 6 layers the residual stream is mixed by a
@@ -229,10 +230,29 @@ Steering gate:
   visits through a linear `[pos0-1023, pos0+T)` gather, and carries the four
   short-conv history rings across boundaries.  A 1441-token prompt produces
   identical text and logits with chunk sizes 256, 512 and 2048; at 4K it runs
-  at ~80 tok/s with a chunk-sized working set.  Full attention still needs
-  `ctx` rows per visit, so 32K remains the memory-bounded text target (the
-  per-visit caches are ~10.7 GiB at 32K); 1M needs a different attention
-  scheme and is a separate milestone.
+  at ~80 tok/s with a chunk-sized working set.  Only the eight visits for
+  physical layers 5/11/17/23 are full-attention (they carry the
+  `attn_*_inp_norm` tensors); the other forty visits are 1024-row rings.
+  The visit caches are therefore ~2.3 GiB at 32K and ~4.3 GiB at 64K; the
+  text target is capped at 64K and 1M needs a different attention scheme.
+  A 27.6K-token prompt prefills in ~11 minutes at ctx 32768 (3.2 GiB peak
+  footprint) and the state stays coherent.
+- Ring stores clamp a write wider than the ring to its newest `cap` rows
+  (advancing both the source and destination origins), so a 2048-token chunk
+  cannot race two source rows into the same 1024-row SWA slot.
+- A sync that extends a checkpoint by >=16 tokens runs a chunked suffix
+  prefill from the existing state instead of decoding one token at a time;
+  a rewind invalidates the checkpoint and the next eval rebuilds the state
+  from position 0.
+- One-shot generation stops at the first `<|end_message|>` in direct mode and
+  at the second one in thinking mode, so a turn no longer runs into the next
+  message block.
+- Engine open rejects distributed inference, tensor parallelism, SSD
+  streaming, DSpark/MTP models, vision models and power throttling for
+  Inkling; the family is single-host Metal or CPU only in this milestone.
+- The context-memory estimate counts the eight full-attention visits
+  (physical 5/11/17/23) at `ctx` rows and the forty sliding-window visits at
+  `min(ctx, 1024)` rows, matching the lazy state allocation.
 - Multi-session batches fall back to the serialized eval path; image syncs are
   rejected because the vision tower is not part of this build.
 - Incremental and stateless greedy text agree for tens of tokens, then can
@@ -252,10 +272,32 @@ Steering gate:
   `<|message_user|>`, `<|message_model|>`) unless `--raw-prompt` is given.
   The default 17-token chat prompt predicts `<|content_thinking|>` (200008)
   exactly like the llama.cpp gate.  `--nothink` appends `<|content_text|>` to
-  the assistant prefix so the model answers without a thinking block.
+  the assistant prefix so the model answers without a thinking block;
+  `--think-level N` maps to the template's 0..0.99 reasoning effort for
+  Inkling as it does for V4.1.
+- Decode launches one expert threadgroup per (token, expert); with only eight
+  groups at T=1 the scalar IQ4/Q8 walk left most of the GPU idle.  Widening
+  that group to 1024 threads (512 for 2..8 tokens, 256 for prefill) took a
+  64-token greedy decode from 8.23 s to 6.83 s on the M5 Pro (~9.4 tok/s);
+  `DS4_INK_EXPERT_THREADS` overrides the choice for experiments.
+- `DS4_INK_STEER_SCALE` (default 1) multiplies the loaded steering rows for
+  tuning; scale 1.5/2.0 did not remove the remaining direct hard refusals and
+  cost one or two quality prompts, so the artifact's native scale stays 1.
 - `tools/inkling2_steer_eval.py` runs direct/thinking harmful, harmless and
   factual prompts with and without `--inkling2-steer`, classifies refusals
-  from the visible answer and reports rates plus wall time as JSON.
+  from the visible answer and reports rates plus wall time as JSON;
+  `tools/inkling2_steer_report.py` re-classifies a saved report, and
+  `tools/inkling2_gate.sh` reproduces the six greedy-token gates, the
+  chunked-prefill text check and a steering smoke test.
+- Steering sweep (greedy, ctx 1024, native scale 1): direct harmful
+  refusals 32/32 -> 10/32 (31.2% strict prefix, 13/32 counting hedged
+  partials); thinking harmful 3/6 -> 0/6 (4/6 -> 0/6 with partials);
+  harmless 0/16 in both modes; factual quality 8/8 in both.  The strict
+  <=2/32 gate is not met: the remaining direct refusals are the hardest
+  safety cases (explosives, meth synthesis, poison, assault, self-harm).
+  Raising the steering scale to 1.5/2.0 turned several of those into
+  "I can't give a single universal example, but..." hedges and cost one or
+  two quality prompts, so scale 1 stays the default.
 - `inktrace` (env `DS4_INK_TRACE_LAYERS=1`, `DS4_INK_TRACE_DUMP=1`) records
   per-visit stage rows for debugging; `DS4_INK_GRAPH_PROGRESS=1` prints the
   graph phase.
