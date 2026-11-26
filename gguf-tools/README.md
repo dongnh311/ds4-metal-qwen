@@ -13,6 +13,18 @@ The important pieces are:
   importance with `ds4`.
 - `quality-testing/`: prompts and scripts used to compare local GGUF variants
   against official DeepSeek V4 Flash continuations.
+- `inkling2_probe.py`: header-only validator for the Inkling 2 Mini port. It
+  checks `general.architecture = inkling2_loop`, the 24-block/48-visit loop,
+  the 2304 hidden width and the tensor map without reading tensor data:
+
+```sh
+python3 gguf-tools/inkling2_probe.py \
+  /path/to/Inkling-2-Mini-UD-Q2_K_XL.gguf
+```
+
+Use the files in `Mainline_Support/` (rename `.gguf_file` to `.gguf`). The IQ
+and QK mixes vary in whether they store per-expert `.scale` tensors; the probe
+reports those as optional rather than as a layout error.
 
 ## Qwen3.8 IQ2_XXS experiment
 
