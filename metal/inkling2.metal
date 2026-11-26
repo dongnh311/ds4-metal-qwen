@@ -681,6 +681,140 @@ kernel void kernel_inkling2_moe_expert(
     }
 }
 
+// Split decode MoE: gate/up and down are separate kernels, and each expert is
+// divided into `split` threadgroups.  Every output row still uses the same
+// serial dot as the fused kernel, so the arithmetic is bit-identical; the
+// extra groups only raise occupancy for the 8-expert decode shape.
+struct ds4_metal_args_inkling2_moe_split {
+    int32_t n_used;
+    int32_t E;
+    int32_t ff;
+    int32_t q8_0;
+    int32_t split;
+    float   situ_beta;
+    float   situ_linear_beta;
+};
+
+kernel void kernel_inkling2_moe_up(
+        constant ds4_metal_args_inkling2_moe_split & args,
+        device const float * x        [[buffer(1)]],
+        device const int   * ids      [[buffer(2)]],
+        device const float * weights  [[buffer(3)]],
+        device const char  * gate_up  [[buffer(4)]],
+        device       float * mid      [[buffer(5)]],
+        device       char  * midq     [[buffer(6)]],
+        device       float * mids     [[buffer(7)]],
+        device const char  * xq       [[buffer(8)]],
+        device const float * xs       [[buffer(9)]],
+        uint tgpig [[threadgroup_position_in_grid]],
+        ushort ti  [[thread_index_in_threadgroup]],
+        ushort ntg [[threads_per_threadgroup]]) {
+    const uint32_t split = (uint32_t) args.split;
+    const int t = (int) (tgpig / (uint32_t) (args.n_used * (int32_t) split));
+    const uint32_t rem = tgpig - (uint32_t) t * (uint32_t) args.n_used * split;
+    const int k = (int) (rem / split);
+    const uint32_t s = rem - (uint32_t) k * split;
+    const int e = ids[(uint64_t) t * args.n_used + k];
+    const uint32_t E = (uint32_t) args.E;
+    const uint32_t ff = (uint32_t) args.ff;
+    const uint32_t fblocks = ff / 32u;
+    const uint32_t b0 = fblocks * s / split;
+    const uint32_t b1 = fblocks * (s + 1u) / split;
+    const uint64_t block_bytes = args.q8_0 ? 34u : 18u;
+    const uint64_t up_row_bytes = (uint64_t) (E / 32u) * block_bytes;
+    device const char *up = gate_up + (uint64_t) e * 2u * ff * up_row_bytes;
+    device const float *xr = x + (uint64_t) t * E;
+    const uint32_t blocks = E / 32u;
+    device const signed char *xrow_q = (device const signed char *)
+        (xq + (uint64_t) t * E);
+    device const float *xrow_s = xs + (uint64_t) t * blocks;
+    const uint64_t base = (uint64_t) (t * args.n_used + k) * ff;
+    device float *m = mid + base;
+    for (uint32_t i = b0 * 32u + ti; i < b1 * 32u; i += ntg) {
+        float g;
+        float u;
+        if (args.q8_0) {
+            g = inkling2_q8_dot_q8_device(up + (uint64_t) i * up_row_bytes,
+                                          xrow_q, xrow_s, E);
+            u = inkling2_q8_dot_q8_device(
+                    up + (uint64_t) (ff + i) * up_row_bytes,
+                    xrow_q, xrow_s, E);
+        } else {
+            g = inkling2_iq4_dot_device(up + (uint64_t) i * up_row_bytes, xr, E);
+            u = inkling2_iq4_dot_device(up + (uint64_t) (ff + i) * up_row_bytes,
+                                        xr, E);
+        }
+        const float ga = args.situ_beta * tanh(g / args.situ_beta) *
+                         (1.0f / (1.0f + exp(-g)));
+        const float ua = args.situ_linear_beta > 0.0f
+                             ? args.situ_linear_beta * tanh(u / args.situ_linear_beta)
+                             : u;
+        m[i] = ga * ua;
+    }
+    if (args.q8_0) {
+        threadgroup_barrier(mem_flags::mem_device);
+        device signed char *mq = (device signed char *) midq + base;
+        device float *ms = mids + (uint64_t) (t * args.n_used + k) * fblocks;
+        for (uint32_t b = b0 + ti; b < b1; b += ntg) {
+            float amax = 0.0f;
+            for (uint32_t j = 0; j < 32u; j++) {
+                amax = max(amax, fabs(m[b * 32u + j]));
+            }
+            const float d = amax / 127.0f;
+            const float id = d > 0.0f ? 1.0f / d : 0.0f;
+            for (uint32_t j = 0; j < 32u; j++) {
+                mq[b * 32u + j] = (signed char) rint(clamp(
+                    m[b * 32u + j] * id, -128.0f, 127.0f));
+            }
+            ms[b] = d;
+        }
+    }
+}
+
+kernel void kernel_inkling2_moe_down(
+        constant ds4_metal_args_inkling2_moe_split & args,
+        device const char  * down     [[buffer(1)]],
+        device const float * mid      [[buffer(2)]],
+        device const char  * midq     [[buffer(3)]],
+        device const float * mids     [[buffer(4)]],
+        device const int   * ids      [[buffer(5)]],
+        device const float * weights  [[buffer(6)]],
+        device       float * part     [[buffer(7)]],
+        uint tgpig [[threadgroup_position_in_grid]],
+        ushort ti  [[thread_index_in_threadgroup]],
+        ushort ntg [[threads_per_threadgroup]]) {
+    const uint32_t split = (uint32_t) args.split;
+    const int t = (int) (tgpig / (uint32_t) (args.n_used * (int32_t) split));
+    const uint32_t rem = tgpig - (uint32_t) t * (uint32_t) args.n_used * split;
+    const int k = (int) (rem / split);
+    const uint32_t s = rem - (uint32_t) k * split;
+    const int e = ids[(uint64_t) t * args.n_used + k];
+    const float w = weights[(uint64_t) t * args.n_used + k];
+    const uint32_t E = (uint32_t) args.E;
+    const uint32_t ff = (uint32_t) args.ff;
+    const uint32_t fblocks = ff / 32u;
+    const uint64_t block_bytes = args.q8_0 ? 34u : 18u;
+    const uint64_t dn_row_bytes = (uint64_t) (ff / 32u) * block_bytes;
+    device const char *dn = down + (uint64_t) e * E * dn_row_bytes;
+    const uint64_t base = (uint64_t) (t * args.n_used + k) * ff;
+    device const float *m = mid + base;
+    device const signed char *mq = (device const signed char *) midq + base;
+    device const float *ms = mids + (uint64_t) (t * args.n_used + k) * fblocks;
+    const uint32_t o0 = E * s / split;
+    const uint32_t o1 = E * (s + 1u) / split;
+    device float *dst = part + (uint64_t) t * args.n_used * E + (uint64_t) k * E;
+    for (uint32_t o = o0 + ti; o < o1; o += ntg) {
+        float acc;
+        if (args.q8_0) {
+            acc = inkling2_q8_dot_q8_device(dn + (uint64_t) o * dn_row_bytes,
+                                            mq, ms, ff);
+        } else {
+            acc = inkling2_iq4_dot_device(dn + (uint64_t) o * dn_row_bytes, m, ff);
+        }
+        dst[o] = w * acc;
+    }
+}
+
 kernel void kernel_inkling2_moe_combine(
         device const float * part [[buffer(0)]],
         device       float * out  [[buffer(1)]],

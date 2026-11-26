@@ -1231,6 +1231,16 @@ typedef struct {
     float   situ_linear_beta;
 } ds4_gpu_inkling2_moe_args;
 
+typedef struct {
+    int32_t n_used;
+    int32_t E;
+    int32_t ff;
+    int32_t q8_0;
+    int32_t split;
+    float   situ_beta;
+    float   situ_linear_beta;
+} ds4_gpu_inkling2_moe_split_args;
+
 /* IQ4_NL routed-expert MoE.  x is [T][E] post-FFN-norm, router [n_expert][E]
  * f32, bias [n_expert] f32, gate_up [n_expert][2*ff][E] IQ4_NL, down
  * [n_expert][E][ff] IQ4_NL.  out [T][E] f32; the router weights are the

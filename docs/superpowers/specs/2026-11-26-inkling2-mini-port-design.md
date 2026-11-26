@@ -283,8 +283,16 @@ Steering gate:
 - Decode launches one expert threadgroup per (token, expert); with only eight
   groups at T=1 the scalar IQ4/Q8 walk left most of the GPU idle.  Widening
   that group to 1024 threads (512 for 2..8 tokens, 256 for prefill) took a
-  64-token greedy decode from 8.23 s to 6.83 s on the M5 Pro (~9.4 tok/s);
-  `DS4_INK_EXPERT_THREADS` overrides the choice for experiments.
+  64-token greedy decode from 8.23 s to 6.83 s on the M5 Pro.  The split
+  decode path then divides each expert into eight threadgroups per stage
+  (separate gate/up and down kernels, same serial row dot and activation
+  quantization), reaching 6.43 s (~10 tok/s, +5%) with bit-identical logits;
+  `DS4_INK_MOE_SPLIT` (default 8, 1 disables) and
+  `DS4_INK_MOE_SPLIT_THREADS` / `DS4_INK_EXPERT_THREADS` tune it.
+- Two rejected experiments are worth recording: a warp-cooperative expert
+  kernel (one warp per output row) and a register-shuffle IQ4 table lookup
+  both reduced row-level parallelism and were slower (9.6 s and 9.2 s for
+  the same 64 tokens), so the row-parallel scalar kernel stayed.
 - `DS4_INK_STEER_SCALE` (default 1) multiplies the loaded steering rows for
   tuning; scale 1.5/2.0 did not remove the remaining direct hard refusals and
   cost one or two quality prompts, so the artifact's native scale stays 1.
