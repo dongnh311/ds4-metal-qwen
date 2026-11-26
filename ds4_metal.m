@@ -23441,6 +23441,77 @@ static int ds4_gpu_rms_norm_weight_rows_impl(
     return 1;
 }
 
+int ds4_gpu_inkling2_clip_tensor(
+        ds4_gpu_tensor       *dst,
+        const ds4_gpu_tensor *src,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                scale_offset,
+        uint32_t                has_scale,
+        uint32_t                rows,
+        uint32_t                n,
+        uint32_t                n_heads,
+        float                   threshold) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!dst || !src || rows == 0 || n == 0 || threshold <= 0.0f) return 0;
+    if (has_scale && (n_heads == 0 || scale_offset > model_size)) return 0;
+
+    @autoreleasepool {
+        id<MTLBuffer> sbuf = ds4_gpu_tensor_buffer(src);
+        id<MTLBuffer> dbuf = ds4_gpu_tensor_buffer(dst);
+        const uint64_t bytes = (uint64_t)rows * n * sizeof(float);
+        if (!sbuf || !dbuf ||
+            ds4_gpu_tensor_bytes(src) < bytes ||
+            ds4_gpu_tensor_bytes(dst) < bytes) {
+            fprintf(stderr, "ds4: Metal Inkling clip received undersized buffers\n");
+            return 0;
+        }
+        id<MTLBuffer> wbuf = nil;
+        uint64_t inner_offset = 0;
+        if (has_scale) {
+            const uint64_t wbytes = (uint64_t)n_heads * n * sizeof(float);
+            if (wbytes > model_size - scale_offset) {
+                fprintf(stderr, "ds4: Metal Inkling clip scale range is outside the mapped model\n");
+                return 0;
+            }
+            wbuf = ds4_gpu_wrap_model_range(model_map, model_size, scale_offset,
+                                             wbytes, &inner_offset);
+            if (!wbuf) return 0;
+        }
+
+        ds4_gpu_inkling2_clip_args args = {
+            .rows = (int32_t)rows,
+            .n = (int32_t)n,
+            .n_heads = (int32_t)n_heads,
+            .has_scale = (int32_t)(has_scale != 0),
+            .threshold = threshold,
+        };
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+
+        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline("kernel_inkling2_clip");
+        if (!pipeline) return 0;
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:sbuf offset:ds4_gpu_tensor_offset(src) atIndex:1];
+        if (has_scale) {
+            [enc setBuffer:wbuf offset:(NSUInteger)inner_offset atIndex:2];
+        } else {
+            [enc setBuffer:sbuf offset:ds4_gpu_tensor_offset(src) atIndex:2];
+        }
+        [enc setBuffer:dbuf offset:ds4_gpu_tensor_offset(dst) atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(rows, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+
+        if (!ds4_gpu_finish_command_buffer(cb, owned, "Inkling clip")) return 0;
+    }
+
+    return 1;
+}
+
 int ds4_gpu_inkling2_conv_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *x,

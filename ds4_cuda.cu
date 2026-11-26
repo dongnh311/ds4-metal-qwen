@@ -27587,6 +27587,7 @@ static int cuda_current_tier(void) {
 
 /* Inkling 2 Mini kernels live in the Metal backend. */
 extern "C" int ds4_gpu_inkling2_conv_tensor(...) { return 0; }
+extern "C" int ds4_gpu_inkling2_clip_tensor(...) { return 0; }
 
 /* ===== GLM 5.2 stubs (to be implemented; fail loudly) ===== */
 #pragma GCC diagnostic push

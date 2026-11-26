@@ -109,7 +109,9 @@ Per visit:
 Reuse where the math matches: RMS norm, dense matmul, softmax, MoE routing,
 expert matmuls. New kernels or variants:
 
-- L2 clip with optional per-channel scale (`qk_clip`, `relative_clip`);
+- L2 clip with optional per-channel scale (`qk_clip`, `relative_clip`) —
+  **done**: `metal/inkling2.metal::kernel_inkling2_clip`, verified on layer 0
+  Q (maxdiff 0.0) and R (maxdiff 1e-6);
 - relative-position bias projection/gather (`attn_rel`, `attn_rel_bias`);
 - attention sink logits;
 - causal shortconv (static + input-dependent taps) — **done**:

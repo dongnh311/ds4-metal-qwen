@@ -47,3 +47,42 @@ kernel void kernel_inkling2_conv(
     }
     out[t * args.C + c] = (x[t * args.C + c] + acc) * args.scale;
 }
+
+// L2 clip with an optional per-head channel scale:
+//   x_i *= scale[h][i]; f = min(1, threshold / |x|); out_i = x_i * f
+// Used for Q (128 channels x 24 heads), K (128 x 8), V (no scale) and the
+// relative bias (16 x 24).  The reference applies the same scale rows.
+
+struct ds4_metal_args_inkling2_clip {
+    int32_t rows;
+    int32_t n;
+    int32_t n_heads;
+    int32_t has_scale;
+    float   threshold;
+};
+
+kernel void kernel_inkling2_clip(
+        constant ds4_metal_args_inkling2_clip & args,
+        device const float * src   [[buffer(1)]],
+        device const float * scale [[buffer(2)]],
+        device       float * dst   [[buffer(3)]],
+        uint gid [[thread_position_in_grid]]) {
+    if ((int) gid >= args.rows) return;
+    const int n = args.n;
+    const int h = args.n_heads > 0 ? ((int) gid % args.n_heads) : 0;
+    device const float * x = src + (uint64_t) gid * n;
+    device const float * s = scale + (uint64_t) h * n;
+    device float * y = dst + (uint64_t) gid * n;
+
+    float ss = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        const float v = args.has_scale ? x[i] * s[i] : x[i];
+        ss += v * v;
+    }
+    const float norm = sqrt(ss);
+    const float f = norm > args.threshold ? args.threshold / norm : 1.0f;
+    for (int i = 0; i < n; ++i) {
+        const float v = args.has_scale ? x[i] * s[i] : x[i];
+        y[i] = v * f;
+    }
+}

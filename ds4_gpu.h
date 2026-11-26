@@ -1223,6 +1223,29 @@ int ds4_gpu_dsv41_norm_bf16(
 #endif
 
 typedef struct {
+    int32_t rows;
+    int32_t n;
+    int32_t n_heads;
+    int32_t has_scale;
+    float   threshold;
+} ds4_gpu_inkling2_clip_args;
+
+/* Layernorm-style row clip with an optional per-head channel scale.  `src`
+ * and `dst` are [rows][n] f32; `scale` is [n_heads][n] f32 in the mapped
+ * model (ignored when has_scale is 0). */
+int ds4_gpu_inkling2_clip_tensor(
+        ds4_gpu_tensor       *dst,
+        const ds4_gpu_tensor *src,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                scale_offset,
+        uint32_t                has_scale,
+        uint32_t                rows,
+        uint32_t                n,
+        uint32_t                n_heads,
+        float                   threshold);
+
+typedef struct {
     int32_t T;
     int32_t C;
     int32_t n_conv;

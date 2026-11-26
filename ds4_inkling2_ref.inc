@@ -458,6 +458,13 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
     }
 
     /* Q/K/V/R clips and full-attention log scaling. */
+    float *gpu_q_raw = NULL, *gpu_r_raw = NULL;
+    if (dump && getenv("DS4_INK_GPU_TEST")) {
+        gpu_q_raw = xmalloc((size_t)T * q_dim * sizeof(float));
+        gpu_r_raw = xmalloc((size_t)T * DS4_N_REL * H * sizeof(float));
+        memcpy(gpu_q_raw, c->q, (size_t)T * q_dim * sizeof(float));
+        memcpy(gpu_r_raw, c->r, (size_t)T * DS4_N_REL * H * sizeof(float));
+    }
     for (uint32_t t = 0; t < T; t++) {
         const float tau = full ? ink_ref_log_tau(t) : 1.0f;
         for (uint32_t h = 0; h < H; h++) {
@@ -486,6 +493,57 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
             }
         }
     }
+    if (gpu_q_raw) {
+        const uint64_t qbytes = (uint64_t)T * H * hd * sizeof(float);
+        ds4_gpu_tensor *src = ds4_gpu_tensor_alloc(qbytes);
+        ds4_gpu_tensor *dst = ds4_gpu_tensor_alloc(qbytes);
+        if (src && dst) {
+            ds4_gpu_tensor_write(src, 0, gpu_q_raw, qbytes);
+            const int ok = ds4_gpu_inkling2_clip_tensor(
+                    dst, src, m->map, m->size,
+                    l->ink.attn_q_clip->abs_offset, 1,
+                    T * H, hd, H, DS4_QK_CLIP);
+            float *out = xmalloc((size_t)qbytes);
+            double maxdiff = 0.0;
+            if (ok && ds4_gpu_tensor_read(dst, 0, out, qbytes) != 0) {
+                for (uint32_t i = 0; i < T * q_dim; i++) {
+                    const double d = fabs((double)out[i] - c->q[i]);
+                    if (d > maxdiff) maxdiff = d;
+                }
+            }
+            fprintf(stderr, "inkgpu qclip phys %u ok %d maxdiff %.6f\n",
+                    phys, ok, maxdiff);
+            free(out);
+        }
+        ds4_gpu_tensor_free(dst);
+        ds4_gpu_tensor_free(src);
+
+        const uint64_t rbytes = (uint64_t)T * H * DS4_N_REL * sizeof(float);
+        src = ds4_gpu_tensor_alloc(rbytes);
+        dst = ds4_gpu_tensor_alloc(rbytes);
+        if (src && dst) {
+            ds4_gpu_tensor_write(src, 0, gpu_r_raw, rbytes);
+            const int ok = ds4_gpu_inkling2_clip_tensor(
+                    dst, src, m->map, m->size,
+                    l->ink.attn_rel_clip->abs_offset, 1,
+                    T * H, DS4_N_REL, H, DS4_REL_CLIP);
+            float *out = xmalloc((size_t)rbytes);
+            double maxdiff = 0.0;
+            if (ok && ds4_gpu_tensor_read(dst, 0, out, rbytes) != 0) {
+                for (uint32_t i = 0; i < T * H * DS4_N_REL; i++) {
+                    const double d = fabs((double)out[i] - c->r[i]);
+                    if (d > maxdiff) maxdiff = d;
+                }
+            }
+            fprintf(stderr, "inkgpu rclip phys %u ok %d maxdiff %.6f\n",
+                    phys, ok, maxdiff);
+            free(out);
+        }
+        ds4_gpu_tensor_free(dst);
+        ds4_gpu_tensor_free(src);
+    }
+    free(gpu_r_raw);
+    free(gpu_q_raw);
     if (dump) {
         ink_ref_dump6("qin", qin + (uint64_t)(T - 1) * E, E);
         ink_ref_dump6("kin", kin + (uint64_t)(T - 1) * E, E);
