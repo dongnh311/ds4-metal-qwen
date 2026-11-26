@@ -225,3 +225,28 @@ For Qwen, FFN steering projects all four hyper-connection streams of the residua
 layer's FFN combine, the same place llama.cpp's `build_cvec` runs. ds4 refuses a steering file whose
 rows are neither unit length nor zero. A steered `ds4-server` keeps its disk KV cache in
 `<kv-disk-dir>/steer-<sha8>`, so a cache written without that steering is never restored with it.
+
+### Inkling 2 Mini (rank-2 attention projection)
+
+The Inkling 2 Mini port uses the OpenUncensored abliteration: two orthonormal
+refusal directions shared by every layer, applied to the **attention output**
+of layers 4-23 with per-layer strengths (4.0 outside the loop core, 2.5 inside).
+Their `edit.pt` is a 20 KB torch zip (`Q[2304,2]`, `s_attn[24]`, `s_mlp[24]`);
+`inkling2_edit_to_f32.py` converts it without installing torch:
+
+```sh
+python3 dir-steering/tools/inkling2_edit_to_f32.py \
+  --in edit.pt \
+  --out ds4-metal-data/inkling2-refusal-attn-r2-4-23.f32
+```
+
+The output is `24 * 2 * 2304` floats plus a JSON sidecar. Each row is
+`sqrt(s_l) * q_r`, so the runtime projection with a global scale of 1 applies
+`s_l`; zero rows are no-ops. The runtime needs the rank-2/scaled-row loader and
+an attention-output hook in the Inkling graph (see
+`docs/superpowers/specs/2026-11-26-inkling2-mini-port-design.md`). The existing
+rank-1 format used by Qwen3.8/GLM/DS4 is unchanged.
+
+The upstream edit and its evaluation are documented at
+`OpenUncensored/Inkling-2-Mini-Uncensored`. This is a derived artifact: keep the
+`.f32` in `ds4-metal-data`, never in git.

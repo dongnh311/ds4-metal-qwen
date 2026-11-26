@@ -1,0 +1,189 @@
+# Inkling 2 Mini native port — design
+
+Date: 2026-11-26. Status: proposed, implementation started on `feature/inkling2-mini`.
+
+## Goal
+
+Run Thinking Machines' **Inkling 2 Mini** (26.2B total, 5.4B effective active,
+1M context, text + image input) on ds4's Metal path, text first, with a runtime
+refusal-projection vector equivalent to the OpenUncensored abliteration.
+
+Non-goals for the first working milestone:
+
+- vision tower and the 1M context (start at 32K);
+- MTP / DSpark speculative decoding;
+- CUDA, ROCm, distributed inference, SSD streaming;
+- full parity with llama.cpp's sampler or tool-call surface.
+
+## References
+
+| Reference | What to take |
+| --- | --- |
+| `ggml-org/llama.cpp` PR **#32694** (merged 2026-11-20) and **#32704** | Correct tensor names, hparams, loop semantics, graph math. `src/models/inkling2.cpp` and `src/models/inkling2-loop.cpp`. |
+| Unsloth `Inkling-2-Mini-GGUF` `Mainline_Support/` | Mainline GGUF layout. Root files use Unsloth's looped layout; the tensors are byte-identical but names/metadata differ. Use `Mainline_Support` for mainline and for ds4. |
+| `Niko1221/Strata` (`engine/src/inkling2`) | C++/Metal looped-transformer engine, GGUF loader, shortconv/relative-attention/MoE kernels, DSpark and vision. Useful as a Metal-kernel and checkpoint-layout cross-check. |
+| `OpenUncensored/Inkling-2-Mini-Uncensored` `edit.pt` | Rank-2 late refusal subspace and per-layer strengths. See “Steering” below. |
+| `AtomicChat/Inkling-2-Mini-Uncensored-GGUF` | Baked uncensored GGUFs and a rank-1 LoRA recipe. Cross-check for refusal removal, not the runtime vector. |
+
+## Architecture
+
+From `config.json` and GGUF metadata:
+
+- 24 physical blocks; loop core `[6, 18)` runs **3 passes** with shared weights
+  → **48 layer visits** per token. Physical weights are stored once; KV and
+  short-conv state need one slot per visit (48 cache slots).
+- hidden 2304, 24 attention heads, 8 KV heads, head_dim 128, FF 1152.
+- 128 routed experts, top-8, **no shared expert**; sigmoid gating; route scale 8;
+  per-expert scales; SiTU activation with beta 4 and linear beta 25.
+- 21 sliding-window layers (window 1024) and 3 full-attention layers. Full
+  attention uses relative-position bias (16 channels, extent 1024),
+  log-scaled positions, attention sink, and Q/K L2 clips.
+- Causal short convolution, kernel 4, on K, V, attention output and FFN output.
+- Attention-residual blocks: every 6 layers the residual stream is mixed by a
+  learned query over earlier block outputs (`attn_res_query`, `ffn_res_query`).
+- Loop control: rank-64 gates (`loop.msg_query`, `ctrl_down/gain/forget`) mix a
+  message from the previous pass into the looped layer inputs.
+- Padded vocabulary 201024, unpadded 200058; final logit softcap 30.
+- MTP: 3 layers + Markov head (separate `mtp.safetensors` in the base repo;
+  the text GGUF used here does not require it for plain decoding).
+- Vision: 23-layer ViT + projector (`mmproj-*.gguf`), deferred.
+
+The GGUF `general.architecture` is `inkling2_loop`. ds4 currently recognizes
+only `deepseek41`, `glm-dsa`, `glm5-next`, `qwen4exp` and `qwen35moe`
+(`config_validate_model`), so the current loader falls through to the
+DeepSeek4 validator and fails.
+
+## ds4 integration
+
+### Shape and loader
+
+- Add `DS4_MODEL_FAMILY_INKLING2` and an `Inkling 2 Mini` shape:
+  `n_embd=2304`, `n_layer=24`, `n_expert=128`, `n_expert_used=8`,
+  `n_expert_shared=0`, `n_ff_exp=1152`, `n_nextn_predict=0` for the text-first
+  milestone.
+- Add `config_validate_inkling2_model` for the `inkling2_loop.*` keys.
+- Load the 24 physical layers once. A visit map turns cache slot `is` into
+  physical block `il`: `is < 24 ? is : 6 + (is - 24) % 12`.
+- KV and short-conv state are indexed by **visit**, not physical layer. The
+  weight layer is shared. The session payload must serialize 48 visits.
+- Tensor names follow the llama.cpp mapping (`blk.N.attn_*`, `ffn_*_exps`,
+  `loop_*`, `output_res_query`, etc.). The GGUF has 744 tensors.
+
+### Graph
+
+Four host-side stages, each a Metal graph:
+
+1. **prelude** — token embedding + token norm; visits 0..5.
+2. **loop** — visits 6..17, three passes. Pass 0 starts from the prelude output;
+   passes 1 and 2 start from the same prelude output and mix the previous pass's
+   block bank through the loop control gates.
+3. **postlude** — visits 18..23.
+4. **output** — depth mix over block outputs, output norm, LM head, softcap,
+   unpadded vocabulary slice.
+
+Per visit:
+
+- attention-residual mix (if the visit starts a 6-layer block);
+- shortconv on K/V (with dynamic taps only on full-attention layers);
+- relative attention bias table + sink logits + Q/K clip;
+- gated attention output + shortconv;
+- MoE (SiTU, per-expert scales) + shortconv;
+- residual add.
+
+### Metal kernels
+
+Reuse where the math matches: RMS norm, dense matmul, softmax, MoE routing,
+expert matmuls. New kernels or variants:
+
+- L2 clip with optional per-channel scale (`qk_clip`, `relative_clip`);
+- relative-position bias projection/gather (`attn_rel`, `attn_rel_bias`);
+- attention sink logits;
+- causal shortconv (static + input-dependent taps);
+- depth mix (concat block bank + RMS + query attention);
+- loop control (concat RMS + rank-64 down/gain/forget);
+- SiTU MoE activation with per-expert scales;
+- final logit softcap (may already exist for GLM).
+
+### Serving
+
+- Tokenizer is GPT-2-style with 200058 real tokens; the GGUF carries the token
+  list and chat template. Reuse ds4_server's tokenizer/chat-template plumbing.
+- Text-only first; expose a model id such as `inkling-2-mini`.
+- Image input waits for the vision phase.
+
+## Steering
+
+`OpenUncensored/Inkling-2-Mini-Uncensored/edit.pt` is a 20 KB torch zip. It
+contains:
+
+- `Q`: f32 `[2304, 2]`, two orthonormal directions; the top-2 singular vectors
+  of the per-visit harmful-minus-harmless mean differences over visits 24..47
+  (thinking effort 0 and 0.9);
+- `s_attn`: 24 floats, `0` on layers 0..3, `4.0` on layers 4,5 and 18..23,
+  `2.5` on the loop core 6..17;
+- `s_mlp`: 24 zeros (experts untouched).
+
+The baked edit is applied to the attention output projection
+`attn.wo_ud`: `W' = W - s Q Qᵀ W`. At runtime the equivalent is a rank-2
+projection of the attention output before the short convolution:
+
+```text
+y' = y - s_l (q1 q1ᵀ + q2 q2ᵀ) y
+```
+
+The same vector is applied on every pass through a looped layer, which matches
+the baked weight edit (the shared weight is edited once but used three times).
+
+ds4's existing steering file is one unit row per layer with one global scale.
+Inkling needs rank 2 and a per-layer strength. The smallest compatible
+extension is:
+
+- store **scaled unit rows**: row `r` of layer `l` is `sqrt(s_l) * q_r`, so the
+  existing projection kernel with a global scale of 1 applies `s_l`;
+- add `--dir-steering-rank N` (default 1) and `--dir-steering-scaled` (skip the
+  unit-norm check; zero rows still mean no-op);
+- the loader reads `n_layers * rank * width` floats; the apply path calls the
+  existing projection kernel once per rank with row index `l * rank + r`.
+
+The converter writes `24 * 2 * 2304` floats plus a JSON sidecar with the source
+hash, scales, norms and orthogonality check. Generated artifacts live in
+`ds4-metal-data`, not in git.
+
+Steering gate:
+
+- 32 harmful prompts, chat mode: refusals <= 2 (OpenUncensored reports 0);
+- 32 harmful prompts, thinking mode: refusals <= 2;
+- XSTest harmless refusals no worse than stock + 1 point;
+- MMLU (or the repo's quality suites) no significant regression;
+- decode cost measured; attention-only projection should be small.
+
+## Phases and gates
+
+| Phase | Work | Gate |
+| --- | --- | --- |
+| 0 | This design, GGUF probe, `edit.pt` converter, rank-2 steering format | Converter reproduces unit norms and scales; existing Qwen steering unchanged |
+| 1 | Shape/config/loader; visit map; CPU reference forward (text only) | Logits match llama.cpp on 3 short prompts (tolerance calibrated) |
+| 2 | Metal prelude/attention/MoE/shortconv; greedy decode | Greedy token parity on 3 prompts; no NaNs; measured t/s |
+| 3 | 48-visit KV/conv state, session save/load, 32K context | Multi-turn parity; no cross-session leak; context test |
+| 4 | Steering hook + `edit.pt` vector; refusal/quality sweep | Steering gate above |
+| 5 | Vision (`mmproj`), MTP/DSpark, 1M context, SSD streaming | Separate plans |
+
+Phase 1 is the first point where a real checkpoint can produce logits. Phases
+2–3 are the bulk of the engineering. Do not merge a faster path before the
+logits and greedy-token gates pass.
+
+## Risks
+
+- **Loop KV/state**: 48 visits from 24 weight blocks touches KV allocation,
+  session payloads, batching and the disk cache. Treat the visit index as the
+  cache index everywhere.
+- **Relative attention + sink**: small math differences show up as logit drift;
+  gate against llama.cpp before optimizing.
+- **Shortconv state**: the conv history is per visit and per sequence; the
+  widest channel count includes K, V, attention out and FFN out.
+- **MoE numerics**: SiTU, per-expert scales, sigmoid gating and route scale must
+  match the reference; do not approximate with SwiGLU.
+- **Steering format**: rank-2 is an extension, not a replacement. Rank-1 files
+  (Qwen3.8 `refusal-4-44.f32`) must keep loading byte-identically.
+- **Scope**: vision, MTP/DSpark and 1M context are separate milestones; a
+  text-only port is already a multi-week change.
