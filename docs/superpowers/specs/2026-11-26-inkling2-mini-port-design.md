@@ -219,6 +219,8 @@ Steering gate:
   full-sequence forward to <=1e-5 and the argmax matches exactly; incremental,
   stateless and CPU-reference greedy text agree.  A ~1200-token prompt that
   wraps the 1024-row SWA rings produces identical output on both paths.
+- A sync whose prompt extends the checkpoint reuses the state and feeds only
+  the new suffix through decode; a divergent prompt rebuilds from scratch.
 - `inktrace` (env `DS4_INK_TRACE_LAYERS=1`, `DS4_INK_TRACE_DUMP=1`) records
   per-visit stage rows for debugging; `DS4_INK_GRAPH_PROGRESS=1` prints the
   graph phase.
