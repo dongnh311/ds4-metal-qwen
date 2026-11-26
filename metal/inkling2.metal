@@ -86,3 +86,91 @@ kernel void kernel_inkling2_clip(
         y[i] = v * f;
     }
 }
+
+// Relative-position bias attention with a zero-value attention sink.
+//   score(t,j) = q_t . k_j / sqrt(hd) + sum_r bias[r][t-j] * R[r,h,t] - sink
+// The sink is the softmax entry (score 0, value 0), so the maximum includes
+// 0 and the denominator starts at exp(-max).  SWA limits the window; full
+// layers use every key.  One thread per (token, head); the 128-value output
+// row uses a fixed local accumulator (correctness first).
+
+struct ds4_metal_args_inkling2_attn {
+    int32_t T;
+    int32_t H;
+    int32_t KV;
+    int32_t hd;
+    int32_t n_rel;
+    int32_t extent;
+    int32_t window;
+    int32_t full;
+};
+
+kernel void kernel_inkling2_attn(
+        constant ds4_metal_args_inkling2_attn & args,
+        device const float * q    [[buffer(1)]],
+        device const float * k    [[buffer(2)]],
+        device const float * v    [[buffer(3)]],
+        device const float * r    [[buffer(4)]],
+        device const float * sink [[buffer(5)]],
+        device const float * bias [[buffer(6)]],
+        device       float * out  [[buffer(7)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const int t = (int) gid.x;
+    const int h = (int) gid.y;
+    if (t >= args.T || h >= args.H || args.hd > 128) return;
+
+    const int kv_per = args.H / args.KV;
+    const int kvh = h / kv_per;
+    device const float * qv = q + ((uint64_t) t * args.H + h) * args.hd;
+    device const float * rv = r + ((uint64_t) t * args.H + h) * args.n_rel;
+    const float sk = sink[t * args.H + h];
+    const int first = (args.full || t + 1 <= args.window)
+                          ? 0 : t + 1 - args.window;
+    const float inv_sqrt = 1.0f / sqrt((float) args.hd);
+
+    float mx = 0.0f; // the sink
+    for (int j = first; j <= t; ++j) {
+        device const float * kj = k + ((uint64_t) j * args.KV + kvh) * args.hd;
+        float dot = 0.0f;
+        for (int d = 0; d < args.hd; ++d) dot += qv[d] * kj[d];
+        float score = dot * inv_sqrt;
+        const int dist = t - j;
+        if (dist < args.extent) {
+            float tb = 0.0f;
+            for (int rr = 0; rr < args.n_rel; ++rr) {
+                tb += bias[rr + (uint64_t) dist * args.n_rel] * rv[rr];
+            }
+            score += tb - sk;
+        } else {
+            score -= sk;
+        }
+        mx = max(mx, score);
+    }
+
+    float acc[128];
+    for (int d = 0; d < 128; ++d) acc[d] = 0.0f;
+    float denom = exp(-mx); // the zero-value sink
+    for (int j = first; j <= t; ++j) {
+        device const float * kj = k + ((uint64_t) j * args.KV + kvh) * args.hd;
+        float dot = 0.0f;
+        for (int d = 0; d < args.hd; ++d) dot += qv[d] * kj[d];
+        float score = dot * inv_sqrt;
+        const int dist = t - j;
+        if (dist < args.extent) {
+            float tb = 0.0f;
+            for (int rr = 0; rr < args.n_rel; ++rr) {
+                tb += bias[rr + (uint64_t) dist * args.n_rel] * rv[rr];
+            }
+            score += tb - sk;
+        } else {
+            score -= sk;
+        }
+        const float e = exp(score - mx);
+        denom += e;
+        device const float * vj = v + ((uint64_t) j * args.KV + kvh) * args.hd;
+        for (int d = 0; d < args.hd; ++d) acc[d] += e * vj[d];
+    }
+    const float inv = 1.0f / denom;
+    device float * dst = out + ((uint64_t) t * args.H + h) * args.hd;
+    for (int d = 0; d < args.hd; ++d) dst[d] = acc[d] * inv;
+}

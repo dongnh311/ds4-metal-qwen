@@ -1223,6 +1223,39 @@ int ds4_gpu_dsv41_norm_bf16(
 #endif
 
 typedef struct {
+    int32_t T;
+    int32_t H;
+    int32_t KV;
+    int32_t hd;
+    int32_t n_rel;
+    int32_t extent;
+    int32_t window;
+    int32_t full;
+} ds4_gpu_inkling2_attn_args;
+
+/* Relative-position bias attention with a zero-value sink.  q is
+ * [T][H*hd], k/v [T][KV*hd], r [T][H*n_rel], sink [T][H]; `bias` is
+ * [n_rel][extent] f32 in the mapped model. */
+int ds4_gpu_inkling2_attn_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *q,
+        const ds4_gpu_tensor *k,
+        const ds4_gpu_tensor *v,
+        const ds4_gpu_tensor *r,
+        const ds4_gpu_tensor *sink,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                bias_offset,
+        uint32_t                T,
+        uint32_t                n_head,
+        uint32_t                n_head_kv,
+        uint32_t                head_dim,
+        uint32_t                n_rel,
+        uint32_t                extent,
+        uint32_t                window,
+        uint32_t                full);
+
+typedef struct {
     int32_t rows;
     int32_t n;
     int32_t n_heads;

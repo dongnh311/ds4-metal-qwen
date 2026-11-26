@@ -570,6 +570,46 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
         ink_ref_dump6("attn", c->attn + (uint64_t)(T - 1) * q_dim +
                               (uint64_t)(H - 1) * hd, hd);
     }
+    if (dump && getenv("DS4_INK_GPU_TEST")) {
+        const uint64_t qbytes = (uint64_t)T * q_dim * sizeof(float);
+        const uint64_t kvbytes = (uint64_t)T * kv_dim * sizeof(float);
+        const uint64_t rbytes = (uint64_t)T * DS4_N_REL * H * sizeof(float);
+        const uint64_t sbytes = (uint64_t)T * H * sizeof(float);
+        ds4_gpu_tensor *gq = ds4_gpu_tensor_alloc(qbytes);
+        ds4_gpu_tensor *gk = ds4_gpu_tensor_alloc(kvbytes);
+        ds4_gpu_tensor *gv = ds4_gpu_tensor_alloc(kvbytes);
+        ds4_gpu_tensor *gr = ds4_gpu_tensor_alloc(rbytes);
+        ds4_gpu_tensor *gs = ds4_gpu_tensor_alloc(sbytes);
+        ds4_gpu_tensor *go = ds4_gpu_tensor_alloc(qbytes);
+        if (gq && gk && gv && gr && gs && go) {
+            ds4_gpu_tensor_write(gq, 0, c->q, qbytes);
+            ds4_gpu_tensor_write(gk, 0, kc, kvbytes);
+            ds4_gpu_tensor_write(gv, 0, vc, kvbytes);
+            ds4_gpu_tensor_write(gr, 0, c->r, rbytes);
+            ds4_gpu_tensor_write(gs, 0, sink, sbytes);
+            const int ok = ds4_gpu_inkling2_attn_tensor(
+                    go, gq, gk, gv, gr, gs, m->map, m->size,
+                    l->ink.attn_rel_bias->abs_offset, T, H, KV, hd,
+                    DS4_N_REL, DS4_N_REL_EXTENT, DS4_N_SWA, full ? 1u : 0u);
+            float *out = xmalloc((size_t)qbytes);
+            double maxdiff = 0.0;
+            if (ok && ds4_gpu_tensor_read(go, 0, out, qbytes) != 0) {
+                for (uint32_t i = 0; i < T * q_dim; i++) {
+                    const double d = fabs((double)out[i] - c->attn[i]);
+                    if (d > maxdiff) maxdiff = d;
+                }
+            }
+            fprintf(stderr, "inkgpu attn phys %u ok %d maxdiff %.6f\n",
+                    phys, ok, maxdiff);
+            free(out);
+        }
+        ds4_gpu_tensor_free(go);
+        ds4_gpu_tensor_free(gs);
+        ds4_gpu_tensor_free(gr);
+        ds4_gpu_tensor_free(gv);
+        ds4_gpu_tensor_free(gk);
+        ds4_gpu_tensor_free(gq);
+    }
 
     /* Gated attention output, output projection, post-conv, residual. */
     float *gate = xmalloc((size_t)T * q_dim * sizeof(gate[0]));

@@ -112,8 +112,11 @@ expert matmuls. New kernels or variants:
 - L2 clip with optional per-channel scale (`qk_clip`, `relative_clip`) —
   **done**: `metal/inkling2.metal::kernel_inkling2_clip`, verified on layer 0
   Q (maxdiff 0.0) and R (maxdiff 1e-6);
-- relative-position bias projection/gather (`attn_rel`, `attn_rel_bias`);
-- attention sink logits;
+- relative-position bias projection/gather (`attn_rel`, `attn_rel_bias`) —
+  **done**: `kernel_inkling2_attn` computes the bias table on the fly,
+  includes the zero sink in max/denominator, and applies SWA; verified on a
+  SWA layer (maxdiff 4e-6) and a full layer (1.4e-5);
+- attention sink logits (folded into the attention kernel);
 - causal shortconv (static + input-dependent taps) — **done**:
   `metal/inkling2.metal` + `ds4_gpu_inkling2_conv_tensor`; verified against
   the CPU reference on a static 2304-channel post-conv and the dynamic
