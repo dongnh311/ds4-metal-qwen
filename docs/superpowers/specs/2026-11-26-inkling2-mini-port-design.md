@@ -25,6 +25,20 @@ Non-goals for the first working milestone:
 | `OpenUncensored/Inkling-2-Mini-Uncensored` `edit.pt` | Rank-2 late refusal subspace and per-layer strengths. See “Steering” below. |
 | `AtomicChat/Inkling-2-Mini-Uncensored-GGUF` | Baked uncensored GGUFs and a rank-1 LoRA recipe. Cross-check for refusal removal, not the runtime vector. |
 
+### Quantization reality (2026-11-26)
+
+The Unsloth dynamic files preserve the base checkpoint's **NVFP4** expert
+tensors (GGUF type 40): `UD-Q4_K_M` has all 48 expert tensors at type 40.
+ds4 Metal supports MXFP4 (type 39) but not NVFP4, so the requested
+`UD-Q4_K_M` file cannot load.
+
+The first compatible high-quality pack is `ggml-org/Inkling-2-Mini-GGUF`
+**IQ4_NL** (17.6 GB): routed experts are IQ4_NL (type 20), dense tensors are
+Q8_0, and the Qwen GSQ expert path already reads IQ4_NL. The Q8_0 pack (27.8 GB)
+is also compatible but larger. `AtomicChat` AD-Q4_K has Q4_K gate/up but
+Q5_0 down experts, which the routed-expert kernels do not read. NVFP4 support
+is a separate task, not a prerequisite for the text-first milestone.
+
 ## Architecture
 
 From `config.json` and GGUF metadata:
