@@ -23939,7 +23939,10 @@ int ds4_gpu_inkling2_attn_tensor(
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
 
-        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline("kernel_inkling2_attn");
+        const int decode = T == 1 && head_dim == 128 && (n_head % 4u) == 0 &&
+            getenv("DS4_INK_ATTN_OLD") == NULL;
+        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(
+            decode ? "kernel_inkling2_attn_decode" : "kernel_inkling2_attn");
         if (!pipeline) return 0;
         id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
         [enc setComputePipelineState:pipeline];
@@ -23951,8 +23954,13 @@ int ds4_gpu_inkling2_attn_tensor(
         [enc setBuffer:sb offset:ds4_gpu_tensor_offset(sink) atIndex:5];
         [enc setBuffer:bb offset:(NSUInteger)inner_offset atIndex:6];
         [enc setBuffer:ob offset:ds4_gpu_tensor_offset(out) atIndex:7];
-        [enc dispatchThreads:MTLSizeMake(T, n_head, 1)
-            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        if (decode) {
+            [enc dispatchThreadgroups:MTLSizeMake(n_head / 4u, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [enc dispatchThreads:MTLSizeMake(T, n_head, 1)
+                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        }
         ds4_gpu_end_compute_encoder(cb, enc);
 
         if (!ds4_gpu_finish_command_buffer(cb, owned, "Inkling attention")) return 0;

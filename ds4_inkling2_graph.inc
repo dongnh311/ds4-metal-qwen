@@ -1219,7 +1219,9 @@ static int ink_gpu_layer_decode(ink_gpu_ctx *c, ink_gpu_state *st,
         return 0;
     }
     if (c->trace && !ink_gpu_trace_copy(c, c->norm, 5)) return 0;
-    if (!ds4_gpu_inkling2_moe_tensor(
+    if (getenv("DS4_INK_SKIP_MOE")) {
+        if (!ds4_gpu_tensor_copy(c->ffn_out, 0, c->norm, 0, c->bytes_e)) return 0;
+    } else if (!ds4_gpu_inkling2_moe_tensor(
             c->ffn_out, c->norm, m->map, m->size,
             l->ffn_gate_inp->abs_offset, l->ffn_exp_probs_b->abs_offset,
             l->ink.ffn_gate_up_exps->abs_offset, l->ffn_down_exps->abs_offset,

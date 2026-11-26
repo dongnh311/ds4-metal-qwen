@@ -293,6 +293,18 @@ Steering gate:
   kernel (one warp per output row) and a register-shuffle IQ4 table lookup
   both reduced row-level parallelism and were slower (9.6 s and 9.2 s for
   the same 64 tokens), so the row-parallel scalar kernel stayed.
+- Decode attention is now one warp per query head (four value dims per lane,
+  online softmax, lane-0 softmax broadcast, sink/relative-bias/log-tau kept
+  in the kernel).  The old kernel put a 128-float accumulator in one thread,
+  spilled, and its GPU time grew from 73 ms/token at pos 16 to 188 ms at
+  pos 128.  The new kernel gives 56 ms at pos 16 and 61 ms at pos 128, and a
+  64-token decode drops from 6.46 s to 4.17 s (~15.3 tok/s); 16-token greedy
+  text is identical to the old kernel.
+- The remaining decode budget is roughly 26.5 ms MoE + 28.5 ms dense/conv/
+  mix/norm/attention per token at pos 16.  Matching llama.cpp's 37.8 tok/s
+  on this model needs both halves cut; >40 tok/s is above the measured
+  non-speculative ceiling and needs MTP/speculative weights or faster
+  hardware.
 - `DS4_INK_STEER_SCALE` (default 1) multiplies the loaded steering rows for
   tuning; scale 1.5/2.0 did not remove the remaining direct hard refusals and
   cost one or two quality prompts, so the artifact's native scale stays 1.

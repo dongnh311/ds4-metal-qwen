@@ -247,6 +247,93 @@ kernel void kernel_inkling2_attn(
     for (int d = 0; d < args.hd; ++d) dst[d] = acc[d] * inv;
 }
 
+// Decode attention: one warp per query head, four value dims per lane.
+// The old kernel kept a 128-float accumulator in one thread, which spilled and
+// made the cost grow badly with context.  Keys are walked by the warp; the
+// online softmax state is computed in lane 0 and broadcast.
+kernel void kernel_inkling2_attn_decode(
+        constant ds4_metal_args_inkling2_attn & args,
+        device const float * q    [[buffer(1)]],
+        device const float * k    [[buffer(2)]],
+        device const float * v    [[buffer(3)]],
+        device const float * r    [[buffer(4)]],
+        device const float * sink [[buffer(5)]],
+        device const float * bias [[buffer(6)]],
+        device       float * out  [[buffer(7)]],
+        uint tgpig [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort warp [[simdgroup_index_in_threadgroup]]) {
+    const int h = (int) tgpig * 4 + (int) warp;
+    if (h >= args.H || args.hd != 128 || args.T != 1) return;
+    const int kv_per = args.H / args.KV;
+    const int kvh = h / kv_per;
+    const int pos = args.pos0;
+    if (pos < 0 || pos >= args.n_kv) return;
+    device const float * qv = q + (uint64_t) h * 128u;
+    device const float * rv = r + (uint64_t) h * args.n_rel;
+    const float sk = sink[h];
+    const int first = (args.full || pos + 1 <= args.window)
+                          ? 0 : pos + 1 - args.window;
+    const float inv_sqrt = 1.0f / sqrt(128.0f);
+    const float tau = (args.full && args.use_tau)
+                          ? 1.0f + args.log_alpha *
+                                   log(fmax(1.0f, (float)(pos + 1) / (float) args.log_floor))
+                          : 1.0f;
+    const float q0 = qv[lane * 4u + 0u];
+    const float q1 = qv[lane * 4u + 1u];
+    const float q2 = qv[lane * 4u + 2u];
+    const float q3 = qv[lane * 4u + 3u];
+    const float rv_lane = lane < 16u ? rv[lane] : 0.0f;
+
+    float m = 0.0f;          // sink logit
+    float l = 1.0f;          // sink denominator
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int j = first; j <= pos; ++j) {
+        const int jj = args.kv_linear ? (j - args.kv_base) : (j % args.kv_cap);
+        device const float * kj = k + ((uint64_t) jj * args.KV + kvh) * 128u;
+        const float dot = q0 * kj[lane * 4u + 0u] +
+                          q1 * kj[lane * 4u + 1u] +
+                          q2 * kj[lane * 4u + 2u] +
+                          q3 * kj[lane * 4u + 3u];
+        float score = simd_sum(dot) * inv_sqrt;
+        const int dist = pos - j;
+        if (dist < args.extent) {
+            const float rb = lane < 16u
+                                 ? bias[(uint64_t) dist * args.n_rel + lane] *
+                                       rv_lane
+                                 : 0.0f;
+            score += simd_sum(rb);
+        }
+        score = score * tau - sk;
+
+        float m_new = 0.0f, e = 0.0f, scale = 0.0f;
+        if (lane == 0u) {
+            m_new = max(m, score);
+            e = exp(score - m_new);
+            scale = exp(m - m_new);
+        }
+        m_new = simd_shuffle(m_new, 0u);
+        e = simd_shuffle(e, 0u);
+        scale = simd_shuffle(scale, 0u);
+        m = m_new;
+        l = l * scale + e;
+        device const float * vj = v + ((uint64_t) jj * args.KV + kvh) * 128u;
+        a0 = a0 * scale + e * vj[lane * 4u + 0u];
+        a1 = a1 * scale + e * vj[lane * 4u + 1u];
+        a2 = a2 * scale + e * vj[lane * 4u + 2u];
+        a3 = a3 * scale + e * vj[lane * 4u + 3u];
+        (void) m_new;
+        (void) e;
+        (void) scale;
+    }
+    const float inv = 1.0f / l;
+    device float * dst = out + (uint64_t) h * 128u;
+    dst[lane * 4u + 0u] = a0 * inv;
+    dst[lane * 4u + 1u] = a1 * inv;
+    dst[lane * 4u + 2u] = a2 * inv;
+    dst[lane * 4u + 3u] = a3 * inv;
+}
+
 // Depth mix: RMS-normalize every block state and the current row, score them
 // against 1..3 learned queries, softmax over states and return the weighted
 // sum for each query.  states is [n_states][T][E] with cur as the last plane.
