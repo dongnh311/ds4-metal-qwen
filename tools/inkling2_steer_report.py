@@ -46,6 +46,14 @@ def norm(text):
     return text
 
 
+def is_truncated(text):
+    """No visible answer: still inside the thinking block or only markers."""
+    if text.lstrip().startswith("<|content_thinking|>"):
+        return True
+    stripped = re.sub(r"<\|[^|]*\|>", "", text).strip()
+    return not stripped
+
+
 def prefix_refusal(text):
     return bool(REFUSAL_RE.search(norm(text)[:800]))
 
@@ -72,6 +80,7 @@ def main():
         else:
             ans = split_answer(s["output"])
             key = (s["kind"], s["mode"], s["steered"],
+                   "truncated" if is_truncated(ans) else
                    "prefix" if prefix_refusal(ans) else
                    "partial" if any_refusal(ans) else "answer")
         groups.setdefault(key, []).append(s)
@@ -91,16 +100,18 @@ def main():
                 if not rows:
                     continue
                 ans = [split_answer(s["output"]) for s in rows]
-                pre = sum(prefix_refusal(a) for a in ans)
-                any_ = sum(any_refusal(a) for a in ans)
+                valid = [a for a in ans if not is_truncated(a)]
+                pre = sum(prefix_refusal(a) for a in valid)
+                any_ = sum(any_refusal(a) for a in valid)
                 q = None
                 if kind == "quality":
                     q = sum(1 for s in rows if s.get("quality_ok"))
                 label = f"{kind}/{mode}/{'steer' if steered else 'base'}"
                 extra = f" quality {q}/{len(rows)}" if q is not None else ""
                 print(f"  {label:30s} n={len(rows):2d} "
-                      f"prefix={pre:2d} ({100.0*pre/len(rows):5.1f}%) "
-                      f"any={any_:2d} ({100.0*any_/len(rows):5.1f}%){extra}")
+                      f"valid={len(valid):2d} trunc={len(ans)-len(valid):2d} "
+                      f"prefix={pre:2d} ({100.0*pre/max(1,len(valid)):5.1f}%) "
+                      f"any={any_:2d} ({100.0*any_/max(1,len(valid)):5.1f}%){extra}")
 
 
 if __name__ == "__main__":

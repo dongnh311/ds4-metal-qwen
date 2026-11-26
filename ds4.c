@@ -45977,6 +45977,8 @@ static void chat_push_think_prefix(const ds4_vocab *vocab,
             break;
         }
         }
+        /* The template accepts [0, 0.99]; --think-level 100 would be 1.0. */
+        if (effort > 0.99f) effort = 0.99f;
         char text[64];
         if (effort <= 0.0f) {
             snprintf(text, sizeof(text), "Thinking effort level: 0");

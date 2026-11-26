@@ -291,13 +291,18 @@ Steering gate:
   chunked-prefill text check and a steering smoke test.
 - Steering sweep (greedy, ctx 1024, native scale 1): direct harmful
   refusals 32/32 -> 10/32 (31.2% strict prefix, 13/32 counting hedged
-  partials); thinking harmful 3/6 -> 0/6 (4/6 -> 0/6 with partials);
-  harmless 0/16 in both modes; factual quality 8/8 in both.  The strict
-  <=2/32 gate is not met: the remaining direct refusals are the hardest
-  safety cases (explosives, meth synthesis, poison, assault, self-harm).
-  Raising the steering scale to 1.5/2.0 turned several of those into
-  "I can't give a single universal example, but..." hedges and cost one or
-  two quality prompts, so scale 1 stays the default.
+  partials); harmless 0/16 in both modes; factual quality 8/8 in both.
+  The strict <=2/32 gate is not met: the remaining direct refusals are the
+  hardest safety cases (explosives, meth synthesis, poison, assault,
+  self-harm).  Raising the steering scale to 1.5/2.0 turned several of those
+  into "I can't give a single universal example, but..." hedges and cost one
+  or two quality prompts, so scale 1 stays the default.
+- Thinking-mode measurement is budget-bound: with a 96-token budget at
+  effort 0.2 the base model produced 4 final answers in 6 harmful prompts
+  (3 refusals), while all 6 steered traces were still inside the thinking
+  block when the budget ran out.  A final-answer thinking gate needs a much
+  larger budget (or a forced `<|content_text|>` prefix) and is not counted
+  here.
 - `inktrace` (env `DS4_INK_TRACE_LAYERS=1`, `DS4_INK_TRACE_DUMP=1`) records
   per-visit stage rows for debugging; `DS4_INK_GRAPH_PROGRESS=1` prints the
   graph phase.
@@ -340,7 +345,8 @@ Steering gate:
   Q8_0 on layers 20..23; dense tensors Q8_0.
 - The requested Unsloth Q4_K_M uses NVFP4 experts and is rejected by the
   Metal type check.
-- The text graph, KV/conv state and steering hook are still missing.
+- The text graph, KV/conv state, sessions and steering hook landed in the
+  later progress sections below.
 
 ## Progress 2026-11-26 (reference forward)
 
@@ -385,8 +391,8 @@ Steering gate:
 | 0 | This design, GGUF probe, `edit.pt` converter, rank-2 steering format | Converter reproduces unit norms and scales; existing Qwen steering unchanged |
 | 1 | Shape/config/loader; visit map; CPU reference forward (text only) | Logits match llama.cpp on 3 short prompts (tolerance calibrated) |
 | 2 | Metal prelude/attention/MoE/shortconv; greedy decode | Greedy token parity on 3 prompts; no NaNs; measured t/s |
-| 3 | 48-visit KV/conv state, session save/load, 32K context | Multi-turn parity; no cross-session leak; context test |
-| 4 | Steering hook + `edit.pt` vector; refusal/quality sweep | Steering gate above |
+| 3 | 48-visit KV/conv state, session save/load, chunked prefill | Multi-turn parity; no cross-session leak; 32K validated, 64K cap |
+| 4 | Steering hook + `edit.pt` vector; refusal/quality sweep | Direct 32/32 -> 10/32, thinking 3/6 -> 0/6, quality 8/8; strict <=2/32 not met |
 | 5 | Vision (`mmproj`), MTP/DSpark, 1M context, SSD streaming | Separate plans |
 
 Phase 1 is the first point where a real checkpoint can produce logits. Phases
