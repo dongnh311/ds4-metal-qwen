@@ -63990,6 +63990,7 @@ struct ds4_session {
 #endif
     ds4_gpu_graph graph;
     ds4_glm_gpu_graph glm_graph;
+    ink_gpu_state *ink_state;
     bool glm_graph_ready;
 #ifdef DS4_HAS_QWEN4_GPU
     ds4_qwen4_gpu_graph qwen4_graph;
@@ -76111,6 +76112,11 @@ int ds4_engine_vocab_size(ds4_engine *e) {
     return e ? e->vocab.n_vocab : 0;
 }
 
+int ds4_engine_vocab_padded_size(ds4_engine *e) {
+    (void)e;
+    return (int)DS4_N_VOCAB;
+}
+
 int ds4_engine_vocab_valid_size(ds4_engine *e) {
     if (!e) return 0;
     return ds4_model_is_inkling2() ? (int)DS4_N_VOCAB_VALID : e->vocab.n_vocab;
@@ -77778,6 +77784,10 @@ void ds4_session_free(ds4_session *s) {
     ds4_session_print_dspark_stats(s);
 #endif
     ds4_dist_session_free(s->distributed);
+#ifndef DS4_NO_GPU
+    inkling2_gpu_state_free(s->ink_state);
+    s->ink_state = NULL;
+#endif
     if (ds4_session_is_cpu(s)) {
         kv_cache_free(&s->cpu_cache);
         cpu_decode_scratch_free(&s->cpu_scratch);
@@ -80166,9 +80176,19 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
         float *steer = inkling2_load_steer(&steer_rank);
         int rc;
         if (e->backend == DS4_BACKEND_METAL) {
+            if (!s->ink_state) {
+                s->ink_state = inkling2_gpu_state_new(&e->weights,
+                                                      (uint32_t)s->ctx_size);
+            }
+            if (!s->ink_state) {
+                free(steer);
+                snprintf(err, errlen, "Inkling decode state allocation failed");
+                return 1;
+            }
+            s->ink_state->pos = 0;
             rc = inkling2_gpu_forward(&e->model, &e->weights, s->checkpoint.v,
                                       s->checkpoint.len, s->logits,
-                                      steer, steer_rank);
+                                      steer, steer_rank, s->ink_state);
         } else {
             rc = inkling2_ref_forward(&e->model, &e->weights, s->checkpoint.v,
                                       s->checkpoint.len, s->logits);
@@ -82272,26 +82292,44 @@ static int ds4_session_eval_internal(ds4_session *s, int token, bool probe_mtp,
             if (errlen) snprintf(err, errlen, "context is full");
             return 1;
         }
-        token_vec_push(&s->checkpoint, token);
         uint32_t steer_rank = 0;
         float *steer = inkling2_load_steer(&steer_rank);
         int rc;
-        if (e->backend == DS4_BACKEND_METAL) {
-            rc = inkling2_gpu_forward(&e->model, &e->weights, s->checkpoint.v,
-                                      s->checkpoint.len, s->logits,
-                                      steer, steer_rank);
+        const bool incremental = e->backend == DS4_BACKEND_METAL &&
+            s->ink_state &&
+            s->ink_state->pos == (uint32_t)s->checkpoint.len;
+        if (incremental) {
+            rc = inkling2_gpu_decode(&e->model, &e->weights, s->ink_state,
+                                     token, s->logits, steer, steer_rank);
         } else {
-            rc = inkling2_ref_forward(&e->model, &e->weights, s->checkpoint.v,
-                                      s->checkpoint.len, s->logits);
+            token_vec_push(&s->checkpoint, token);
+            if (e->backend == DS4_BACKEND_METAL) {
+                if (!s->ink_state) {
+                    s->ink_state = inkling2_gpu_state_new(&e->weights,
+                                                          (uint32_t)s->ctx_size);
+                }
+                rc = s->ink_state
+                         ? inkling2_gpu_forward(&e->model, &e->weights,
+                                                s->checkpoint.v,
+                                                s->checkpoint.len, s->logits,
+                                                steer, steer_rank, s->ink_state)
+                         : 1;
+            } else {
+                rc = inkling2_ref_forward(&e->model, &e->weights,
+                                          s->checkpoint.v, s->checkpoint.len,
+                                          s->logits);
+            }
+            if (rc != 0) s->checkpoint.len--;
         }
         free(steer);
         if (rc != 0) {
-            s->checkpoint.len--;
+            s->checkpoint.len = 0;
             s->checkpoint_valid = false;
             if (errlen) snprintf(err, errlen, "Inkling decode failed at position %d",
                                  s->checkpoint.len);
             return 1;
         }
+        if (incremental) token_vec_push(&s->checkpoint, token);
         s->checkpoint_valid = true;
         s->mtp_draft_valid = false;
         (void)probe_mtp;

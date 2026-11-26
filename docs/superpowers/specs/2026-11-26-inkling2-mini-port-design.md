@@ -203,6 +203,30 @@ Steering gate:
 - MMLU (or the repo's quality suites) no significant regression;
 - decode cost measured; attention-only projection should be small.
 
+## Progress 2026-11-26 (incremental 48-visit state)
+
+- The session keeps per-visit KV caches and 4-row short-conv history rings.
+  SwiGLU/attention cache caps are the context size for full-attention visits
+  and `min(ctx, 1024)` for sliding-window visits; the KV row index is
+  `position % cap`, so the ring wraps without shifting.  A 512-token context
+  costs ~0.2 GiB of state, 4K ~0.6 GiB and 8K ~0.9 GiB.
+- Prefill runs the existing full-sequence graph with the state attached; each
+  visit stores its post-clip K/V rows and the last four raw K/V, attention
+  output and MoE output rows.  Decode runs one token through the same 48
+  visits with `kernel_inkling2_attn`'s absolute `pos0`/cache window,
+  `kernel_inkling2_conv`'s `use_hist` ring branch, and per-visit state.
+- Validation: at every decode step the incremental logits match a fresh
+  full-sequence forward to <=1e-5 and the argmax matches exactly; incremental,
+  stateless and CPU-reference greedy text agree.  A ~1200-token prompt that
+  wraps the 1024-row SWA rings produces identical output on both paths.
+- `inktrace` (env `DS4_INK_TRACE_LAYERS=1`, `DS4_INK_TRACE_DUMP=1`) records
+  per-visit stage rows for debugging; `DS4_INK_GRAPH_PROGRESS=1` prints the
+  graph phase.
+- The CLI's direct Inkling path allocated `vocab_valid` floats while the graph
+  and reference write the padded `DS4_N_VOCAB` (201024); that heap overrun
+  surfaced as a late SIGSEGV on 400+ token prompts.  Both paths now allocate
+  `ds4_engine_vocab_padded_size()`.
+
 ## Progress 2026-11-26 (Metal graph and sessions)
 
 - `ds4_inkling2_graph.inc` runs the whole 48-visit text graph on Metal:

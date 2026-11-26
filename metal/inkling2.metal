@@ -16,6 +16,8 @@ struct ds4_metal_args_inkling2_conv {
     int32_t n_conv;
     int32_t n_heads;
     int32_t use_dynamic;
+    int32_t use_hist;
+    int32_t hist_pos;
     float   scale;
 };
 
@@ -25,10 +27,33 @@ kernel void kernel_inkling2_conv(
         device const float * w   [[buffer(2)]],
         device const float * dyn [[buffer(3)]],
         device       float * out [[buffer(4)]],
+        device const float * hist [[buffer(5)]],
         uint2 gid [[thread_position_in_grid]]) {
     const int c = (int) gid.x;
     const int t = (int) gid.y;
     if (c >= args.C || t >= args.T) return;
+
+    if (args.use_hist) {
+        // One new token: history holds the previous positions in a 4-row ring.
+        float srcv[4];
+        for (int i = 0; i < 3; ++i) {
+            const int slot = (args.hist_pos - 3 + i) & 3;
+            srcv[i] = hist[slot * args.C + c];
+        }
+        srcv[3] = x[c];
+        float acc = 0.0f;
+        for (int lag = 0; lag < args.n_conv; ++lag) {
+            acc += w[c * args.n_conv + lag] * srcv[lag];
+        }
+        if (args.use_dynamic && args.n_heads > 0) {
+            const int h = c / (args.C / args.n_heads);
+            for (int lag = 0; lag < args.n_conv; ++lag) {
+                acc += dyn[h * args.n_conv + lag] * srcv[3 - lag];
+            }
+        }
+        out[c] = (x[c] + acc) * args.scale;
+        return;
+    }
 
     float acc = 0.0f;
     for (int lag = 0; lag < args.n_conv; ++lag) {
@@ -110,6 +135,9 @@ struct ds4_metal_args_inkling2_attn {
     int32_t full;
     int32_t use_tau;
     int32_t log_floor;
+    int32_t pos0;
+    int32_t n_kv;
+    int32_t kv_cap;
     float   log_alpha;
 };
 
@@ -129,24 +157,26 @@ kernel void kernel_inkling2_attn(
 
     const int kv_per = args.H / args.KV;
     const int kvh = h / kv_per;
+    const int pos = args.pos0 + t;
+    if (pos < 0 || pos >= args.n_kv) return;
     device const float * qv = q + ((uint64_t) t * args.H + h) * args.hd;
     device const float * rv = r + ((uint64_t) t * args.H + h) * args.n_rel;
     const float sk = sink[t * args.H + h];
-    const int first = (args.full || t + 1 <= args.window)
-                          ? 0 : t + 1 - args.window;
+    const int first = (args.full || pos + 1 <= args.window)
+                          ? 0 : pos + 1 - args.window;
     const float inv_sqrt = 1.0f / sqrt((float) args.hd);
     const float tau = (args.full && args.use_tau)
                           ? 1.0f + args.log_alpha *
-                                   log(fmax(1.0f, (float)(t + 1) / (float) args.log_floor))
+                                   log(fmax(1.0f, (float)(pos + 1) / (float) args.log_floor))
                           : 1.0f;
 
     float mx = 0.0f; // the sink
-    for (int j = first; j <= t; ++j) {
-        device const float * kj = k + ((uint64_t) j * args.KV + kvh) * args.hd;
+    for (int j = first; j <= pos; ++j) {
+        device const float * kj = k + ((uint64_t) (j % args.kv_cap) * args.KV + kvh) * args.hd;
         float dot = 0.0f;
         for (int d = 0; d < args.hd; ++d) dot += qv[d] * kj[d];
         float score = dot * inv_sqrt;
-        const int dist = t - j;
+        const int dist = pos - j;
         if (dist < args.extent) {
             float tb = 0.0f;
             for (int rr = 0; rr < args.n_rel; ++rr) {
@@ -161,12 +191,12 @@ kernel void kernel_inkling2_attn(
     float acc[128];
     for (int d = 0; d < 128; ++d) acc[d] = 0.0f;
     float denom = exp(-mx); // the zero-value sink
-    for (int j = first; j <= t; ++j) {
-        device const float * kj = k + ((uint64_t) j * args.KV + kvh) * args.hd;
+    for (int j = first; j <= pos; ++j) {
+        device const float * kj = k + ((uint64_t) (j % args.kv_cap) * args.KV + kvh) * args.hd;
         float dot = 0.0f;
         for (int d = 0; d < args.hd; ++d) dot += qv[d] * kj[d];
         float score = dot * inv_sqrt;
-        const int dist = t - j;
+        const int dist = pos - j;
         if (dist < args.extent) {
             float tb = 0.0f;
             for (int rr = 0; rr < args.n_rel; ++rr) {
@@ -177,7 +207,7 @@ kernel void kernel_inkling2_attn(
         score = score * tau - sk;
         const float e = exp(score - mx);
         denom += e;
-        device const float * vj = v + ((uint64_t) j * args.KV + kvh) * args.hd;
+        device const float * vj = v + ((uint64_t) (j % args.kv_cap) * args.KV + kvh) * args.hd;
         for (int d = 0; d < args.hd; ++d) acc[d] += e * vj[d];
     }
     const float inv = 1.0f / denom;
@@ -600,4 +630,28 @@ kernel void kernel_inkling2_steer(
         }
         row[i] = v;
     }
+}
+
+// Ring store: dst[(pos0 + r) % cap][wid] = src[r][wid].  Used to seed the
+// per-visit KV caches (cap = ctx or the sliding window) and the 4-row history
+// rings from a prefill chunk.
+struct ds4_metal_args_inkling2_ring_store {
+    int32_t rows;
+    int32_t width;
+    int32_t cap;
+    int32_t pos0;
+    int32_t src0;
+};
+
+kernel void kernel_inkling2_ring_store(
+        constant ds4_metal_args_inkling2_ring_store & args,
+        device const float * src [[buffer(1)]],
+        device       float * dst [[buffer(2)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    const int c = (int) gid.x;
+    const int r = (int) gid.y;
+    if (r >= args.rows || c >= args.width) return;
+    const int slot = (args.pos0 + r) % args.cap;
+    dst[((uint64_t) slot * args.width) + c] =
+        src[(uint64_t) (args.src0 + r) * args.width + c];
 }

@@ -27592,6 +27592,7 @@ extern "C" int ds4_gpu_inkling2_attn_tensor(...) { return 0; }
 extern "C" int ds4_gpu_inkling2_mix_tensor(...) { return 0; }
 extern "C" int ds4_gpu_inkling2_control_tensor(...) { return 0; }
 extern "C" int ds4_gpu_inkling2_moe_tensor(...) { return 0; }
+extern "C" int ds4_gpu_inkling2_ring_store_tensor(...) { return 0; }
 extern "C" int ds4_gpu_inkling2_gate_mul_tensor(...) { return 0; }
 extern "C" int ds4_gpu_inkling2_steer_tensor(...) { return 0; }
 

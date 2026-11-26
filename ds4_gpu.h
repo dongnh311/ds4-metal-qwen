@@ -1310,6 +1310,9 @@ typedef struct {
     int32_t full;
     int32_t use_tau;
     int32_t log_floor;
+    int32_t pos0;
+    int32_t n_kv;
+    int32_t kv_cap;
     float   log_alpha;
 } ds4_gpu_inkling2_attn_args;
 
@@ -1336,6 +1339,9 @@ int ds4_gpu_inkling2_attn_tensor(
         uint32_t                full,
         uint32_t                use_tau,
         uint32_t                log_floor,
+        uint32_t                pos0,
+        uint32_t                n_kv,
+        uint32_t                kv_cap,
         float                   log_alpha);
 
 typedef struct {
@@ -1389,11 +1395,31 @@ int ds4_gpu_inkling2_clip_tensor(
         uint32_t                use_tau);
 
 typedef struct {
+    int32_t rows;
+    int32_t width;
+    int32_t cap;
+    int32_t pos0;
+    int32_t src0;
+} ds4_gpu_inkling2_ring_store_args;
+
+/* dst[(pos0+r) % cap][width] = src[r][width]. */
+int ds4_gpu_inkling2_ring_store_tensor(
+        ds4_gpu_tensor       *dst,
+        const ds4_gpu_tensor *src,
+        uint32_t                rows,
+        uint32_t                width,
+        uint32_t                cap,
+        uint32_t                pos0,
+        uint32_t                src0);
+
+typedef struct {
     int32_t T;
     int32_t C;
     int32_t n_conv;
     int32_t n_heads;
     int32_t use_dynamic;
+    int32_t use_hist;
+    int32_t hist_pos;
     float   scale;
 } ds4_gpu_inkling2_conv_args;
 
@@ -1412,6 +1438,9 @@ int ds4_gpu_inkling2_conv_tensor(
         uint32_t                n_conv,
         uint32_t                n_heads,
         uint32_t                use_dynamic,
+        const ds4_gpu_tensor   *history,
+        uint32_t                hist_pos,
+        uint32_t                use_hist,
         float                   scale);
 
 int ds4_gpu_rms_norm_weight_tensor(

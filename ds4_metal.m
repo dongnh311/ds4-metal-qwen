@@ -23770,6 +23770,9 @@ int ds4_gpu_inkling2_attn_tensor(
         uint32_t                full,
         uint32_t                use_tau,
         uint32_t                log_floor,
+        uint32_t                pos0,
+        uint32_t                n_kv,
+        uint32_t                kv_cap,
         float                   log_alpha) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!out || !q || !k || !v || !r || !sink || T == 0 || n_head == 0 ||
@@ -23780,7 +23783,8 @@ int ds4_gpu_inkling2_attn_tensor(
 
     @autoreleasepool {
         const uint64_t qbytes = (uint64_t)T * n_head * head_dim * sizeof(float);
-        const uint64_t kvbytes = (uint64_t)T * n_head_kv * head_dim * sizeof(float);
+        const uint64_t kv_rows = kv_cap ? kv_cap : (n_kv ? n_kv : T);
+        const uint64_t kvbytes = kv_rows * n_head_kv * head_dim * sizeof(float);
         const uint64_t rbytes = (uint64_t)T * n_head * n_rel * sizeof(float);
         const uint64_t sbytes = (uint64_t)T * n_head * sizeof(float);
         id<MTLBuffer> qb = ds4_gpu_tensor_buffer(q);
@@ -23820,6 +23824,9 @@ int ds4_gpu_inkling2_attn_tensor(
             .full = (int32_t)(full != 0),
             .use_tau = (int32_t)(use_tau != 0),
             .log_floor = (int32_t)log_floor,
+            .pos0 = (int32_t)pos0,
+            .n_kv = (int32_t)(n_kv ? n_kv : T),
+            .kv_cap = (int32_t)(kv_cap ? kv_cap : (n_kv ? n_kv : T)),
             .log_alpha = log_alpha,
         };
         int owned = 0;
@@ -24006,6 +24013,52 @@ int ds4_gpu_inkling2_clip_tensor(
     return 1;
 }
 
+int ds4_gpu_inkling2_ring_store_tensor(
+        ds4_gpu_tensor       *dst,
+        const ds4_gpu_tensor *src,
+        uint32_t                rows,
+        uint32_t                width,
+        uint32_t                cap,
+        uint32_t                pos0,
+        uint32_t                src0) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (!dst || !src || rows == 0 || width == 0 || cap == 0) return 0;
+    @autoreleasepool {
+        const uint64_t src_bytes = (uint64_t) (src0 + rows) * width * sizeof(float);
+        const uint64_t dst_bytes = (uint64_t) cap * width * sizeof(float);
+        id<MTLBuffer> sb = ds4_gpu_tensor_buffer(src);
+        id<MTLBuffer> db = ds4_gpu_tensor_buffer(dst);
+        if (!sb || !db || ds4_gpu_tensor_bytes(src) < src_bytes ||
+            ds4_gpu_tensor_bytes(dst) < dst_bytes) {
+            fprintf(stderr, "ds4: Metal Inkling ring store received undersized buffers\n");
+            return 0;
+        }
+        ds4_gpu_inkling2_ring_store_args args = {
+            .rows = (int32_t) rows,
+            .width = (int32_t) width,
+            .cap = (int32_t) cap,
+            .pos0 = (int32_t) pos0,
+            .src0 = (int32_t) src0,
+        };
+        int owned = 0;
+        id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
+        if (!cb) return 0;
+        id<MTLComputePipelineState> pipeline =
+            ds4_gpu_get_pipeline("kernel_inkling2_ring_store");
+        if (!pipeline) return 0;
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBytes:&args length:sizeof(args) atIndex:0];
+        [enc setBuffer:sb offset:ds4_gpu_tensor_offset(src) atIndex:1];
+        [enc setBuffer:db offset:ds4_gpu_tensor_offset(dst) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(width, rows, 1)
+            threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
+        ds4_gpu_end_compute_encoder(cb, enc);
+        if (!ds4_gpu_finish_command_buffer(cb, owned, "Inkling ring store")) return 0;
+    }
+    return 1;
+}
+
 int ds4_gpu_inkling2_conv_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *x,
@@ -24018,9 +24071,13 @@ int ds4_gpu_inkling2_conv_tensor(
         uint32_t                n_conv,
         uint32_t                n_heads,
         uint32_t                use_dynamic,
+        const ds4_gpu_tensor   *history,
+        uint32_t                hist_pos,
+        uint32_t                use_hist,
         float                   scale) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!out || !x || T == 0 || C == 0 || n_conv == 0) return 0;
+    if (use_hist && (T != 1 || !history)) return 0;
     if (use_dynamic && (!dynamic || n_heads == 0 || C % n_heads != 0)) return 0;
 
     @autoreleasepool {
@@ -24050,12 +24107,23 @@ int ds4_gpu_inkling2_conv_tensor(
                                                        &inner_offset);
         if (!wbuf) return 0;
 
+        id<MTLBuffer> hbuf = nil;
+        if (use_hist) {
+            const uint64_t hbytes = (uint64_t)4 * C * sizeof(float);
+            hbuf = ds4_gpu_tensor_buffer(history);
+            if (!hbuf || ds4_gpu_tensor_bytes(history) < hbytes) {
+                fprintf(stderr, "ds4: Metal Inkling conv history is undersized\n");
+                return 0;
+            }
+        }
         ds4_gpu_inkling2_conv_args args = {
             .T = (int32_t)T,
             .C = (int32_t)C,
             .n_conv = (int32_t)n_conv,
             .n_heads = (int32_t)n_heads,
             .use_dynamic = (int32_t)(use_dynamic != 0),
+            .use_hist = (int32_t)(use_hist != 0),
+            .hist_pos = (int32_t)hist_pos,
             .scale = scale,
         };
         int owned = 0;
@@ -24075,6 +24143,11 @@ int ds4_gpu_inkling2_conv_tensor(
             [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:3];
         }
         [enc setBuffer:obuf offset:ds4_gpu_tensor_offset(out) atIndex:4];
+        if (hbuf) {
+            [enc setBuffer:hbuf offset:ds4_gpu_tensor_offset(history) atIndex:5];
+        } else {
+            [enc setBuffer:xbuf offset:ds4_gpu_tensor_offset(x) atIndex:5];
+        }
         [enc dispatchThreads:MTLSizeMake(C, T, 1)
             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);

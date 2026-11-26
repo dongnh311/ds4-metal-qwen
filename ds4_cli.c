@@ -1205,7 +1205,7 @@ static int run_inkling2_session(ds4_engine *engine, const cli_config *cfg) {
     const int n_predict = cfg->gen.n_predict > 0 ? cfg->gen.n_predict : 16;
     const int eos = ds4_engine_eos_token(engine);
     const int n_vocab = ds4_engine_vocab_valid_size(engine);
-    const int n_vocab_padded = ds4_engine_vocab_size(engine);
+    const int n_vocab_padded = ds4_engine_vocab_padded_size(engine);
     printf("\n");
     fflush(stdout);
     logits = malloc((size_t)n_vocab_padded * sizeof(logits[0]));
@@ -1265,8 +1265,9 @@ static int run_inkling2_ref(ds4_engine *engine, const cli_config *cfg) {
     ds4_tokenize_rendered_chat(engine, cfg->gen.prompt ? cfg->gen.prompt : "", &prompt);
     const int n_predict = cfg->gen.n_predict > 0 ? cfg->gen.n_predict : 16;
     const int n_vocab = ds4_engine_vocab_valid_size(engine);
+    const int n_vocab_padded = ds4_engine_vocab_padded_size(engine);
     const int eos = ds4_engine_eos_token(engine);
-    float *logits = malloc((size_t)n_vocab * sizeof(logits[0]));
+    float *logits = malloc((size_t)n_vocab_padded * sizeof(logits[0]));
     if (!logits) {
         ds4_tokens_free(&prompt);
         return 1;

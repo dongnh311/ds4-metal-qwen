@@ -247,6 +247,7 @@ int ds4_engine_create_with_gpu_config(ds4_engine **out,
 void ds4_engine_close(ds4_engine *e);
 void ds4_engine_summary(ds4_engine *e);
 int ds4_engine_vocab_size(ds4_engine *e);
+int ds4_engine_vocab_padded_size(ds4_engine *e);
 int ds4_engine_vocab_valid_size(ds4_engine *e);
 int ds4_engine_eos_token(ds4_engine *e);
 uint32_t ds4_engine_prefill_chunk(ds4_engine *e);
