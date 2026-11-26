@@ -118,6 +118,23 @@ expert matmuls. New kernels or variants:
 - SiTU MoE activation with per-expert scales;
 - final logit softcap (may already exist for GLM).
 
+Semantics verified against llama.cpp by the reference forward (keep these in
+the Metal kernels):
+
+- the zero attention sink is a softmax entry with score 0 and value 0: both
+  the row maximum and the denominator include it;
+- K/V/Q clips scale by `attn_*_clip` rows of `n_embd_head` (or `n_relative`)
+  entries, then L2-normalize each row to the clip threshold;
+- shortconv weights are `[channel][lag]` with lag 0 the oldest sample; the
+  dynamic taps are `[token][head][lag]` (lag fastest) and apply to
+  `x[token-lag]`; the output is `(cur + conv) / sqrt(2*n_conv + 1)`;
+- block starts keep `inpSA` in the depth bank and make the attention output
+  the new residual; the FFN residual is the post-attention state, not the
+  depth-mixed FFN input;
+- the depth-mix states are the RMS-normalized block outputs plus the current
+  token, with one softmax per query row and a `1/sqrt(n_embd)` score scale;
+- loop controls normalize the concatenated `[cur; message]` together.
+
 ### Serving
 
 - Tokenizer is GPT-2-style with 200058 real tokens; the GGUF carries the token
