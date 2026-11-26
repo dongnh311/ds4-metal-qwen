@@ -230,10 +230,12 @@ Steering gate:
   visits through a linear `[pos0-1023, pos0+T)` gather, and carries the four
   short-conv history rings across boundaries.  A 1441-token prompt produces
   identical greedy text and an identical 12-token continuation with chunk
-  sizes 256, 512 and 2048; individual logits can drift by ~1e-3 from the
-  batch-shape rounding and near-tie MoE selection, the same effect already
-  documented between incremental and stateless decoding.  At 4K it runs at
-  ~80 tok/s with a chunk-sized working set.  Only the eight visits for
+  sizes 128/256/512/2048; the pre-softcap logits themselves move by up to
+  ~2 (and the norm by ~15%) because the dense matmul path rounds differently
+  with the final chunk's token count and near-tie expert choices can flip.
+  Argmax and greedy text stay stable, the same effect already documented
+  between incremental and stateless decoding.  At 4K it runs at ~80 tok/s
+  with a chunk-sized working set.  Only the eight visits for
   physical layers 5/11/17/23 are full-attention (they carry the
   `attn_*_inp_norm` tensors); the other forty visits are 1024-row rings.
   The visit caches are therefore ~2.3 GiB at 32K and ~4.3 GiB at 64K; the
