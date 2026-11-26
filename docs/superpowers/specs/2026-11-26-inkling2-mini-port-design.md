@@ -1,6 +1,8 @@
 # Inkling 2 Mini native port — design
 
-Date: 2026-11-26. Status: proposed, implementation started on `feature/inkling2-mini`.
+Date: 2026-11-26. Status: text graph, sessions and incremental 48-visit decode
+are working on `feature/inkling2-mini`; vision/MTP and the steering behavioral
+sweep remain.
 
 ## Goal
 
