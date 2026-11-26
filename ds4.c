@@ -613,6 +613,10 @@ typedef struct {
     uint32_t n_rel_extent;
     uint32_t n_sconv;
     uint32_t n_vocab_valid;
+    uint32_t n_log_scale_floor;
+    float qk_clip;
+    float rel_clip;
+    float log_scale_alpha;
     float situ_beta;
     float situ_linear_beta;
     float route_scale;
@@ -961,6 +965,10 @@ static const ds4_shape DS4_SHAPE_INKLING2 = {
     .n_rel = 16,
     .n_rel_extent = 1024,
     .n_sconv = 4,
+    .n_log_scale_floor = 8192,
+    .qk_clip = 22.627416610717773f,
+    .rel_clip = 8.0f,
+    .log_scale_alpha = 0.1f,
     .situ_beta = 4.0f,
     .situ_linear_beta = 25.0f,
     .route_scale = 8.0f,
@@ -1066,6 +1074,10 @@ static uint32_t g_ds4_compress_ratios[DS4_MAX_LAYER] = {0};
 #define DS4_N_REL_EXTENT              (g_ds4_shape.n_rel_extent)
 #define DS4_N_SCONV                   (g_ds4_shape.n_sconv)
 #define DS4_N_VOCAB_VALID             (g_ds4_shape.n_vocab_valid)
+#define DS4_N_LOG_SCALE_FLOOR         (g_ds4_shape.n_log_scale_floor)
+#define DS4_QK_CLIP                   (g_ds4_shape.qk_clip)
+#define DS4_REL_CLIP                  (g_ds4_shape.rel_clip)
+#define DS4_LOG_SCALE_ALPHA           (g_ds4_shape.log_scale_alpha)
 #define DS4_SITU_BETA                 (g_ds4_shape.situ_beta)
 #define DS4_SITU_LINEAR_BETA          (g_ds4_shape.situ_linear_beta)
 #define DS4_ROUTE_SCALE               (g_ds4_shape.route_scale)
@@ -8159,6 +8171,14 @@ static void config_validate_inkling2_model(const ds4_model *m) {
                       required_u32(m, "inkling2_loop.shortconv.l_cache"), DS4_N_SCONV);
     config_expect_u32("attention.sliding_window",
                       required_u32(m, "inkling2_loop.attention.sliding_window"), DS4_N_SWA);
+    config_expect_f32("attention.qk_clip",
+                      required_f32(m, "inkling2_loop.attention.qk_clip"), DS4_QK_CLIP);
+    config_expect_f32("attention.relative_clip",
+                      required_f32(m, "inkling2_loop.attention.relative_clip"), DS4_REL_CLIP);
+    config_expect_u32("attention.log_scale_floor",
+                      required_u32(m, "inkling2_loop.attention.log_scale_floor"), DS4_N_LOG_SCALE_FLOOR);
+    config_expect_f32("attention.log_scale_alpha",
+                      required_f32(m, "inkling2_loop.attention.log_scale_alpha"), DS4_LOG_SCALE_ALPHA);
     config_expect_f32("attention.layer_norm_rms_epsilon",
                       required_f32(m, "inkling2_loop.attention.layer_norm_rms_epsilon"), DS4_RMS_EPS);
     config_expect_f32("activation.situ_beta",
@@ -11400,6 +11420,9 @@ static float tensor_2d_value(const ds4_model *m, const ds4_tensor *t, uint64_t x
     }
     return tensor_1d_value(m, t, y * t->dim[0] + x);
 }
+
+#include "ds4_quants.h"
+#include "ds4_inkling2_ref.inc"
 
 /* Locate one expert's 2D matrix inside a 3D GGUF expert tensor. */
 static const uint8_t *tensor_expert_bytes(
@@ -46086,6 +46109,8 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
         {"<|message_tool|>",       vocab->observation_id},
         {"<|end_message|>",        vocab->im_end_id},
         {"<|content_thinking|>",   vocab->think_start_id},
+        {"<|content_text|>",       vocab_lookup_optional(vocab, "<|content_text|>")},
+        {"<|content_image|>",      vocab_lookup_optional(vocab, "<|content_image|>")},
         {"<|content_invoke_tool_json|>", vocab->tool_call_start_id},
         {"<|system|>",             vocab->system_id},
         {"<｜System｜>",            DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 ? vocab->system_id : -1},
@@ -76083,6 +76108,15 @@ int ds4_engine_vocab_size(ds4_engine *e) {
     return e ? e->vocab.n_vocab : 0;
 }
 
+int ds4_engine_vocab_valid_size(ds4_engine *e) {
+    if (!e) return 0;
+    return ds4_model_is_inkling2() ? (int)DS4_N_VOCAB_VALID : e->vocab.n_vocab;
+}
+
+int ds4_engine_eos_token(ds4_engine *e) {
+    return e ? e->vocab.eos_id : -1;
+}
+
 uint32_t ds4_engine_prefill_chunk(ds4_engine *e) {
     return e ? e->prefill_chunk : 0;
 }
@@ -76994,6 +77028,18 @@ bool ds4_engine_is_glm_dsa(ds4_engine *e) {
 bool ds4_engine_is_deepseek41(ds4_engine *e) {
     (void)e;
     return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41;
+}
+
+bool ds4_engine_is_inkling2(ds4_engine *e) {
+    (void)e;
+    return ds4_model_is_inkling2();
+}
+
+int ds4_inkling2_ref_logits(ds4_engine *e, const int *tokens, int n_tokens,
+                            float *logits) {
+    if (!e || !tokens || n_tokens <= 0 || !logits) return 1;
+    if (!ds4_model_is_inkling2()) return 1;
+    return inkling2_ref_forward(&e->model, &e->weights, tokens, n_tokens, logits);
 }
 
 void ds4_engine_close(ds4_engine *e) {

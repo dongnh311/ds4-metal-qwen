@@ -247,6 +247,8 @@ int ds4_engine_create_with_gpu_config(ds4_engine **out,
 void ds4_engine_close(ds4_engine *e);
 void ds4_engine_summary(ds4_engine *e);
 int ds4_engine_vocab_size(ds4_engine *e);
+int ds4_engine_vocab_valid_size(ds4_engine *e);
+int ds4_engine_eos_token(ds4_engine *e);
 uint32_t ds4_engine_prefill_chunk(ds4_engine *e);
 /* Qwen3.8 static YaRN. The factor is DS4_QWEN4_YARN_FACTOR when that parses
  * as a finite positive number (<= 1 turns YaRN off); otherwise the smallest
@@ -442,6 +444,9 @@ int ds4_dump_chat_tokenization(const char *model_path,
 int ds4_engine_head_test(ds4_engine *e, const ds4_tokens *prompt);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_deepseek41(ds4_engine *e);
+bool ds4_engine_is_inkling2(ds4_engine *e);
+int ds4_inkling2_ref_logits(ds4_engine *e, const int *tokens, int n_tokens,
+                            float *logits);
 const char *ds4_deepseek41_reasoning_effort_text(ds4_think_mode mode);
 int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt);
 int ds4_engine_metal_graph_test(ds4_engine *e, const ds4_tokens *prompt);

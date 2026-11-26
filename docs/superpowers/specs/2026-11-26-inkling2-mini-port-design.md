@@ -182,6 +182,30 @@ Steering gate:
   Metal type check.
 - The text graph, KV/conv state and steering hook are still missing.
 
+## Progress 2026-11-26 (reference forward)
+
+- `ds4_inkling2_ref.inc` now implements the full 48-visit text forward:
+  prelude → core x3 with cross-pass messages → postlude → output depth mix.
+- Greedy next-token parity with llama.cpp (IQ4_NL, CPU) on the checked prompts:
+  `The capital of France is` → ` Paris` (152717), `Hi` → `,` (11),
+  the 17-token chat prompt → `<|content_thinking|>` (200008),
+  `one two three ... sixteen` → ` ` (220),
+  the 15-token France/Germany prompt → ` is` (149884),
+  `The capital of Japan is` → ` Tokyo` (182416).
+- Math fixes found while diffing against llama.cpp:
+  - the zero attention sink participates in the softmax maximum and denominator;
+  - `tensor_data()` returns `void *`, so clip-scale rows need a `float *` cast
+    (the Q/R clip scales were off by a factor of four);
+  - dynamic short-conv taps are laid out `[lag][head]`, i.e.
+    `t*n_conv*n_heads + h*n_conv + lag`;
+  - block-start visits keep `inpSA` in the depth bank and make the attention
+    output the new residual; the FFN residual uses the post-attention state;
+  - raw `--raw-prompt` text must go through the special-marker scanner, not
+    plain BPE (`ds4_tokenize_rendered_chat`).
+- Remaining precision gap vs llama.cpp is ~1% on individual activation rows
+  (llama uses flash attention with F16 K/V on CPU); argmax agrees on the gates.
+- The Metal text graph, KV/conv state and steering hook are still missing.
+
 ## Phases and gates
 
 | Phase | Work | Gate |

@@ -1186,6 +1186,58 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
     return 0;
 }
 
+static int run_inkling2_ref(ds4_engine *engine, const cli_config *cfg) {
+    ds4_tokens prompt = {0};
+    ds4_tokenize_rendered_chat(engine, cfg->gen.prompt ? cfg->gen.prompt : "", &prompt);
+    const int n_predict = cfg->gen.n_predict > 0 ? cfg->gen.n_predict : 16;
+    const int n_vocab = ds4_engine_vocab_valid_size(engine);
+    const int eos = ds4_engine_eos_token(engine);
+    float *logits = malloc((size_t)n_vocab * sizeof(logits[0]));
+    if (!logits) {
+        ds4_tokens_free(&prompt);
+        return 1;
+    }
+    printf("\n");
+    fflush(stdout);
+    for (int step = 0; step < n_predict; step++) {
+        if (ds4_inkling2_ref_logits(engine, prompt.v, prompt.len, logits) != 0) {
+            fprintf(stderr, "ds4: Inkling reference forward failed\n");
+            free(logits);
+            ds4_tokens_free(&prompt);
+            return 1;
+        }
+        int best = 0;
+        for (int i = 1; i < n_vocab; i++) {
+            if (logits[i] > logits[best]) best = i;
+        }
+        if (step == 0 && getenv("DS4_INKLING2_DEBUG")) {
+            int printed[5];
+            for (int k = 0; k < 5; k++) {
+                int bi = -1;
+                for (int i = 0; i < n_vocab; i++) {
+                    bool skip = false;
+                    for (int j = 0; j < k; j++) if (printed[j] == i) skip = true;
+                    if (skip) continue;
+                    if (bi < 0 || logits[i] > logits[bi]) bi = i;
+                }
+                printed[k] = bi;
+                fprintf(stderr, "ds4: top%d id=%d logit=%.4f\n", k, bi, logits[bi]);
+            }
+        }
+        size_t len = 0;
+        char *text = ds4_token_text(engine, best, &len);
+        if (text && len) fwrite(text, 1, len, stdout);
+        free(text);
+        fflush(stdout);
+        ds4_tokens_push(&prompt, best);
+        if (best == eos) break;
+    }
+    printf("\n");
+    free(logits);
+    ds4_tokens_free(&prompt);
+    return 0;
+}
+
 static int run_generation(ds4_engine *engine, const cli_config *cfg) {
     ds4_tokens prompt = {0};
     build_prompt(engine, &cfg->gen, &prompt);
@@ -2432,7 +2484,9 @@ int main(int argc, char **argv) {
     } else if (cfg.gen.prompt == NULL) {
         rc = run_repl(engine, &cfg);
     } else {
-        rc = run_generation(engine, &cfg);
+        rc = ds4_engine_is_inkling2(engine)
+                 ? run_inkling2_ref(engine, &cfg)
+                 : run_generation(engine, &cfg);
     }
     if (tp_leader) ds4_tp_send_stop(tp_leader);
     ds4_engine_close(engine);
