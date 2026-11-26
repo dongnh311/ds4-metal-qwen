@@ -1206,6 +1206,39 @@ static int run_inkling2_session(ds4_engine *engine, const cli_config *cfg) {
     const int eos = ds4_engine_eos_token(engine);
     const int n_vocab = ds4_engine_vocab_valid_size(engine);
     const int n_vocab_padded = ds4_engine_vocab_padded_size(engine);
+    if (getenv("DS4_INK_PAYLOAD_TEST")) {
+        ds4_session_snapshot snap = {0};
+        if (ds4_session_save_snapshot(session, &snap, err, sizeof(err)) != 0) {
+            fprintf(stderr, "ds4: payload save: %s\n", err[0] ? err : "failed");
+            goto done;
+        }
+        const int probe = ds4_session_argmax(session);
+        float *before = malloc((size_t)n_vocab_padded * sizeof(float));
+        float *after = malloc((size_t)n_vocab_padded * sizeof(float));
+        if (probe >= 0 && before && after &&
+            ds4_session_eval(session, probe, err, sizeof(err)) == 0 &&
+            ds4_session_copy_logits(session, before, n_vocab_padded) == n_vocab_padded &&
+            ds4_session_load_snapshot(session, &snap, err, sizeof(err)) == 0 &&
+            ds4_session_eval(session, probe, err, sizeof(err)) == 0 &&
+            ds4_session_copy_logits(session, after, n_vocab_padded) == n_vocab_padded) {
+            double md = 0.0;
+            int bi = 0, bj = 0;
+            for (int i = 0; i < n_vocab; i++) {
+                const double d = fabs((double)before[i] - after[i]);
+                if (d > md) md = d;
+                if (before[i] > before[bi]) bi = i;
+                if (after[i] > after[bj]) bj = i;
+            }
+            fprintf(stderr, "ds4: payload roundtrip %llu bytes argmax %d/%d maxdiff %.6f\n",
+                    (unsigned long long)snap.len, bi, bj, md);
+        } else {
+            fprintf(stderr, "ds4: payload roundtrip failed: %s\n",
+                    err[0] ? err : "unexpected state");
+        }
+        free(before);
+        free(after);
+        ds4_session_snapshot_free(&snap);
+    }
     printf("\n");
     fflush(stdout);
     logits = malloc((size_t)n_vocab_padded * sizeof(logits[0]));

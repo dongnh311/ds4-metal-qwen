@@ -223,6 +223,15 @@ Steering gate:
   wraps the 1024-row SWA rings produces identical output on both paths.
 - A sync whose prompt extends the checkpoint reuses the state and feeds only
   the new suffix through decode; a divergent prompt rebuilds from scratch.
+- Session payloads serialize the checkpoint, logits and the full 48-visit
+  state (live KV rows plus the four history rings).  A Metal round-trip
+  restores bit-identical logits: 7.9 MB after a 5-token prompt and 436 MB
+  after a ~1200-token prompt that wraps the SWA rings.  CPU Inkling sessions
+  save tokens+logits only and rebuild the state on the next eval.
+- Q8_0 expert layers (physical 20..23) now quantize their activations to
+  Q8_0 like the CPU/llama path (`dw * dx * sum(qw*qx)` per block), including
+  the MoE intermediate.  The layer-20 GPU-vs-reference error dropped from
+  0.086 to 0.001 absolute; greedy top-1 is unchanged.
 - `inktrace` (env `DS4_INK_TRACE_LAYERS=1`, `DS4_INK_TRACE_DUMP=1`) records
   per-visit stage rows for debugging; `DS4_INK_GRAPH_PROGRESS=1` prints the
   graph phase.

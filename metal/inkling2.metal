@@ -411,6 +411,7 @@ struct ds4_metal_args_inkling2_router {
     int32_t E;
     int32_t n_expert;
     int32_t n_used;
+    int32_t quantize;
     float   route_scale;
 };
 
@@ -421,8 +422,11 @@ kernel void kernel_inkling2_router(
         device const float * bias   [[buffer(3)]],
         device       int   * ids    [[buffer(4)]],
         device       float * weights[[buffer(5)]],
+        device       char  * xq     [[buffer(6)]],
+        device       float * xs     [[buffer(7)]],
         uint tgpig [[threadgroup_position_in_grid]],
-        ushort ti  [[thread_index_in_threadgroup]]) {
+        ushort ti  [[thread_index_in_threadgroup]],
+        ushort ntg [[threads_per_threadgroup]]) {
     threadgroup float probs[256];
     threadgroup float scores[256];
 
@@ -435,6 +439,24 @@ kernel void kernel_inkling2_router(
         const float p = 1.0f / (1.0f + exp(-acc));
         probs[ti] = p;
         scores[ti] = p + bias[ti];
+    }
+    if (args.quantize) {
+        const int blocks = args.E / 32;
+        for (int b = ti; b < blocks; b += ntg) {
+            float amax = 0.0f;
+            for (int j = 0; j < 32; j++) {
+                amax = max(amax, fabs(xr[b * 32 + j]));
+            }
+            const float d = amax / 127.0f;
+            const float id = d > 0.0f ? 1.0f / d : 0.0f;
+            device signed char *q = (device signed char *)
+                (xq + (uint64_t) t * args.E + (uint64_t) b * 32);
+            for (int j = 0; j < 32; j++) {
+                q[j] = (signed char) rint(clamp(xr[b * 32 + j] * id,
+                                                -128.0f, 127.0f));
+            }
+            xs[(uint64_t) t * blocks + b] = d;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -504,6 +526,46 @@ static inline float inkling2_q8_dot_tg(device const char *row,
     return acc;
 }
 
+// Q8_0 weights against Q8_0-quantized activations, matching the CPU
+// prequantized path: dw * dx * sum(qw * qx) per 32-value block.
+static inline float inkling2_q8_dot_q8_device(device const char *row,
+                                              device const signed char *xq,
+                                              device const float *xs,
+                                              uint32_t n) {
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < n / 32u; b++) {
+        device const char *p = row + (uint64_t) b * 34u;
+        const float dw = (float) as_type<half>(*(device const ushort *) p);
+        device const signed char *q = (device const signed char *) (p + 2u);
+        device const signed char *x = xq + (uint64_t) b * 32u;
+        int isum = 0;
+        for (uint32_t j = 0; j < 32u; j++) {
+            isum += (int) q[j] * (int) x[j];
+        }
+        acc += dw * xs[b] * (float) isum;
+    }
+    return acc;
+}
+
+static inline float inkling2_q8_dot_q8_tg(device const char *row,
+                                          threadgroup const signed char *xq,
+                                          threadgroup const float *xs,
+                                          uint32_t n) {
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < n / 32u; b++) {
+        device const char *p = row + (uint64_t) b * 34u;
+        const float dw = (float) as_type<half>(*(device const ushort *) p);
+        device const signed char *q = (device const signed char *) (p + 2u);
+        threadgroup const signed char *x = xq + (uint64_t) b * 32u;
+        int isum = 0;
+        for (uint32_t j = 0; j < 32u; j++) {
+            isum += (int) q[j] * (int) x[j];
+        }
+        acc += dw * xs[b] * (float) isum;
+    }
+    return acc;
+}
+
 kernel void kernel_inkling2_moe_expert(
         constant ds4_metal_args_inkling2_moe_expert & args,
         device const float * x        [[buffer(1)]],
@@ -512,10 +574,14 @@ kernel void kernel_inkling2_moe_expert(
         device const char  * gate_up  [[buffer(4)]],
         device const char  * down     [[buffer(5)]],
         device       float * part     [[buffer(6)]],
+        device const char  * xq       [[buffer(7)]],
+        device const float * xs       [[buffer(8)]],
         uint tgpig [[threadgroup_position_in_grid]],
         ushort ti  [[thread_index_in_threadgroup]],
         ushort ntg [[threads_per_threadgroup]]) {
     threadgroup float gu[2304];
+    threadgroup signed char guq[1152];
+    threadgroup float gus[36];
 
     const int t = (int) (tgpig / (uint) args.n_used);
     const int k = (int) (tgpig % (uint) args.n_used);
@@ -532,9 +598,14 @@ kernel void kernel_inkling2_moe_expert(
     device const char *dn = down + (uint64_t) e * E * dn_row_bytes;
     device const float *xr = x + (uint64_t) t * E;
 
+    const uint32_t blocks = E / 32u;
+    device const signed char *xrow_q = (device const signed char *)
+        (xq + (uint64_t) t * E);
+    device const float *xrow_s = xs + (uint64_t) t * blocks;
     for (uint32_t o = ti; o < up_rows; o += ntg) {
         gu[o] = args.q8_0
-                    ? inkling2_q8_dot_device(up + (uint64_t) o * up_row_bytes, xr, E)
+                    ? inkling2_q8_dot_q8_device(up + (uint64_t) o * up_row_bytes,
+                                                xrow_q, xrow_s, E)
                     : inkling2_iq4_dot_device(up + (uint64_t) o * up_row_bytes, xr, E);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -551,10 +622,29 @@ kernel void kernel_inkling2_moe_expert(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    if (args.q8_0) {
+        const uint32_t fblocks = ff / 32u;
+        for (uint32_t b = ti; b < fblocks; b += ntg) {
+            float amax = 0.0f;
+            for (uint32_t j = 0; j < 32u; j++) {
+                amax = max(amax, fabs(gu[b * 32u + j]));
+            }
+            const float d = amax / 127.0f;
+            const float id = d > 0.0f ? 1.0f / d : 0.0f;
+            for (uint32_t j = 0; j < 32u; j++) {
+                guq[b * 32u + j] = (signed char) rint(clamp(
+                    gu[b * 32u + j] * id, -128.0f, 127.0f));
+            }
+            gus[b] = d;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     device float *dst = part + (uint64_t) t * args.n_used * E + (uint64_t) k * E;
     for (uint32_t o = ti; o < E; o += ntg) {
         dst[o] = w * (args.q8_0
-                          ? inkling2_q8_dot_tg(dn + (uint64_t) o * dn_row_bytes, gu, ff)
+                          ? inkling2_q8_dot_q8_tg(dn + (uint64_t) o * dn_row_bytes,
+                                                  guq, gus, ff)
                           : inkling2_iq4_dot_tg(dn + (uint64_t) o * dn_row_bytes, gu, ff));
     }
 }

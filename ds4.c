@@ -66270,6 +66270,217 @@ static uint64_t qwen4_payload_tensor_bytes(uint32_t rows, uint32_t mtp_rows, boo
 static uint64_t qwen35_payload_body_bytes(uint32_t rows, uint32_t mtp_rows, bool mtp, bool fp8, bool q4);
 #endif
 
+#define INKLING2_PAYLOAD_TAG UINT32_C(0x494E4B32) /* "INK2" */
+
+static bool inkling2_payload_has_state(const ds4_session *s) {
+    return s && s->engine && s->engine->backend == DS4_BACKEND_METAL &&
+           s->ink_state && s->ink_state->pos == (uint32_t)s->checkpoint.len;
+}
+
+static uint64_t inkling2_payload_body_bytes(const ds4_session *s) {
+    const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    uint64_t bytes = (uint64_t)s->checkpoint.len * sizeof(uint32_t) +
+                     (uint64_t)DS4_N_VOCAB * sizeof(float);
+    if (!inkling2_payload_has_state(s)) return bytes;
+    const ink_gpu_state *st = s->ink_state;
+    for (uint32_t v = 0; v < INK_N_VISIT; v++) {
+        const uint32_t live = st->pos < st->cap_v[v] ? st->pos : st->cap_v[v];
+        bytes += (uint64_t)live * kv_dim * sizeof(float) * 2u;
+        bytes += (uint64_t)4u * kv_dim * sizeof(float) * 2u;
+        bytes += (uint64_t)4u * DS4_N_EMBD * sizeof(float) * 2u;
+    }
+    return bytes;
+}
+
+static int inkling2_session_save_payload(ds4_session *s, FILE *fp,
+                                         char *err, size_t errlen) {
+    const bool metal = s->engine && s->engine->backend == DS4_BACKEND_METAL;
+    if (metal) {
+        if (!s->ink_state ||
+            s->ink_state->pos != (uint32_t)s->checkpoint.len) {
+            payload_set_err(err, errlen, "Inkling decode state is not at the checkpoint");
+            return 1;
+        }
+        if (!ds4_gpu_synchronize()) {
+            payload_set_err(err, errlen, "failed to synchronize before Inkling snapshot");
+            return 1;
+        }
+    }
+    const uint32_t cap = metal ? s->ink_state->cap : 0;
+    const uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS] = {
+        DS4_SESSION_PAYLOAD_MAGIC, DS4_SESSION_PAYLOAD_VERSION,
+        (uint32_t)s->ctx_size, s->prefill_cap, cap, cap, 0,
+        (uint32_t)s->checkpoint.len, INK_N_VISIT,
+        DS4_N_HEAD_KV * DS4_N_HEAD_DIM, DS4_N_EMBD, DS4_N_VOCAB,
+        INKLING2_PAYLOAD_TAG,
+    };
+    for (uint32_t i = 0; i < DS4_SESSION_PAYLOAD_U32_FIELDS; i++) {
+        if (payload_write_u32(fp, h[i], err, errlen)) return 1;
+    }
+    for (int i = 0; i < s->checkpoint.len; i++) {
+        if (payload_write_u32(fp, (uint32_t)s->checkpoint.v[i], err, errlen)) return 1;
+    }
+    if (payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float),
+                            err, errlen)) {
+        return 1;
+    }
+    if (!metal) return 0;
+
+    const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    const ink_gpu_state *st = s->ink_state;
+    uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+    int rc = 0;
+    for (uint32_t v = 0; v < INK_N_VISIT && !rc; v++) {
+        const uint32_t live = st->pos < st->cap_v[v] ? st->pos : st->cap_v[v];
+        const uint64_t kv_bytes = (uint64_t)live * kv_dim * sizeof(float);
+        rc = payload_write_tensor_span(fp, st->kcache[v], 0, kv_bytes, buf,
+                                       DS4_SESSION_IO_CHUNK, err, errlen);
+        if (!rc) {
+            rc = payload_write_tensor_span(fp, st->vcache[v], 0, kv_bytes, buf,
+                                           DS4_SESSION_IO_CHUNK, err, errlen);
+        }
+        if (!rc) {
+            rc = payload_write_tensor_span(fp, st->khist[v], 0,
+                                           (uint64_t)4 * kv_dim * sizeof(float),
+                                           buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        }
+        if (!rc) {
+            rc = payload_write_tensor_span(fp, st->vhist[v], 0,
+                                           (uint64_t)4 * kv_dim * sizeof(float),
+                                           buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        }
+        if (!rc) {
+            rc = payload_write_tensor_span(fp, st->ahist[v], 0,
+                                           (uint64_t)4 * DS4_N_EMBD * sizeof(float),
+                                           buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        }
+        if (!rc) {
+            rc = payload_write_tensor_span(fp, st->fhist[v], 0,
+                                           (uint64_t)4 * DS4_N_EMBD * sizeof(float),
+                                           buf, DS4_SESSION_IO_CHUNK, err, errlen);
+        }
+    }
+    free(buf);
+    return rc;
+}
+
+static int inkling2_session_load_payload(ds4_session *s, FILE *fp,
+                                         const uint32_t *h, uint64_t *remaining,
+                                         char *err, size_t errlen) {
+    const uint32_t pos = h[7];
+    const uint32_t saved_cap = h[4];
+    const bool saved_state = saved_cap != 0;
+    const uint64_t kv_dim = (uint64_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
+    if (h[2] > (uint32_t)s->ctx_size || pos >= (uint32_t)s->ctx_size ||
+        h[8] != INK_N_VISIT || h[9] != kv_dim || h[10] != DS4_N_EMBD ||
+        h[11] != DS4_N_VOCAB || h[12] != INKLING2_PAYLOAD_TAG ||
+        (saved_state && saved_cap > (uint32_t)s->ctx_size)) {
+        payload_set_err(err, errlen, "invalid Inkling snapshot dimensions");
+        return 1;
+    }
+    const bool metal = s->engine && s->engine->backend == DS4_BACKEND_METAL;
+    if (saved_state != metal) {
+        payload_set_err(err, errlen, "Inkling snapshot state kind does not match the session backend");
+        return 1;
+    }
+    uint64_t expected = (uint64_t)pos * sizeof(uint32_t) +
+                        (uint64_t)DS4_N_VOCAB * sizeof(float);
+    if (saved_state) {
+        if (!s->ink_state) {
+            s->ink_state = inkling2_gpu_state_new(&s->engine->weights,
+                                                  (uint32_t)s->ctx_size);
+        }
+        if (!s->ink_state || s->ink_state->cap != saved_cap) {
+            payload_set_err(err, errlen, "Inkling snapshot context does not match this session");
+            return 1;
+        }
+        for (uint32_t v = 0; v < INK_N_VISIT; v++) {
+            const uint32_t live = pos < s->ink_state->cap_v[v]
+                                      ? pos : s->ink_state->cap_v[v];
+            expected += (uint64_t)live * kv_dim * sizeof(float) * 2u;
+            expected += (uint64_t)4u * kv_dim * sizeof(float) * 2u;
+            expected += (uint64_t)4u * DS4_N_EMBD * sizeof(float) * 2u;
+        }
+    }
+    if (*remaining != expected) {
+        payload_set_err(err, errlen, "Inkling snapshot size does not match its header");
+        return 1;
+    }
+
+    ds4_tokens tokens = {0};
+    int rc = 0;
+    for (uint32_t i = 0; i < pos; i++) {
+        uint32_t token = 0;
+        if (payload_read_u32(fp, &token, remaining, err, errlen) ||
+            token >= DS4_N_VOCAB) {
+            payload_set_err(err, errlen, "invalid Inkling snapshot token");
+            rc = 1;
+            break;
+        }
+        token_vec_push(&tokens, (int)token);
+    }
+    if (!rc) {
+        rc = payload_read_bytes(fp, s->logits,
+                                (uint64_t)DS4_N_VOCAB * sizeof(float),
+                                remaining, err, errlen);
+    }
+    if (!rc && saved_state) {
+        uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
+        for (uint32_t v = 0; v < INK_N_VISIT && !rc; v++) {
+            ink_gpu_state *st = s->ink_state;
+            const uint32_t live = pos < st->cap_v[v] ? pos : st->cap_v[v];
+            const uint64_t kv_bytes = (uint64_t)live * kv_dim * sizeof(float);
+            rc = payload_read_tensor_span(fp, st->kcache[v], 0, kv_bytes, buf,
+                                          DS4_SESSION_IO_CHUNK, remaining,
+                                          err, errlen);
+            if (!rc) {
+                rc = payload_read_tensor_span(fp, st->vcache[v], 0, kv_bytes,
+                                              buf, DS4_SESSION_IO_CHUNK,
+                                              remaining, err, errlen);
+            }
+            if (!rc) {
+                rc = payload_read_tensor_span(
+                        fp, st->khist[v], 0,
+                        (uint64_t)4 * kv_dim * sizeof(float), buf,
+                        DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+            }
+            if (!rc) {
+                rc = payload_read_tensor_span(
+                        fp, st->vhist[v], 0,
+                        (uint64_t)4 * kv_dim * sizeof(float), buf,
+                        DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+            }
+            if (!rc) {
+                rc = payload_read_tensor_span(
+                        fp, st->ahist[v], 0,
+                        (uint64_t)4 * DS4_N_EMBD * sizeof(float), buf,
+                        DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+            }
+            if (!rc) {
+                rc = payload_read_tensor_span(
+                        fp, st->fhist[v], 0,
+                        (uint64_t)4 * DS4_N_EMBD * sizeof(float), buf,
+                        DS4_SESSION_IO_CHUNK, remaining, err, errlen);
+            }
+        }
+        free(buf);
+    }
+    if (rc) {
+        ds4_tokens_free(&tokens);
+        return 1;
+    }
+    ds4_tokens_copy(&s->checkpoint, &tokens);
+    ds4_tokens_free(&tokens);
+    if (saved_state) {
+        s->ink_state->pos = pos;
+    } else if (s->ink_state) {
+        s->ink_state->pos = 0;   /* rebuild on the next sync/eval */
+    }
+    s->checkpoint_valid = true;
+    s->mtp_draft_valid = false;
+    return 0;
+}
+
 uint64_t ds4_session_payload_bytes(ds4_session *s) {
 #ifdef DS4_HAS_QWEN4_METAL
     if (s && !s->distributed && ds4_session_is_qwen35(s)) {
@@ -66299,6 +66510,14 @@ uint64_t ds4_session_payload_bytes(ds4_session *s) {
     }
     if (!s || !s->checkpoint_valid) return 0;
     if (s->distributed) return 0;
+    if (ds4_model_is_inkling2()) {
+        if (s->engine && s->engine->backend == DS4_BACKEND_METAL &&
+            !inkling2_payload_has_state(s)) {
+            return 0;
+        }
+        return (uint64_t)DS4_SESSION_PAYLOAD_U32_FIELDS * sizeof(uint32_t) +
+               inkling2_payload_body_bytes(s);
+    }
 #ifdef DS4_HAS_DEEPSEEK41_GPU
     if (ds4_session_is_ds41(s)) {
         if (!s->ds41_graph_ready || !s->ds41_graph.valid ||
@@ -67016,6 +67235,7 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
 #ifdef DS4_HAS_QWEN4_METAL
     if (ds4_session_is_qwen35(s)) return qwen35_session_save_payload(s, fp, err, errlen);
 #endif
+    if (ds4_model_is_inkling2()) return inkling2_session_save_payload(s, fp, err, errlen);
     if (ds4_session_is_qwen4(s)) {
 #ifndef DS4_HAS_QWEN4_GPU
         payload_set_err(err, errlen, "graph backend support is not compiled in");
@@ -67410,6 +67630,7 @@ int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, c
 #ifdef DS4_HAS_QWEN4_METAL
     if (ds4_session_is_qwen35(s)) return qwen35_session_load_payload(s, fp, h, &remaining, err, errlen);
 #endif
+    if (ds4_model_is_inkling2()) return inkling2_session_load_payload(s, fp, h, &remaining, err, errlen);
     if (ds4_session_is_qwen4(s)) {
 #ifndef DS4_HAS_QWEN4_GPU
         payload_set_err(err, errlen, "graph backend support is not compiled in");

@@ -23446,16 +23446,17 @@ typedef struct {
     int32_t E;
     int32_t n_expert;
     int32_t n_used;
+    int32_t quantize;
     float   route_scale;
 } ds4_gpu_inkling2_router_args;
 
 /* The MoE router/expert/combine scratch must outlive the command batch: the
  * buffers are encoded now but only read when the graph commits. */
-static id<MTLBuffer> g_ink_moe_scratch[3];
-static NSUInteger    g_ink_moe_scratch_bytes[3];
+static id<MTLBuffer> g_ink_moe_scratch[5];
+static NSUInteger    g_ink_moe_scratch_bytes[5];
 
 static id<MTLBuffer> ds4_gpu_inkling2_moe_scratch(int slot, NSUInteger bytes) {
-    if (slot < 0 || slot > 2 || bytes == 0) return nil;
+    if (slot < 0 || slot > 4 || bytes == 0) return nil;
     if (g_ink_moe_scratch[slot] && g_ink_moe_scratch_bytes[slot] >= bytes) {
         return g_ink_moe_scratch[slot];
     }
@@ -23535,7 +23536,12 @@ int ds4_gpu_inkling2_moe_tensor(
         id<MTLBuffer> ids = ds4_gpu_inkling2_moe_scratch(0, ids_bytes);
         id<MTLBuffer> wts = ds4_gpu_inkling2_moe_scratch(1, weight_bytes);
         id<MTLBuffer> part = ds4_gpu_inkling2_moe_scratch(2, part_bytes);
-        if (!ids || !wts || !part) {
+        id<MTLBuffer> xq = q8_0
+            ? ds4_gpu_inkling2_moe_scratch(3, (NSUInteger) T * E) : nil;
+        id<MTLBuffer> xs = q8_0
+            ? ds4_gpu_inkling2_moe_scratch(4, (NSUInteger) T * (E / 32u) * sizeof(float))
+            : nil;
+        if (!ids || !wts || !part || (q8_0 && (!xq || !xs))) {
             fprintf(stderr, "ds4: Metal Inkling MoE scratch allocation failed\n");
             return 0;
         }
@@ -23549,6 +23555,7 @@ int ds4_gpu_inkling2_moe_tensor(
             .E = (int32_t) E,
             .n_expert = (int32_t) n_expert,
             .n_used = (int32_t) n_used,
+            .quantize = q8_0,
             .route_scale = route_scale,
         };
         id<MTLComputePipelineState> router_pipe =
@@ -23567,6 +23574,10 @@ int ds4_gpu_inkling2_moe_tensor(
         [enc setBuffer:bb offset:(NSUInteger)boff atIndex:3];
         [enc setBuffer:ids offset:0 atIndex:4];
         [enc setBuffer:wts offset:0 atIndex:5];
+        [enc setBuffer:(xq ? xq : xb)
+                offset:(xq ? 0 : ds4_gpu_tensor_offset(x)) atIndex:6];
+        [enc setBuffer:(xs ? xs : xb)
+                offset:(xs ? 0 : ds4_gpu_tensor_offset(x)) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
@@ -23588,6 +23599,10 @@ int ds4_gpu_inkling2_moe_tensor(
         [enc setBuffer:ub offset:(NSUInteger)uoff atIndex:4];
         [enc setBuffer:db offset:(NSUInteger)doff atIndex:5];
         [enc setBuffer:part offset:0 atIndex:6];
+        [enc setBuffer:(xq ? xq : xb)
+                offset:(xq ? 0 : ds4_gpu_tensor_offset(x)) atIndex:7];
+        [enc setBuffer:(xs ? xs : xb)
+                offset:(xs ? 0 : ds4_gpu_tensor_offset(x)) atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake((NSUInteger) T * n_used, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
