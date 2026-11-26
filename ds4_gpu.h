@@ -1333,6 +1333,22 @@ int ds4_gpu_inkling2_mix_tensor(
         uint32_t                nq,
         float                   eps);
 
+/* Decode depth mix: gather <=5 one-row states from separate buffers. */
+int ds4_gpu_inkling2_mix_multi_tensor(
+        ds4_gpu_tensor       *out,
+        const ds4_gpu_tensor *s0,
+        const ds4_gpu_tensor *s1,
+        const ds4_gpu_tensor *s2,
+        const ds4_gpu_tensor *s3,
+        const ds4_gpu_tensor *s4,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                query_offset,
+        uint32_t                n_states,
+        uint32_t                nq,
+        uint32_t                E,
+        float                   eps);
+
 typedef struct {
     int32_t T;
     int32_t H;
@@ -1434,6 +1450,46 @@ int ds4_gpu_inkling2_clip_tensor(
         uint32_t                use_tau);
 
 typedef struct {
+    int32_t q_rows;
+    int32_t q_n;
+    int32_t q_heads;
+    int32_t k_rows;
+    int32_t k_n;
+    int32_t r_rows;
+    int32_t r_n;
+    int32_t r_heads;
+    int32_t v_rows;
+    int32_t v_n;
+    float   q_threshold;
+    float   r_threshold;
+    float   eps;
+} ds4_gpu_inkling2_pre_attn_args;
+
+/* Fused decode pre-attention: Q/kc/r clips plus the V per-head RMS norm. */
+int ds4_gpu_inkling2_pre_attn_tensor(
+        ds4_gpu_tensor       *q,
+        ds4_gpu_tensor       *kc,
+        ds4_gpu_tensor       *r,
+        ds4_gpu_tensor       *vc,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                q_scale_offset,
+        uint64_t                r_scale_offset,
+        uint32_t                q_rows,
+        uint32_t                q_n,
+        uint32_t                q_heads,
+        uint32_t                k_rows,
+        uint32_t                k_n,
+        uint32_t                r_rows,
+        uint32_t                r_n,
+        uint32_t                r_heads,
+        uint32_t                v_rows,
+        uint32_t                v_n,
+        float                   q_threshold,
+        float                   r_threshold,
+        float                   eps);
+
+typedef struct {
     int32_t rows;
     int32_t width;
     int32_t cap;
@@ -1461,6 +1517,35 @@ typedef struct {
     int32_t src0;
 } ds4_gpu_inkling2_ring_store_args;
 
+typedef struct {
+    int32_t kv_dim;
+    int32_t E;
+    int32_t cap_kv;
+    int32_t pos;
+    int32_t slot4;
+    int32_t mode;
+} ds4_gpu_inkling2_ring_all_args;
+
+/* One-token fused ring store: two KV cache rows plus the four history rings. */
+int ds4_gpu_inkling2_ring_store_all_tensor(
+        ds4_gpu_tensor       *dst_kc,
+        ds4_gpu_tensor       *dst_vc,
+        ds4_gpu_tensor       *dst_kh,
+        ds4_gpu_tensor       *dst_vh,
+        ds4_gpu_tensor       *dst_ah,
+        ds4_gpu_tensor       *dst_fh,
+        const ds4_gpu_tensor *src_kc,
+        const ds4_gpu_tensor *src_vc,
+        const ds4_gpu_tensor *src_k,
+        const ds4_gpu_tensor *src_v,
+        const ds4_gpu_tensor *src_a,
+        const ds4_gpu_tensor *src_f,
+        uint32_t                pos,
+        uint32_t                cap_kv,
+        uint32_t                kv_dim,
+        uint32_t                E,
+        uint32_t                mode);
+
 /* dst[(pos0+r) % cap][width] = src[r][width]. */
 int ds4_gpu_inkling2_ring_store_tensor(
         ds4_gpu_tensor       *dst,
@@ -1479,6 +1564,7 @@ typedef struct {
     int32_t use_dynamic;
     int32_t use_hist;
     int32_t hist_pos;
+    int32_t has_resid;
     float   scale;
 } ds4_gpu_inkling2_conv_args;
 
@@ -1502,7 +1588,8 @@ int ds4_gpu_inkling2_conv_tensor(
         const ds4_gpu_tensor   *history,
         uint32_t                hist_pos,
         uint32_t                use_hist,
-        float                   scale);
+        float                   scale,
+        const ds4_gpu_tensor   *residual);
 
 int ds4_gpu_rms_norm_weight_tensor(
         ds4_gpu_tensor       *out,

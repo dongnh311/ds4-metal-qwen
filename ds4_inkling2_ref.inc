@@ -616,7 +616,7 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
             const int ok = ds4_gpu_inkling2_conv_tensor(
                     go, gx, m->map, m->size, l->ink.attn_k_conv->abs_offset,
                     gd, T, kv_dim, DS4_N_SCONV, KV, full ? 1u : 0u,
-                    NULL, 0, 0, gscale);
+                    NULL, 0, 0, gscale, NULL);
             float *gpu_kc = xmalloc((size_t)act_bytes);
             double maxdiff = 0.0;
             if (ok && ds4_gpu_tensor_read(go, 0, gpu_kc, act_bytes) != 0) {
@@ -830,7 +830,7 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
                     go, gx, m->map, m->size, l->ink.attn_post_conv->abs_offset,
                     NULL, T, E, DS4_N_SCONV, 0, 0,
                     NULL, 0, 0,
-                    1.0f / sqrtf((float)(DS4_N_SCONV + 1)));
+                    1.0f / sqrtf((float)(DS4_N_SCONV + 1)), NULL);
             float *gpu_c = xmalloc((size_t)act_bytes);
             double maxdiff = 0.0;
             if (ok && ds4_gpu_tensor_read(go, 0, gpu_c, act_bytes) != 0) {

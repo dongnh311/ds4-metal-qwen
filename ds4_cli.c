@@ -1294,8 +1294,13 @@ static int run_inkling2_session(ds4_engine *engine, const cli_config *cfg) {
     const bool ink_think =
         ds4_think_mode_enabled(cli_effective_think_mode(&cfg->gen));
     int ink_end_messages = 0;
+    int ink_generated = 0;
+    double ink_t_arg = 0.0, ink_t_eval = 0.0, ink_t_text = 0.0;
+    const double ink_t0 = cli_now_sec();
     for (int step = 0; step < n_predict; step++) {
+        const double ink_ta = cli_now_sec();
         const int best = ds4_session_argmax(session);
+        ink_t_arg += cli_now_sec() - ink_ta;
         if (best < 0) {
             fprintf(stderr, "ds4: Inkling session argmax failed\n");
             goto done;
@@ -1316,22 +1321,37 @@ static int run_inkling2_session(ds4_engine *engine, const cli_config *cfg) {
             }
         }
         size_t len = 0;
+        const double ink_tt = cli_now_sec();
         char *text = ds4_token_text(engine, best, &len);
         const bool ink_end = text && len == 15 &&
                              memcmp(text, "<|end_message|>", 15) == 0;
         if (text && len) fwrite(text, 1, len, stdout);
         free(text);
         fflush(stdout);
+        ink_t_text += cli_now_sec() - ink_tt;
+        ink_generated++;
         if (ink_end) ink_end_messages++;
         /* A direct turn ends at the first message marker; a thinking turn
          * closes the thinking block first and the answer second. */
         if (best == eos || (ink_end && (!ink_think || ink_end_messages >= 2))) {
             break;
         }
-        if (ds4_session_eval(session, best, err, sizeof(err)) != 0) {
+        const double ink_te = cli_now_sec();
+        const int ink_eval_rc = ds4_session_eval(session, best, err, sizeof(err));
+        ink_t_eval += cli_now_sec() - ink_te;
+        if (ink_eval_rc != 0) {
             fprintf(stderr, "ds4: %s\n", err[0] ? err : "Inkling session eval failed");
             goto done;
         }
+    }
+    if (getenv("DS4_INK_TIMING") && ink_generated > 1) {
+        const double dt = cli_now_sec() - ink_t0;
+        fprintf(stderr, "ds4: ink decode %d tokens %.3f s %.2f tok/s "
+                        "(arg %.2f eval %.2f text %.2f ms/token)\n",
+                ink_generated, dt, ink_generated / dt,
+                ink_t_arg / ink_generated * 1000.0,
+                ink_t_eval / ink_generated * 1000.0,
+                ink_t_text / ink_generated * 1000.0);
     }
     printf("\n");
     rc = 0;
@@ -1373,6 +1393,8 @@ static int run_inkling2_ref(ds4_engine *engine, const cli_config *cfg) {
     const bool ink_think =
         ds4_think_mode_enabled(cli_effective_think_mode(&cfg->gen));
     int ink_end_messages = 0;
+    int ink_generated = 0;
+    const double ink_t0 = cli_now_sec();
     for (int step = 0; step < n_predict; step++) {
         if (ds4_inkling2_ref_logits(engine, prompt.v, prompt.len, logits) != 0) {
             fprintf(stderr, "ds4: Inkling reference forward failed\n");
