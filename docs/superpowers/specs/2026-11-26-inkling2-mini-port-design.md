@@ -171,6 +171,17 @@ Steering gate:
 - MMLU (or the repo's quality suites) no significant regression;
 - decode cost measured; attention-only projection should be small.
 
+## Progress 2026-11-26
+
+- `inkling2_loop` shape, config validator, tensor binder and layout validation
+  are in `ds4.c`.
+- The GPT-2/tiktoken vocabulary path maps Inkling's message/content markers;
+  `--raw-prompt` tokenizes and reaches the graph guard.
+- `ggml-org` IQ4_NL (17.6 GB) validates: experts IQ4_NL, dense Q8_0.
+- The requested Unsloth Q4_K_M uses NVFP4 experts and is rejected by the
+  Metal type check.
+- The text graph, KV/conv state and steering hook are still missing.
+
 ## Phases and gates
 
 | Phase | Work | Gate |
