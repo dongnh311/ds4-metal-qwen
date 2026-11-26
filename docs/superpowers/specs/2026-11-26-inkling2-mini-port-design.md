@@ -247,6 +247,15 @@ Steering gate:
   Q8_0 like the CPU/llama path (`dw * dx * sum(qw*qx)` per block), including
   the MoE intermediate.  The layer-20 GPU-vs-reference error dropped from
   0.086 to 0.001 absolute; greedy top-1 is unchanged.
+- The CLI now renders Inkling's own message template
+  (`<|message_system|><|content_text|>...<|end_message|>`,
+  `<|message_user|>`, `<|message_model|>`) unless `--raw-prompt` is given.
+  The default 17-token chat prompt predicts `<|content_thinking|>` (200008)
+  exactly like the llama.cpp gate.  `--nothink` appends `<|content_text|>` to
+  the assistant prefix so the model answers without a thinking block.
+- `tools/inkling2_steer_eval.py` runs direct/thinking harmful, harmless and
+  factual prompts with and without `--inkling2-steer`, classifies refusals
+  from the visible answer and reports rates plus wall time as JSON.
 - `inktrace` (env `DS4_INK_TRACE_LAYERS=1`, `DS4_INK_TRACE_DUMP=1`) records
   per-visit stage rows for debugging; `DS4_INK_GRAPH_PROGRESS=1` prints the
   graph phase.

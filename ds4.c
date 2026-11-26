@@ -44644,6 +44644,7 @@ struct ds4_vocab {
     int im_start_id;
     int im_end_id;
     int endoftext_id;
+    int content_text_id;
     str_i32_table token_to_id;
     str_i32_table merge_rank;
 };
@@ -45774,6 +45775,7 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
     vocab->im_start_id = -1;
     vocab->im_end_id = -1;
     vocab->endoftext_id = -1;
+    vocab->content_text_id = -1;
 
     if (ds4_model_is_inkling2()) {
         /* Inkling uses the GPT-2/tiktoken vocabulary and message markers, not
@@ -45790,6 +45792,7 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
         vocab->assistant_id = vocab_lookup_optional(vocab, "<|message_model|>");
         vocab->observation_id = vocab_lookup_optional(vocab, "<|message_tool|>");
         vocab->sop_id = -1;
+        vocab->content_text_id = vocab_lookup_optional(vocab, "<|content_text|>");
         vocab->think_start_id = vocab_lookup_optional(vocab, "<|content_thinking|>");
         vocab->think_end_id = -1;
         vocab->tool_call_start_id = vocab_lookup_optional(vocab, "<|content_invoke_tool_json|>");
@@ -45919,6 +45922,32 @@ const char *ds4_deepseek41_reasoning_effort_text(ds4_think_mode mode) {
 static void chat_push_think_prefix(const ds4_vocab *vocab,
                                    ds4_think_mode   think_mode,
                                    token_vec       *out) {
+    if (ds4_model_is_inkling2()) {
+        float effort = 0.9f;
+        switch (think_mode) {
+        case DS4_THINK_NONE:   effort = 0.0f; break;
+        case DS4_THINK_LOW:    effort = 0.2f; break;
+        case DS4_THINK_MEDIUM: effort = 0.7f; break;
+        case DS4_THINK_HIGH:   effort = 0.9f; break;
+        case DS4_THINK_MAX:    effort = 0.99f; break;
+        default: {
+            const int level = ds4_think_mode_level(think_mode);
+            if (level >= 0) effort = (float)level / 100.0f;
+            break;
+        }
+        }
+        char text[64];
+        if (effort <= 0.0f) {
+            snprintf(text, sizeof(text), "Thinking effort level: 0");
+        } else {
+            snprintf(text, sizeof(text), "Thinking effort level: %g", (double)effort);
+        }
+        token_vec_push(out, vocab->system_id);
+        if (vocab->content_text_id >= 0) token_vec_push(out, vocab->content_text_id);
+        bpe_tokenize_text(vocab, text, out);
+        token_vec_push(out, vocab->im_end_id);
+        return;
+    }
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         const char *effort = ds4_glm_reasoning_effort_text(think_mode);
         if (effort) {
@@ -46044,6 +46073,29 @@ static void encode_chat_prompt(
         const char      *prompt,
         ds4_think_mode   think_mode,
         token_vec       *out) {
+    if (ds4_model_is_inkling2()) {
+        if (vocab->system_id < 0 || vocab->user_id < 0 ||
+            vocab->assistant_id < 0 || vocab->content_text_id < 0 ||
+            vocab->im_end_id < 0) {
+            ds4_die("this tokenizer does not provide the Inkling message markers; use raw prompt tokenization");
+        }
+        if (system && system[0]) {
+            token_vec_push(out, vocab->system_id);
+            token_vec_push(out, vocab->content_text_id);
+            bpe_tokenize_text(vocab, system, out);
+            token_vec_push(out, vocab->im_end_id);
+        }
+        chat_push_think_prefix(vocab, think_mode, out);
+        token_vec_push(out, vocab->user_id);
+        token_vec_push(out, vocab->content_text_id);
+        bpe_tokenize_text(vocab, prompt, out);
+        token_vec_push(out, vocab->im_end_id);
+        token_vec_push(out, vocab->assistant_id);
+        if (!ds4_think_mode_enabled(think_mode) && vocab->content_text_id >= 0) {
+            token_vec_push(out, vocab->content_text_id);
+        }
+        return;
+    }
     if (ds4_model_uses_qwen35_text()) {
         if (vocab->im_start_id < 0 || vocab->im_end_id < 0 ||
             vocab->think_start_id < 0 || vocab->think_end_id < 0) {
@@ -46253,6 +46305,18 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
     if (!role) role = "user";
     if (!content) content = "";
 
+    if (ds4_model_is_inkling2()) {
+        int id = vocab->user_id;
+        if (!strcmp(role, "system") || !strcmp(role, "developer")) id = vocab->system_id;
+        else if (!strcmp(role, "assistant")) id = vocab->assistant_id;
+        else if (!strcmp(role, "tool")) id = vocab->observation_id;
+        token_vec_push(tokens, id);
+        if (vocab->content_text_id >= 0) token_vec_push(tokens, vocab->content_text_id);
+        bpe_tokenize_text(vocab, content, tokens);
+        if (vocab->im_end_id >= 0) token_vec_push(tokens, vocab->im_end_id);
+        return;
+    }
+
     if (ds4_model_uses_qwen35_text()) {
         if (!strcmp(role, "tool") || !strcmp(role, "function")) {
             qwen4_chat_open(vocab, "user", tokens);
@@ -46319,6 +46383,14 @@ void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role
 }
 
 void ds4_chat_append_assistant_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_think_mode think_mode) {
+    if (ds4_model_is_inkling2()) {
+        token_vec_push(tokens, e->vocab.assistant_id);
+        if (!ds4_think_mode_enabled(think_mode) &&
+            e->vocab.content_text_id >= 0) {
+            token_vec_push(tokens, e->vocab.content_text_id);
+        }
+        return;
+    }
     if (ds4_model_uses_qwen35_text()) {
         qwen4_chat_assistant_prefix(&e->vocab, think_mode, tokens);
         return;

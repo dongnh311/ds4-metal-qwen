@@ -505,6 +505,18 @@ static void build_chat_prompt(ds4_engine *engine,
                               const cli_generation_options *gen,
                               ds4_tokens *out) {
     const ds4_think_mode think_mode = cli_effective_think_mode(gen);
+    if (ds4_engine_is_inkling2(engine)) {
+        ds4_chat_begin(engine, out);
+        if (gen->system && gen->system[0]) {
+            ds4_chat_append_message(engine, out, "system", gen->system);
+        }
+        ds4_chat_append_think_prefix(engine, out, think_mode);
+        ds4_prompt_prefix_append(engine, out, &gen->prefix);
+        ds4_chat_append_message(engine, out, "user",
+                                gen->prompt ? gen->prompt : "");
+        ds4_chat_append_assistant_prefix(engine, out, think_mode);
+        return;
+    }
     ds4_chat_begin(engine, out);
     ds4_chat_append_think_prefix(engine, out, think_mode);
     if (gen->system && gen->system[0])
@@ -516,7 +528,13 @@ static void build_chat_prompt(ds4_engine *engine,
 
 static void build_prompt(ds4_engine *engine, const cli_generation_options *gen, ds4_tokens *out) {
     if (gen->raw_prompt) {
-        ds4_tokenize_text(engine, gen->prompt ? gen->prompt : "", out);
+        /* Inkling raw prompts may carry the message/content markers verbatim. */
+        if (ds4_engine_is_inkling2(engine)) {
+            ds4_tokenize_rendered_chat(engine,
+                                       gen->prompt ? gen->prompt : "", out);
+        } else {
+            ds4_tokenize_text(engine, gen->prompt ? gen->prompt : "", out);
+        }
     } else if (is_rendered_chat_prompt(gen->prompt)) {
         ds4_tokenize_rendered_chat(engine, gen->prompt, out);
     } else if (gen->prefix.count == 0) {
@@ -1196,7 +1214,7 @@ static int run_inkling2_session(ds4_engine *engine, const cli_config *cfg) {
         fprintf(stderr, "ds4: Inkling session create failed\n");
         return 1;
     }
-    ds4_tokenize_rendered_chat(engine, cfg->gen.prompt ? cfg->gen.prompt : "", &prompt);
+    build_prompt(engine, &cfg->gen, &prompt);
     char err[256] = "";
     if (ds4_session_sync(session, &prompt, err, sizeof(err)) != 0) {
         fprintf(stderr, "ds4: %s\n", err[0] ? err : "Inkling session sync failed");
@@ -1295,7 +1313,7 @@ static int run_inkling2_ref(ds4_engine *engine, const cli_config *cfg) {
             return run_inkling2_session(engine, cfg);
         }
     }
-    ds4_tokenize_rendered_chat(engine, cfg->gen.prompt ? cfg->gen.prompt : "", &prompt);
+    build_prompt(engine, &cfg->gen, &prompt);
     const int n_predict = cfg->gen.n_predict > 0 ? cfg->gen.n_predict : 16;
     const int n_vocab = ds4_engine_vocab_valid_size(engine);
     const int n_vocab_padded = ds4_engine_vocab_padded_size(engine);
