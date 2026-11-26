@@ -45749,6 +45749,35 @@ static void vocab_load(ds4_vocab *vocab, const ds4_model *model) {
     vocab->im_end_id = -1;
     vocab->endoftext_id = -1;
 
+    if (ds4_model_is_inkling2()) {
+        /* Inkling uses the GPT-2/tiktoken vocabulary and message markers, not
+         * ChatML. There is no BOS. The GGUF carries the generation EOS. */
+        vocab->bos_id = -1;
+        if (!model_get_token_id(model, "tokenizer.ggml.eos_token_id", &vocab->eos_id)) {
+            vocab->eos_id = vocab_lookup_optional(vocab, "<|content_model_end_sampling|>");
+        }
+        vocab->endoftext_id = vocab_lookup_optional(vocab, "<|endoftext|>");
+        vocab->im_start_id = vocab_lookup_optional(vocab, "<|message_user|>");
+        vocab->im_end_id = vocab_lookup_optional(vocab, "<|end_message|>");
+        vocab->system_id = vocab_lookup_optional(vocab, "<|message_system|>");
+        vocab->user_id = vocab_lookup_optional(vocab, "<|message_user|>");
+        vocab->assistant_id = vocab_lookup_optional(vocab, "<|message_model|>");
+        vocab->observation_id = vocab_lookup_optional(vocab, "<|message_tool|>");
+        vocab->sop_id = -1;
+        vocab->think_start_id = vocab_lookup_optional(vocab, "<|content_thinking|>");
+        vocab->think_end_id = -1;
+        vocab->tool_call_start_id = vocab_lookup_optional(vocab, "<|content_invoke_tool_json|>");
+        vocab->tool_call_end_id = -1;
+        vocab->tool_response_start_id = -1;
+        vocab->tool_response_end_id = -1;
+        vocab->arg_key_start_id = -1;
+        vocab->arg_key_end_id = -1;
+        vocab->arg_value_start_id = -1;
+        vocab->arg_value_end_id = -1;
+        vocab->dsml_id = -1;
+        return;
+    }
+
     if (ds4_model_uses_qwen35_text()) {
         /* ChatML without BOS; <|endoftext|> is the document separator and a
          * second generation stop. */
@@ -46049,6 +46078,15 @@ static bool special_token_at(const ds4_vocab *vocab, const char *p, int *token, 
         {"<｜end▁of▁sentence｜>",   vocab->eos_id},
         {"[gMASK]",                vocab->bos_id},
         {"<sop>",                  vocab->sop_id},
+        {"<|endoftext|>",          vocab->endoftext_id},
+        {"<|content_model_end_sampling|>", vocab->eos_id},
+        {"<|message_system|>",     vocab->system_id},
+        {"<|message_user|>",       vocab->user_id},
+        {"<|message_model|>",      vocab->assistant_id},
+        {"<|message_tool|>",       vocab->observation_id},
+        {"<|end_message|>",        vocab->im_end_id},
+        {"<|content_thinking|>",   vocab->think_start_id},
+        {"<|content_invoke_tool_json|>", vocab->tool_call_start_id},
         {"<|system|>",             vocab->system_id},
         {"<｜System｜>",            DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41 ? vocab->system_id : -1},
         {"<｜User｜>",              vocab->user_id},
