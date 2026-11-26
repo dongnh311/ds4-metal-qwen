@@ -204,7 +204,12 @@ Steering gate:
     plain BPE (`ds4_tokenize_rendered_chat`).
 - Remaining precision gap vs llama.cpp is ~1% on individual activation rows
   (llama uses flash attention with F16 K/V on CPU); argmax agrees on the gates.
-- The Metal text graph, KV/conv state and steering hook are still missing.
+- The rank-2 steering hook is live in the reference: `DS4_INK_STEER=<path>`
+  loads `n_layers * rank * width` scaled unit rows and applies
+  `y -= sum_r v_r (v_r . y)` to the attention output before the post-conv.
+  The converted `inkling2-refusal-attn-r2-4-23.f32` loads and changes logits
+  without NaNs. Refusal/quality sweeps are still pending.
+- The Metal text graph and 48-visit KV/conv session state are still missing.
 
 ## Phases and gates
 

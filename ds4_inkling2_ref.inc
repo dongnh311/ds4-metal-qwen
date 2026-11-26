@@ -293,6 +293,8 @@ typedef struct {
     float             *cat;     /* [T, 4E] */
     float             *bank[32];
     uint32_t           n_bank;
+    const float       *steer;      /* [n_phys][rank][E], scaled unit rows */
+    uint32_t           steer_rank;
 } ink_ref_ctx;
 
 static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
@@ -471,6 +473,21 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
         matvec_q8_0(attn_out + (uint64_t)t * E, m, l->attn_output,
                     c->attn + (uint64_t)t * q_dim);
     }
+    /* Refusal subspace: y -= sum_r v_r (v_r . y) on the attention output
+     * before the post-convolution, matching the baked wo edit. */
+    if (c->steer && c->steer_rank) {
+        for (uint32_t t = 0; t < T; t++) {
+            float *y = attn_out + (uint64_t)t * E;
+            for (uint32_t r = 0; r < c->steer_rank; r++) {
+                const float *v = c->steer +
+                                 ((uint64_t)phys * c->steer_rank + r) * E;
+                double dot = 0.0;
+                for (uint32_t i = 0; i < E; i++) dot += (double)v[i] * y[i];
+                const float d = (float)dot;
+                for (uint32_t i = 0; i < E; i++) y[i] -= d * v[i];
+            }
+        }
+    }
     float *attn_conv = xmalloc((size_t)T * E * sizeof(attn_conv[0]));
     ink_ref_conv(attn_conv, attn_out, l->ink.attn_post_conv, m, T, E, NULL, 0,
                  DS4_N_SCONV, false);
@@ -605,8 +622,30 @@ static int inkling2_ref_forward(const ds4_model *m, const ds4_weights *w,
                                 const int *tokens, int T, float *logits) {
     if (!m || !w || !tokens || T <= 0 || !logits) return 1;
     const uint32_t E = DS4_N_EMBD;
+    float *steer = NULL;
+    uint32_t steer_rank = 0;
+    const char *steer_path = getenv("DS4_INK_STEER");
+    if (steer_path && *steer_path) {
+        FILE *f = fopen(steer_path, "rb");
+        if (!f) ds4_die("cannot open the Inkling steering vector");
+        if (fseek(f, 0, SEEK_END) != 0) ds4_die("cannot size the steering vector");
+        const long sz = ftell(f);
+        const long layer_bytes = (long)(2 * E * sizeof(float));
+        if (sz <= 0 || sz % (long)(DS4_N_PHYS_LAYER * layer_bytes) != 0) {
+            ds4_die("steering vector size is not n_layers * rank * width");
+        }
+        steer_rank = (uint32_t)(sz / (long)(DS4_N_PHYS_LAYER * layer_bytes));
+        steer = xmalloc((size_t)sz);
+        rewind(f);
+        if (fread(steer, 1, (size_t)sz, f) != (size_t)sz) {
+            ds4_die("short read on the Inkling steering vector");
+        }
+        fclose(f);
+    }
     ink_ref_ctx c;
     memset(&c, 0, sizeof(c));
+    c.steer = steer;
+    c.steer_rank = steer_rank;
     c.m = m;
     c.w = w;
     c.T = (uint32_t)T;
@@ -727,5 +766,6 @@ static int inkling2_ref_forward(const ds4_model *m, const ds4_weights *w,
     free(c.k);
     free(c.q);
     free(c.x);
+    free(steer);
     return 0;
 }
