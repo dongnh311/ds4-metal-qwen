@@ -23558,7 +23558,7 @@ int ds4_gpu_inkling2_moe_tensor(
         }
         /* The grouped GEMV is indexed by (token, expert) pair, so it serves
          * prefills as well; keep T<=8 on the legacy split path when asked. */
-        const int grouped = (T > 1 || split > 1) && !q8_0 && grouped_env;
+        const int grouped = (T > 1 || split > 1) && grouped_env;
         static int router_split_env = -1;
         if (router_split_env < 0) {
             const char *e = getenv("DS4_INK_ROUTER_SPLIT");
@@ -23636,9 +23636,11 @@ int ds4_gpu_inkling2_moe_tensor(
         }
         const uint32_t moe_nr0 = moe_nr0_env == 4 ? 4u : 2u;
         id<MTLComputePipelineState> gemv_pipe = grouped
-            ? ds4_gpu_get_pipeline(moe_nr0 == 4
-                    ? "kernel_inkling2_moe_gemv_iq4_nr4"
-                    : "kernel_inkling2_moe_gemv_iq4")
+            ? ds4_gpu_get_pipeline(q8_0
+                    ? "kernel_inkling2_moe_gemv_q8"
+                    : (moe_nr0 == 4
+                           ? "kernel_inkling2_moe_gemv_iq4_nr4"
+                           : "kernel_inkling2_moe_gemv_iq4"))
             : nil;
         id<MTLComputePipelineState> situ_pipe = grouped
             ? ds4_gpu_get_pipeline("kernel_inkling2_moe_situ") : nil;
@@ -23753,9 +23755,16 @@ int ds4_gpu_inkling2_moe_tensor(
             [enc setComputePipelineState:gemv_pipe];
             [enc setBytes:&gargs length:sizeof(gargs) atIndex:0];
             [enc setBuffer:ub offset:(NSUInteger)uoff atIndex:1];
-            [enc setBuffer:xb offset:ds4_gpu_tensor_offset(x) atIndex:2];
-            [enc setBuffer:ids offset:0 atIndex:3];
-            [enc setBuffer:mid2 offset:0 atIndex:4];
+            if (q8_0) {
+                [enc setBuffer:xq offset:0 atIndex:2];
+                [enc setBuffer:xs offset:0 atIndex:3];
+                [enc setBuffer:ids offset:0 atIndex:4];
+                [enc setBuffer:mid2 offset:0 atIndex:5];
+            } else {
+                [enc setBuffer:xb offset:ds4_gpu_tensor_offset(x) atIndex:2];
+                [enc setBuffer:ids offset:0 atIndex:3];
+                [enc setBuffer:mid2 offset:0 atIndex:4];
+            }
             [enc dispatchThreadgroups:
                     MTLSizeMake((gargs.out_rows + rows_per_group - 1u) /
                                     rows_per_group, 1, (NSUInteger) T * n_used)
@@ -23768,12 +23777,15 @@ int ds4_gpu_inkling2_moe_tensor(
                 .ff = (int32_t) ff,
                 .situ_beta = situ_beta,
                 .situ_linear_beta = situ_linear_beta,
+                .q8 = q8_0,
             };
             enc = ds4_gpu_compute_encoder(cb);
             [enc setComputePipelineState:situ_pipe];
             [enc setBytes:&situ length:sizeof(situ) atIndex:0];
             [enc setBuffer:mid2 offset:0 atIndex:1];
             [enc setBuffer:mid offset:0 atIndex:2];
+            [enc setBuffer:(midq ? midq : mid) offset:0 atIndex:3];
+            [enc setBuffer:(mids ? mids : mid) offset:0 atIndex:4];
             [enc dispatchThreads:MTLSizeMake(ff, (NSUInteger) T * n_used, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             ds4_gpu_end_compute_encoder(cb, enc);
@@ -23793,9 +23805,16 @@ int ds4_gpu_inkling2_moe_tensor(
             [enc setComputePipelineState:gemv_pipe];
             [enc setBytes:&dargs length:sizeof(dargs) atIndex:0];
             [enc setBuffer:db offset:(NSUInteger)doff atIndex:1];
-            [enc setBuffer:mid offset:0 atIndex:2];
-            [enc setBuffer:ids offset:0 atIndex:3];
-            [enc setBuffer:part offset:0 atIndex:4];
+            if (q8_0) {
+                [enc setBuffer:midq offset:0 atIndex:2];
+                [enc setBuffer:mids offset:0 atIndex:3];
+                [enc setBuffer:ids offset:0 atIndex:4];
+                [enc setBuffer:part offset:0 atIndex:5];
+            } else {
+                [enc setBuffer:mid offset:0 atIndex:2];
+                [enc setBuffer:ids offset:0 atIndex:3];
+                [enc setBuffer:part offset:0 atIndex:4];
+            }
             [enc dispatchThreadgroups:
                     MTLSizeMake((dargs.out_rows + rows_per_group - 1u) /
                                     rows_per_group, 1, (NSUInteger) T * n_used)

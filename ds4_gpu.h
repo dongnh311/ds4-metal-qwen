@@ -1263,6 +1263,7 @@ typedef struct {
     int32_t ff;
     float   situ_beta;
     float   situ_linear_beta;
+    int32_t q8;
 } ds4_gpu_inkling2_moe_situ_args;
 
 /* IQ4_NL routed-expert MoE.  x is [T][E] post-FFN-norm, router [n_expert][E]

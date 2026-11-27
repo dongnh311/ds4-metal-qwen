@@ -2010,18 +2010,86 @@ kernel void kernel_inkling2_moe_gemv_iq4_nr4(
     inkling2_gemv_iq4_body<4>(args, src0, x, ids, dst, tab, tgpig, tiisg, sgitg);
 }
 
+// Q8_0 grouped expert GEMV: same row tiling as the IQ4 kernel, but the
+// weights and activations are Q8_0 blocks (34 bytes / 32 values).  One lane
+// owns a whole block, so the inner loop is exact int8 MACs and the block
+// scales are applied once per block.
+template <int NR0>
+static inline void inkling2_gemv_q8_body(
+        constant ds4_metal_args_inkling2_gemv_iq4 & args,
+        device const char  * src0,
+        device const char  * xq,
+        device const float * xs,
+        device const int   * ids,
+        device       float * dst,
+        uint3  tgpig,
+        ushort lane,
+        ushort warp) {
+    const int pair = (int) tgpig.z;
+    const int e = ids[pair];
+    const int t = pair / args.n_used;
+    device const char *w = src0 + (uint64_t) e * args.expert_stride;
+    const uint32_t xrow = args.per_pair ? (uint32_t) pair : (uint32_t) t;
+    device const char *xq_row = xq + (uint64_t) xrow * args.in_dim;
+    device const float *xs_row = xs + (uint64_t) xrow * (args.in_dim / 32);
+    const int first_row = ((int) tgpig.x * args.nsg + (int) warp) * NR0;
+    const int nb = args.in_dim / 32;
+    float sumf[NR0];
+    for (int row = 0; row < NR0; row++) sumf[row] = 0.0f;
+    for (int b = (int) lane; b < nb; b += 32) {
+        const float dx = xs_row[b];
+        device const char *xb = xq_row + (uint64_t) b * 32u;
+        for (int row = 0; row < NR0; row++) {
+            const int orow = first_row + row;
+            device const char *wb = w + (uint64_t) orow * args.row_bytes +
+                                    (uint64_t) b * 34u;
+            const float d = (float) as_type<half>(*(device const ushort *) wb);
+            device const char *qs = wb + 2u;
+            int acc = 0;
+            for (int j = 0; j < 32; j++) {
+                acc += (int) qs[j] * (int) xb[j];
+            }
+            sumf[row] += d * dx * (float) acc;
+        }
+    }
+    device float *dst_pair = dst + (uint64_t) pair * args.out_rows;
+    for (int row = 0; row < NR0; row++) {
+        const int orow = first_row + row;
+        if (orow >= args.out_rows) continue;
+        const float sum_all = simd_sum(sumf[row]);
+        if (lane == 0u) dst_pair[orow] = sum_all;
+    }
+}
+
+kernel void kernel_inkling2_moe_gemv_q8(
+        constant ds4_metal_args_inkling2_gemv_iq4 & args,
+        device const char  * src0 [[buffer(1)]],
+        device const char  * xq   [[buffer(2)]],
+        device const float * xs   [[buffer(3)]],
+        device const int   * ids  [[buffer(4)]],
+        device       float * dst  [[buffer(5)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort warp [[simdgroup_index_in_threadgroup]]) {
+    inkling2_gemv_q8_body<2>(args, src0, xq, xs, ids, dst, tgpig, lane, warp);
+}
+
 struct ds4_metal_args_inkling2_moe_situ {
     int32_t n_pairs;
     int32_t ff;
     float   situ_beta;
     float   situ_linear_beta;
+    int32_t q8;
 };
 
 kernel void kernel_inkling2_moe_situ(
         constant ds4_metal_args_inkling2_moe_situ & args,
         device const float * gate_up [[buffer(1)]],
         device       float * mid     [[buffer(2)]],
-        uint2 gid [[thread_position_in_grid]]) {
+        device       char  * midq    [[buffer(3)]],
+        device       float * mids    [[buffer(4)]],
+        uint2 gid [[thread_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
     const int i = (int) gid.x;
     const int pair = (int) gid.y;
     if (i >= args.ff || pair >= args.n_pairs) return;
@@ -2033,7 +2101,21 @@ kernel void kernel_inkling2_moe_situ(
     const float ua = args.situ_linear_beta > 0.0f
                          ? args.situ_linear_beta * tanh(u / args.situ_linear_beta)
                          : u;
-    mid[(uint64_t) pair * args.ff + i] = ga * ua;
+    const float v = ga * ua;
+    mid[(uint64_t) pair * args.ff + i] = v;
+    if (args.q8) {
+        /* One warp covers one 32-value block (ff is a multiple of 128). */
+        const float cmax = simd_max(fabs(v));
+        const float d = cmax / 127.0f;
+        const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+        const int q = (int) rint(clamp(v * inv, -128.0f, 127.0f));
+        device signed char *qb = (device signed char *) midq +
+                                 (uint64_t) pair * args.ff + i;
+        *qb = (signed char) q;
+        if (lane == 0u) {
+            mids[(uint64_t) pair * (args.ff / 32u) + (uint32_t) (i / 32)] = d;
+        }
+    }
 }
 
 // Combine scaled by the router weight; used when the grouped GEMV no longer
