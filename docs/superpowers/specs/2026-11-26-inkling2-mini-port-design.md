@@ -906,12 +906,19 @@ Decode after the five changes (four runs each, alternating):
 | short (ctx 256) | 39.4-39.5 | **44.94-45.03** |
 | 4K prompt (ctx 8192) | 35.5-36.3 | **40.2-40.7** |
 | 8K prompt (ctx 16384) | 34.3-34.9 | **39.3** |
-| 29.4K prompt (ctx 32768) | 32.1 | 31.9 (within run-to-run noise) |
+| 29.4K prompt (ctx 32768) | 32.1 | 31.9 |
+| 64.8K prompt (ctx 65536) | 26.0 | 26.5 |
 
 GPU busy per token 22.7 -> 20.1 ms.  Six-row verify 83.7 -> 74.3 ms with
 0 argmax mismatches, and the prompt logits of the first four changes are
 bit identical to the one-row kernels.  Prefill is unchanged (28-30 s at
 4K, thermal spread).
+
+The long-context decode tiers cannot be compared cleanly: their 3-8
+minute prefill heats the GPU before the decode starts.  The same-code
+64K prefill moved from 493 to 521 s between runs, so the 29K and 64K
+decode figures (31.9 vs 32.1, 26.5 vs 26.0) sit inside that drift; only
+the short and 4K/8K tiers were measured with alternating cool runs.
 
 Rejected on the way: staging the IQ3_S/IQ2_S/IQ4_NL codebooks in
 threadgroup memory (slower than the constant tables and it mis-read the
