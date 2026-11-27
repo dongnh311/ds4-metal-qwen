@@ -650,6 +650,179 @@ kernel void kernel_inkling2_attn_decode_split(
     }
 }
 
+// Three-query-head variant of the key-split decode attention: Inkling has
+// 24 query heads over 8 KV heads, so one threadgroup handles the three query
+// heads that share a KV head and reads each K/V vector once.  The per-head
+// warp split and reduction order match the one-head kernel exactly.
+#define INK_ATTN3_WARPS 8
+
+kernel void kernel_inkling2_attn_decode_part3(
+        constant ds4_metal_args_inkling2_attn & args,
+        device const float * q    [[buffer(1)]],
+        device const float * k    [[buffer(2)]],
+        device const float * v    [[buffer(3)]],
+        device const float * r    [[buffer(4)]],
+        device const float * sink [[buffer(5)]],
+        device const float * bias [[buffer(6)]],
+        device       float * part [[buffer(7)]],
+        uint tgpig [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort warp [[simdgroup_index_in_threadgroup]],
+        ushort nwarps [[simdgroups_per_threadgroup]]) {
+    threadgroup float pm[3][INK_ATTN3_WARPS];
+    threadgroup float pl[3][INK_ATTN3_WARPS];
+    threadgroup float pa[3][INK_ATTN3_WARPS][32][4];
+
+    const int split = args.split > 0 ? args.split : 1;
+    const int g = (int) tgpig / split;
+    const int s = (int) tgpig - g * split;
+    if (g >= args.KV || args.hd != 128 || args.T != 1 ||
+        nwarps > INK_ATTN3_WARPS || args.H != 3 * args.KV) {
+        return;
+    }
+    const int h0 = g * 3;
+    const int pos = args.pos0;
+    if (pos < 0 || pos >= args.n_kv) return;
+    device const float * q0p = q + (uint64_t) (h0 + 0) * 128u;
+    device const float * q1p = q + (uint64_t) (h0 + 1) * 128u;
+    device const float * q2p = q + (uint64_t) (h0 + 2) * 128u;
+    device const float * r0p = r + (uint64_t) (h0 + 0) * args.n_rel;
+    device const float * r1p = r + (uint64_t) (h0 + 1) * args.n_rel;
+    device const float * r2p = r + (uint64_t) (h0 + 2) * args.n_rel;
+    const float sk0 = sink[h0 + 0];
+    const float sk1 = sink[h0 + 1];
+    const float sk2 = sink[h0 + 2];
+    const int first = (args.full || pos + 1 <= args.window)
+                          ? 0 : pos + 1 - args.window;
+    const int total = pos + 1 - first;
+    const int chunk = (total + split - 1) / split;
+    const int begin = first + s * chunk;
+    const int end = min(pos + 1, begin + chunk);
+    const float inv_sqrt = 1.0f / sqrt(128.0f);
+    const float tau = (args.full && args.use_tau)
+                          ? 1.0f + args.log_alpha *
+                                   log(fmax(1.0f, (float)(pos + 1) / (float) args.log_floor))
+                          : 1.0f;
+
+    const float4 q0v = ((device const float4 *) q0p)[lane];
+    const float4 q1v = ((device const float4 *) q1p)[lane];
+    const float4 q2v = ((device const float4 *) q2p)[lane];
+    const float rv0 = lane < 16u ? r0p[lane] : 0.0f;
+    const float rv1 = lane < 16u ? r1p[lane] : 0.0f;
+    const float rv2 = lane < 16u ? r2p[lane] : 0.0f;
+
+    float m0 = -INFINITY, m1 = -INFINITY, m2 = -INFINITY;
+    float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f;
+    float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;
+    float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
+    float a20 = 0.0f, a21 = 0.0f, a22 = 0.0f, a23 = 0.0f;
+
+    int j = begin + (int) warp;
+    int jj = args.kv_linear ? (j - args.kv_base) : (j % args.kv_cap);
+    for (; j < end; ) {
+        device const float * kj = k + ((uint64_t) jj * args.KV + g) * 128u;
+        const float4 k4 = ((device const float4 *) kj)[lane];
+        /* The relative-bias contribution is linear, so it rides the same
+         * warp reduction as the QK dot (score = (q.k)/sqrt(d) + bias.r). */
+        const int dist = pos - j;
+        const float b = (dist < args.extent && lane < 16u)
+                            ? bias[(uint64_t) dist * args.n_rel + lane]
+                            : 0.0f;
+        float d0 = q0v.x * k4.x + q0v.y * k4.y + q0v.z * k4.z + q0v.w * k4.w;
+        float d1 = q1v.x * k4.x + q1v.y * k4.y + q1v.z * k4.z + q1v.w * k4.w;
+        float d2 = q2v.x * k4.x + q2v.y * k4.y + q2v.z * k4.z + q2v.w * k4.w;
+        d0 = simd_sum(d0 * inv_sqrt + b * rv0);
+        d1 = simd_sum(d1 * inv_sqrt + b * rv1);
+        d2 = simd_sum(d2 * inv_sqrt + b * rv2);
+        d0 = d0 * tau - sk0;
+        d1 = d1 * tau - sk1;
+        d2 = d2 * tau - sk2;
+
+        float mn = 0.0f, e = 0.0f, sc = 0.0f;
+        if (lane == 0u) { mn = max(m0, d0); e = exp(d0 - mn); sc = exp(m0 - mn); }
+        mn = simd_shuffle(mn, 0u);
+        e = simd_shuffle(e, 0u);
+        sc = simd_shuffle(sc, 0u);
+        m0 = mn;
+        l0 = l0 * sc + e;
+        device const float * vj = v + ((uint64_t) jj * args.KV + g) * 128u;
+        const float4 v4 = ((device const float4 *) vj)[lane];
+        a00 = a00 * sc + e * v4.x;
+        a01 = a01 * sc + e * v4.y;
+        a02 = a02 * sc + e * v4.z;
+        a03 = a03 * sc + e * v4.w;
+
+        if (lane == 0u) { mn = max(m1, d1); e = exp(d1 - mn); sc = exp(m1 - mn); }
+        mn = simd_shuffle(mn, 0u);
+        e = simd_shuffle(e, 0u);
+        sc = simd_shuffle(sc, 0u);
+        m1 = mn;
+        l1 = l1 * sc + e;
+        a10 = a10 * sc + e * v4.x;
+        a11 = a11 * sc + e * v4.y;
+        a12 = a12 * sc + e * v4.z;
+        a13 = a13 * sc + e * v4.w;
+
+        if (lane == 0u) { mn = max(m2, d2); e = exp(d2 - mn); sc = exp(m2 - mn); }
+        mn = simd_shuffle(mn, 0u);
+        e = simd_shuffle(e, 0u);
+        sc = simd_shuffle(sc, 0u);
+        m2 = mn;
+        l2 = l2 * sc + e;
+        a20 = a20 * sc + e * v4.x;
+        a21 = a21 * sc + e * v4.y;
+        a22 = a22 * sc + e * v4.z;
+        a23 = a23 * sc + e * v4.w;
+
+        j += (int) nwarps;
+        jj += (int) nwarps;
+        if (!args.kv_linear && jj >= args.kv_cap) jj -= args.kv_cap;
+    }
+
+    if (lane == 0u) {
+        pm[0][warp] = m0; pl[0][warp] = l0;
+        pm[1][warp] = m1; pl[1][warp] = l1;
+        pm[2][warp] = m2; pl[2][warp] = l2;
+    }
+    pa[0][warp][lane][0] = a00; pa[0][warp][lane][1] = a01;
+    pa[0][warp][lane][2] = a02; pa[0][warp][lane][3] = a03;
+    pa[1][warp][lane][0] = a10; pa[1][warp][lane][1] = a11;
+    pa[1][warp][lane][2] = a12; pa[1][warp][lane][3] = a13;
+    pa[2][warp][lane][0] = a20; pa[2][warp][lane][1] = a21;
+    pa[2][warp][lane][2] = a22; pa[2][warp][lane][3] = a23;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (warp == 0u) {
+        for (int hh = 0; hh < 3; ++hh) {
+            float M = -INFINITY;
+            for (uint w = 0; w < nwarps; w++) {
+                if (pl[hh][w] > 0.0f) M = max(M, pm[hh][w]);
+            }
+            float L = 0.0f;
+            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+            if (M > -INFINITY) {
+                for (uint w = 0; w < nwarps; w++) {
+                    if (pl[hh][w] <= 0.0f) continue;
+                    const float sc = exp(pm[hh][w] - M);
+                    L += pl[hh][w] * sc;
+                    c0 += pa[hh][w][lane][0] * sc;
+                    c1 += pa[hh][w][lane][1] * sc;
+                    c2 += pa[hh][w][lane][2] * sc;
+                    c3 += pa[hh][w][lane][3] * sc;
+                }
+            }
+            device float *dst = part +
+                (uint64_t) ((h0 + hh) * split + s) * 130u;
+            dst[0] = M;
+            dst[1] = L;
+            dst[2 + lane * 4u + 0u] = c0;
+            dst[2 + lane * 4u + 1u] = c1;
+            dst[2 + lane * 4u + 2u] = c2;
+            dst[2 + lane * 4u + 3u] = c3;
+        }
+    }
+}
+
 // Two-stage key split: `split` threadgroups per head compute partial
 // softmax/values over contiguous key ranges, then a combine kernel adds the
 // sink once.  This keeps full-attention visits flat at 32K.

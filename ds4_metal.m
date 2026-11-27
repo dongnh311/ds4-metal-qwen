@@ -24292,6 +24292,19 @@ int ds4_gpu_inkling2_attn_tensor(
         }
         const int decode_two_stage = decode_split && attn_two_stage_env &&
                                      attn_groups > 1;
+        static int attn_part3_env = -1;
+        if (attn_part3_env < 0) {
+            const char *e = getenv("DS4_INK_ATTN_PART3");
+            attn_part3_env = !(e && e[0] == '0');
+        }
+        static long attn_part3_min = -1;
+        if (attn_part3_min < 0) {
+            const char *e = getenv("DS4_INK_ATTN_PART3_MIN");
+            attn_part3_min = (e && e[0]) ? strtol(e, NULL, 10) : 512;
+        }
+        const int attn_part3 = decode_two_stage && attn_part3_env &&
+                               n_head == 3u * n_head_kv &&
+                               (long) pos0 >= attn_part3_min;
         args.split = decode_two_stage ? (int32_t) attn_groups : 1;
         id<MTLBuffer> attn_part = decode_two_stage
             ? ds4_gpu_inkling2_moe_scratch(
@@ -24299,7 +24312,8 @@ int ds4_gpu_inkling2_attn_tensor(
             : nil;
         if (decode_two_stage && !attn_part) return 0;
         id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(
-            decode_two_stage ? "kernel_inkling2_attn_decode_part"
+            attn_part3 ? "kernel_inkling2_attn_decode_part3"
+            : decode_two_stage ? "kernel_inkling2_attn_decode_part"
             : decode_split ? "kernel_inkling2_attn_decode_split"
                            : decode ? "kernel_inkling2_attn_decode"
                                     : "kernel_inkling2_attn");
@@ -24318,7 +24332,11 @@ int ds4_gpu_inkling2_attn_tensor(
         } else {
             [enc setBuffer:ob offset:ds4_gpu_tensor_offset(out) atIndex:7];
         }
-        if (decode_two_stage) {
+        if (attn_part3) {
+            [enc dispatchThreadgroups:
+                    MTLSizeMake((NSUInteger) n_head_kv * attn_groups, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (decode_two_stage) {
             [enc dispatchThreadgroups:
                     MTLSizeMake((NSUInteger) n_head * attn_groups, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
