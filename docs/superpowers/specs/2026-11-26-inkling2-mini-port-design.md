@@ -692,3 +692,43 @@ Conclusion: porting the drafter before making the batched MoE/dense path
 cheaper would spend a large effort for a single-digit percentage.  The
 higher-value next steps are a faster IQ4 expert kernel (helps decode,
 prefill and verify) or finalizing the parity work.
+
+## GSQ-RCO IQ3_S and DSpark: measured verify economics (2026-11-27)
+
+The ISTA-DASLab GSQ-RCO IQ3_S pack now runs natively (commit `99a3d37a`):
+39.3 tok/s short, 35.1 tok/s at 4K, same greedy gate tokens as the
+IQ4_NL pack.  Its DSpark drafter (`dspark-Inkling-2-Mini-Q8_0.gguf`,
+3 dense blocks, Markov head, block size 8) loads but is not wired into
+the decode loop.
+
+The blocker is the verifier, not the drafter.  Drafting proposes 5
+tokens at `n-max=5` and llama.cpp accepts a mean of 3.52, but ds4's
+six-row verify costs 85 ms after the batch-path work in `aee4f1d3`
+(106 ms before):
+
+| verify rows | pre-batch | after `aee4f1d3` |
+| --- | --- | --- |
+| 2 | ~50 | ~50 |
+| 4 | 85 | 62 |
+| 6 | 106 | 85 |
+| 8 | 125 | 110 |
+
+The batch work cut the router (15.2 -> 1.4 ms), loop controls
+(13.5 -> 8.1 ms) and short GSQ GEMVs (R5..R8, q+r merge).  The remaining
+six-row budget is MoE 48 ms, pre-ctrl+ffn-ctrl 8 ms, dense qkv/attn-out
+13 ms, attention/rest 5 ms, and ~11 ms of host/lmhead.
+
+Cycle projection with llama.cpp's measured draft cost (~11 ms/call) and
+acceptance (3.52 at n-max=5): (85 + 11) / 3.52 = 27.3 ms/token, i.e.
+**~37 tok/s, slower than the 39.5 base**.  At n-max=3 (2.84 accepted):
+(62 + 11) / 2.84 = 25.7 ms, ~39 tok/s, parity.  DSpark cannot pay for
+itself at this verify cost.
+
+The GSQ experts spread six verification rows over ~37 distinct experts
+(48 pairs), so per-expert sharing only removes ~20% of the MoE weight
+traffic; the shared-expert kernel measured slower than the per-pair form
+and stays behind `DS4_INK_MOE_SHARED`.  A profitable DSpark needs the
+six-row MoE near 25 ms, which means a tensor-core expert GEMM that
+dequantizes each weight tile once for all rows (the llama.cpp Metal MoE
+shape), not another scalar GEMV variant.  Until that exists, the drafter
+should stay unported: it would regress decode.

@@ -23752,7 +23752,12 @@ int ds4_gpu_inkling2_moe_tensor(
             id<MTLBuffer> gmid = ds4_gpu_inkling2_moe_scratch(5, mid_bytes);
             id<MTLBuffer> gmid2 = ds4_gpu_inkling2_moe_scratch(8, mid2_bytes);
             if (!gmid || !gmid2) return 0;
-            const uint32_t gnsg = 8u;
+            static long gnsg_env = -2;
+            if (gnsg_env == -2) {
+                const char *e = getenv("DS4_INK_MOE_GSQ_NSG");
+                gnsg_env = (e && e[0]) ? strtol(e, NULL, 10) : 4;
+            }
+            const uint32_t gnsg = gnsg_env >= 1 && gnsg_env <= 16 ? (uint32_t) gnsg_env : 8u;
 
             static int shared_env = -1;
             if (shared_env < 0) shared_env = getenv("DS4_INK_MOE_SHARED") != NULL;
