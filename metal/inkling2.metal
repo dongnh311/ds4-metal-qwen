@@ -739,16 +739,34 @@ kernel void kernel_inkling2_attn_decode_part3(
     float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
     float a20 = 0.0f, a21 = 0.0f, a22 = 0.0f, a23 = 0.0f;
 
+    /* One key ahead: the K/V stream is the whole cost at long context and the
+     * softmax chain otherwise serializes every load. */
+#define INK_ATTN3_LOAD(K4_, V4_, JJ_) do { \
+    device const char * kp_ = (device const char *) k + ((uint64_t)(JJ_) * args.KV + g) * 128u * (args.kv_f16 ? 2 : 4); \
+    device const char * vp_ = (device const char *) v + ((uint64_t)(JJ_) * args.KV + g) * 128u * (args.kv_f16 ? 2 : 4); \
+    if (args.kv_f16) { \
+        (K4_) = float4(((device const half4 *) kp_)[lane]); \
+        (V4_) = float4(((device const half4 *) vp_)[lane]); \
+    } else { \
+        (K4_) = ((device const float4 *) kp_)[lane]; \
+        (V4_) = ((device const float4 *) vp_)[lane]; \
+    } \
+} while (0)
     int j = begin + (int) warp;
     int jj = args.kv_linear ? (j - args.kv_base) : (j % args.kv_cap);
+    float4 k4 = float4(0.0f), v4 = float4(0.0f), k4n = float4(0.0f), v4n = float4(0.0f);
+    if (j < end) INK_ATTN3_LOAD(k4n, v4n, jj);
     for (; j < end; ) {
-        device const char * kj = (device const char *) k + ((uint64_t) jj * args.KV + g) * 128u * (args.kv_f16 ? 2 : 4);
-        float4 k4;
-        if (args.kv_f16) k4 = float4(((device const half4 *) kj)[lane]);
-        else k4 = ((device const float4 *) kj)[lane];
+        k4 = k4n;
+        v4 = v4n;
+        const int jcur = j;
+        j += (int) nwarps;
+        jj += (int) nwarps;
+        if (!args.kv_linear && jj >= args.kv_cap) jj -= args.kv_cap;
+        if (j < end) INK_ATTN3_LOAD(k4n, v4n, jj);
         /* The relative-bias contribution is linear, so it rides the same
          * warp reduction as the QK dot (score = (q.k)/sqrt(d) + bias.r). */
-        const int dist = pos - j;
+        const int dist = pos - jcur;
         const float b = (dist < args.extent && lane < 16u)
                             ? bias[(uint64_t) dist * args.n_rel + lane]
                             : 0.0f;
@@ -766,10 +784,6 @@ kernel void kernel_inkling2_attn_decode_part3(
         mn = max(m0, d0); e = exp(d0 - mn); sc = exp(m0 - mn);
         m0 = mn;
         l0 = l0 * sc + e;
-        device const char * vj = (device const char *) v + ((uint64_t) jj * args.KV + g) * 128u * (args.kv_f16 ? 2 : 4);
-        float4 v4;
-        if (args.kv_f16) v4 = float4(((device const half4 *) vj)[lane]);
-        else v4 = ((device const float4 *) vj)[lane];
         a00 = a00 * sc + e * v4.x;
         a01 = a01 * sc + e * v4.y;
         a02 = a02 * sc + e * v4.z;
@@ -791,10 +805,8 @@ kernel void kernel_inkling2_attn_decode_part3(
         a22 = a22 * sc + e * v4.z;
         a23 = a23 * sc + e * v4.w;
 
-        j += (int) nwarps;
-        jj += (int) nwarps;
-        if (!args.kv_linear && jj >= args.kv_cap) jj -= args.kv_cap;
     }
+#undef INK_ATTN3_LOAD
 
     if (lane == 0u) {
         pm[0][warp] = m0; pl[0][warp] = l0;
