@@ -834,3 +834,10 @@ Six-row verify with f16 is 83.5 ms with zero argmax mismatches
 forces half at any context and `=0` forces f32.  The reported KV GiB still
 counts f32 (the allocator is conservative), so the half full-visit caches
 use less than the plan prints.
+
+An all-visit f16 variant (sliding-window caches too) was measured as a
+mixed result: 4K 36.25 tok/s and 8K 35.19 against 35.5 and 34.3-34.9
+for full-only, but 29K only 29.1 tok/s with a 189 s prefill against
+32.1 and 164 s.  The small SWA caches stop paying once the full-attention
+stream evicts them, and the half gather costs more than the traffic it
+saves there, so the release keeps f16 for the eight full visits only.
