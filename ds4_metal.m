@@ -23698,7 +23698,7 @@ int ds4_gpu_inkling2_moe_tensor(
             [enc setBuffer:rscores offset:(NSUInteger) T * n_expert * sizeof(float)
                     atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake((n_expert + 3u) / 4u, T, 1)
-                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                 threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
             ds4_gpu_end_compute_encoder(cb, enc);
             INK_MOE_FLUSH("router_scores");
 

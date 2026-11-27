@@ -1707,23 +1707,25 @@ kernel void kernel_inkling2_router_scores(
         ushort ti  [[thread_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort warp [[simdgroup_index_in_threadgroup]]) {
-    /* Two warps per expert (K split in half) so the 2304-wide dot is 36
-     * loads per lane and twice as many SMs are busy. */
-    threadgroup float part[8];
+    /* Eight warps per expert: four quarters of the K half, one warp per half,
+     * so the 2304-wide dot is nine loads per lane and the 1.18 MB router
+     * matrix is spread over far more warps than the old two-per-expert form. */
+    threadgroup float part[32];
     const int tok = (int) tgpig.y;
     if (tok >= args.T) return;
+    const int n = 2304, hs = n / 2, chunk = hs / 4;
     const int khalf = (int) warp & 1;
     const int wrel = (int) warp >> 1;
-    const int e = (int) tgpig.x * 4 + wrel;
+    const int e = (int) tgpig.x * 4 + (wrel >> 2);
+    const int qpart = wrel & 3;
     float acc = 0.0f;
     if (e < args.n_expert) {
-        const int n = 2304;
-        const int hs = n / 2;
+        const int lo = qpart * chunk;
         device const float *wr = router + (uint64_t) e * (uint64_t) n +
                                  (uint64_t) khalf * (uint64_t) hs;
         device const float *xr = x + (uint64_t) tok * (uint64_t) n +
                                  (uint64_t) khalf * (uint64_t) hs;
-        for (int i = (int) lane; i < hs; i += 32) acc += wr[i] * xr[i];
+        for (int i = lo + (int) lane; i < lo + chunk; i += 32) acc += wr[i] * xr[i];
     }
     const float total = simd_sum(acc);
     if (lane == 0u) part[warp] = total;
@@ -1734,7 +1736,8 @@ kernel void kernel_inkling2_router_scores(
         for (int k = 0; k < 4; ++k) {
             const int ee = (int) tgpig.x * 4 + k;
             if (ee >= args.n_expert) continue;
-            const float t = part[2 * k] + part[2 * k + 1];
+            float t = 0.0f;
+            for (int w = 0; w < 8; ++w) t += part[8 * k + w];
             const float p = 1.0f / (1.0f + exp(-t));
             probs_t[ee] = p;
             scores_t[ee] = p + bias[ee];
