@@ -1078,3 +1078,21 @@ mostly empty; the pair GEMV stays.
 Every kernel change except the memory-bound prefill tiles keeps the
 greedy prompt logits bit identical; verify reports 0 argmax mismatches
 (maxdiff 1.1e-5) and the paged payload round-trips exactly.
+
+### Two more limits measured (2026-11-27, late)
+
+The routed-expert prefill GEMM runs at 1.8 TMAC/s against the dense
+projection's 4.8.  That gap is *not* the kernel: an expert only holds
+~123 tokens of reuse in a 2K-token chunk, and the dense GEMM measured
+through the same stages drops to 1.4 TMAC/s at 86 tokens and 2.2 at 172.
+So dispatching the dense kernel once per expert (which would need a
+gather/scatter of the activation rows) cannot beat the grouped kernel at
+that granularity, and the prefill chunk size makes no difference either
+(`DS4_METAL_PREFILL_CHUNK` 2048/4096/8192 all gave 16.5 s at 4K).
+
+The expert GEMV dequantizer has no cheap instruction left either: reading
+a 4-byte codebook entry as a word and converting with one `float4(uchar4)`
+instead of four byte loads is *slower* (moe up 3.78 -> 3.86 ms), the same
+result the byte-to-float exponent trick and the threadgroup codebook gave.
+The remaining gap to the 0.90 ms streaming floor is arithmetic that this
+instruction set cannot express more cheaply.
