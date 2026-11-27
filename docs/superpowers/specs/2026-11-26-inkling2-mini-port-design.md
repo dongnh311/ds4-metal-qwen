@@ -898,18 +898,20 @@ memory bound.  Four changes followed:
 4. Router scores spread over eight warps per expert: 0.61 -> 0.36 ms.
    Pre-attention gives each row a warp instead of a whole thread:
    1.20 -> 0.38 ms.
+5. The messages depth mix gets the same one-pass, warp-reduced form as
+   the multi-buffer decode mix: pre_ctrl 1.42 -> 1.33 ms.
 
 Decode after the five changes (four runs each, alternating):
 
 | context | before | after |
 | --- | ---: | ---: |
-| short (ctx 256) | 39.4-39.5 | **44.94-45.03** |
-| 4K prompt (ctx 8192) | 35.5-36.3 | **40.2-40.7** |
-| 8K prompt (ctx 16384) | 34.3-34.9 | **39.3** |
+| short (ctx 256) | 39.4-39.5 | **44.9-45.0** |
+| 4K prompt (ctx 8192) | 35.5-36.3 | **40.9** |
+| 8K prompt (ctx 16384) | 34.3-34.9 | **39.6** |
 | 29.4K prompt (ctx 32768) | 32.1 | 31.9 |
 | 64.8K prompt (ctx 65536) | 26.0 | 26.5 |
 
-GPU busy per token 22.7 -> 20.1 ms.  Six-row verify 83.7 -> 74.3 ms with
+GPU busy per token 22.7 -> 19.7 ms.  Six-row verify 83.7 -> 74.3 ms with
 0 argmax mismatches, and the prompt logits of the first four changes are
 bit identical to the one-row kernels.  Prefill is unchanged (28-30 s at
 4K, thermal spread).
@@ -921,9 +923,22 @@ decode figures (31.9 vs 32.1, 26.5 vs 26.0) sit inside that drift; only
 the short and 4K/8K tiers were measured with alternating cool runs.
 
 Rejected on the way: staging the IQ3_S/IQ2_S/IQ4_NL codebooks in
-threadgroup memory (slower than the constant tables and it mis-read the
-8-byte grid entries), the byte-to-float exponent trick (neutral), and an
-8-value lane map (more loop overhead than the 16-value one).
+threadgroup memory (slower: every threadgroup re-copies the table, which
+is 16% of a dispatch's weight bytes for the 2 KB grids, and a divergent
+shared lookup is not cheaper than a constant one), the byte-to-float
+exponent trick (neutral), and an 8-value lane map (more loop overhead
+than the 16-value one).
+
+The routed-expert GEMV is now within 60-70% of the ALU issue rate at
+roughly 3-4 instructions per weight (load code, convert, sign, fma).  The
+remaining gap to the 0.90 ms streaming floor is arithmetic, not memory,
+and it cannot be closed with the scalar dequantizer: Metal exposes no
+dp4a/int8 dot, and a simdgroup-matrix tile would still pay the same
+dequant ALU while adding a shared-memory round trip (the padded 8-row
+tile already measured 2x slower at T=1).  The whole token now streams
+2.7 GB at ~120 GB/s against a ~240 GB/s ceiling, so decode is ALU bound
+end to end, which is why the last two changes moved GPU time but barely
+moved wall clock.
 
 ### DSpark projection with the faster verify (2026-11-27)
 
