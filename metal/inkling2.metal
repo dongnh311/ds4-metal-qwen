@@ -1189,51 +1189,48 @@ kernel void kernel_inkling2_mix(
         device       float * out    [[buffer(3)]],
         uint tgpig  [[threadgroup_position_in_grid]],
         ushort ti   [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort warp [[simdgroup_index_in_threadgroup]],
         ushort ntg  [[threads_per_threadgroup]]) {
-    threadgroup float red[256];
+    /* One pass for both the state RMS and its query dot (they read the same
+     * row), reduced with warp shuffles; the old form walked each state twice
+     * and put a barrier between every tree step. */
+    threadgroup float red_ss[8][32];
+    threadgroup float red_dot[8][32];
     threadgroup float norm_scale[8];
-    threadgroup float scores[8];
     threadgroup float weights[8];
 
     const int t  = (int) (tgpig / (uint) args.nq);
     const int qi = (int) (tgpig % (uint) args.nq);
     const int E  = args.E;
-    const int ns = args.n_states;
+    const int ns = min(args.n_states, 8);
+    const int nwarp = ntg / 32u;
 
-    // RMS scale of each state at this token.
-    for (int s = 0; s < ns; ++s) {
-        float ss = 0.0f;
-        device const float * row = states + ((uint64_t) s * args.T + t) * E;
-        for (int e = ti; e < E; e += ntg) ss += row[e] * row[e];
-        red[ti] = ss;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int stride = ntg / 2; stride > 0; stride >>= 1) {
-            if (ti < stride) red[ti] += red[ti + stride];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ss[8], dt[8];
+    for (int s = 0; s < ns; ++s) { ss[s] = 0.0f; dt[s] = 0.0f; }
+    device const float *qv = query + (uint64_t) qi * E;
+    for (int e = ti; e < E; e += ntg) {
+        const float q = qv[e];
+        for (int s = 0; s < ns; ++s) {
+            const float r = states[((uint64_t) s * args.T + t) * E + e];
+            ss[s] += r * r;
+            dt[s] += r * q;
         }
-        if (ti == 0) norm_scale[s] = rsqrt(red[0] / (float) E + args.eps);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    // Query scores against the normalized states.
-    device const float * qv = query + (uint64_t) qi * E;
     for (int s = 0; s < ns; ++s) {
-        float dot = 0.0f;
-        device const float * row = states + ((uint64_t) s * args.T + t) * E;
-        for (int e = ti; e < E; e += ntg) dot += row[e] * norm_scale[s] * qv[e];
-        red[ti] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int stride = ntg / 2; stride > 0; stride >>= 1) {
-            if (ti < stride) red[ti] += red[ti + stride];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (ti == 0) scores[s] = red[0] * args.score_scale;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float a = simd_sum(ss[s]), b = simd_sum(dt[s]);
+        if (lane == 0) { red_ss[s][warp] = a; red_dot[s][warp] = b; }
     }
-
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ti == 0) {
-        float mx = -1e30f;
-        for (int s = 0; s < ns; ++s) mx = max(mx, scores[s]);
+        float scores[8], mx = -1e30f;
+        for (int s = 0; s < ns; ++s) {
+            float a = 0.0f, b = 0.0f;
+            for (int w = 0; w < nwarp; ++w) { a += red_ss[s][w]; b += red_dot[s][w]; }
+            norm_scale[s] = rsqrt(a / (float) E + args.eps);
+            scores[s] = b * norm_scale[s] * args.score_scale;
+            mx = max(mx, scores[s]);
+        }
         float sum = 0.0f;
         for (int s = 0; s < ns; ++s) {
             weights[s] = exp(scores[s] - mx);
@@ -1243,7 +1240,7 @@ kernel void kernel_inkling2_mix(
         for (int s = 0; s < ns; ++s) weights[s] *= inv;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device float * dst = out + ((uint64_t) qi * args.T + t) * E;
+    device float *dst = out + ((uint64_t) qi * args.T + t) * E;
     for (int e = ti; e < E; e += ntg) {
         float acc = 0.0f;
         for (int s = 0; s < ns; ++s) {
