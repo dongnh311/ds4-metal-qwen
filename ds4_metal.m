@@ -23788,12 +23788,10 @@ int ds4_gpu_inkling2_moe_tensor(
             static int gemm_env = -1;
             if (gemm_env < 0) gemm_env = getenv("DS4_INK_MOE_GEMM") == NULL ||
                                             getenv("DS4_INK_MOE_GEMM")[0] != '0';
-            static long gemm_min_env = -2;
-            if (gemm_min_env == -2) {
-                const char *e = getenv("DS4_INK_MOE_GEMM_MIN");
-                gemm_min_env = (e && e[0]) ? strtol(e, NULL, 10) : 9;
-            }
-            const int use_gemm = gemm_env && (long) T >= gemm_min_env;
+            /* Small batches keep the pair GEMV: with six tokens the expert
+             * union is ~41 of 48 pairs, so the grouped GEMM has nothing to
+             * deduplicate and its 8-token MMA tile is mostly empty. */
+            const int use_gemm = gemm_env && T > 8;
             /* 128-row tiles stage the weight tile once for four times the rows
              * of the original 32-row form; DS4_INK_MOE_ROWS=32 recovers it. */
             static long g_rows_env = -2;

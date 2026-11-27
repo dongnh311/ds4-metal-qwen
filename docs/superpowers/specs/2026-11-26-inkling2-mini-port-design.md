@@ -1067,11 +1067,11 @@ mostly empty; the pair GEMV stays.
 | decode, 4K prompt | 41.1 (35.5) |
 | decode, 8K prompt | 39.2-39.6 (34.3) |
 | decode, 29.4K prompt | 34.8-36.0 (31.9) |
-| decode, 64.8K prompt | 27.6 (26.0) |
+| decode, 64.8K prompt | 28.1 (26.0) |
 | prefill, 4K | 17.3 s (28.2) |
 | prefill, 8K | 37.2 s (58.0) |
 | prefill, 29.4K | 110 s (164-187) |
-| prefill, 64.8K | 373 s (493) |
+| prefill, 64.8K | 361-373 s (493) |
 | six-row verify | 74.2 ms (83.7) |
 | payload roundtrip | 0 maxdiff |
 
