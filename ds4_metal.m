@@ -23788,7 +23788,12 @@ int ds4_gpu_inkling2_moe_tensor(
             static int gemm_env = -1;
             if (gemm_env < 0) gemm_env = getenv("DS4_INK_MOE_GEMM") == NULL ||
                                             getenv("DS4_INK_MOE_GEMM")[0] != '0';
-            const int use_gemm = gemm_env && T > 8;
+            static long gemm_min_env = -2;
+            if (gemm_min_env == -2) {
+                const char *e = getenv("DS4_INK_MOE_GEMM_MIN");
+                gemm_min_env = (e && e[0]) ? strtol(e, NULL, 10) : 9;
+            }
+            const int use_gemm = gemm_env && (long) T >= gemm_min_env;
             const uint32_t gtoks = T <= 8 ? 8u : 32u;
             static long g_rows_env = -2;
             if (g_rows_env == -2) {

@@ -763,10 +763,7 @@ kernel void kernel_inkling2_attn_decode_part3(
         d2 = d2 * tau - sk2;
 
         float mn = 0.0f, e = 0.0f, sc = 0.0f;
-        if (lane == 0u) { mn = max(m0, d0); e = exp(d0 - mn); sc = exp(m0 - mn); }
-        mn = simd_shuffle(mn, 0u);
-        e = simd_shuffle(e, 0u);
-        sc = simd_shuffle(sc, 0u);
+        mn = max(m0, d0); e = exp(d0 - mn); sc = exp(m0 - mn);
         m0 = mn;
         l0 = l0 * sc + e;
         device const char * vj = (device const char *) v + ((uint64_t) jj * args.KV + g) * 128u * (args.kv_f16 ? 2 : 4);
@@ -778,10 +775,7 @@ kernel void kernel_inkling2_attn_decode_part3(
         a02 = a02 * sc + e * v4.z;
         a03 = a03 * sc + e * v4.w;
 
-        if (lane == 0u) { mn = max(m1, d1); e = exp(d1 - mn); sc = exp(m1 - mn); }
-        mn = simd_shuffle(mn, 0u);
-        e = simd_shuffle(e, 0u);
-        sc = simd_shuffle(sc, 0u);
+        mn = max(m1, d1); e = exp(d1 - mn); sc = exp(m1 - mn);
         m1 = mn;
         l1 = l1 * sc + e;
         a10 = a10 * sc + e * v4.x;
@@ -789,10 +783,7 @@ kernel void kernel_inkling2_attn_decode_part3(
         a12 = a12 * sc + e * v4.z;
         a13 = a13 * sc + e * v4.w;
 
-        if (lane == 0u) { mn = max(m2, d2); e = exp(d2 - mn); sc = exp(m2 - mn); }
-        mn = simd_shuffle(mn, 0u);
-        e = simd_shuffle(e, 0u);
-        sc = simd_shuffle(sc, 0u);
+        mn = max(m2, d2); e = exp(d2 - mn); sc = exp(m2 - mn);
         m2 = mn;
         l2 = l2 * sc + e;
         a20 = a20 * sc + e * v4.x;
@@ -930,10 +921,7 @@ kernel void kernel_inkling2_attn_prefill3(
         d2 = simd_sum(d2 * inv_sqrt + b * rv2) * tau - sk2;
 
         float mn = 0.0f, e = 0.0f, sc = 0.0f;
-        if (lane == 0u) { mn = max(m0, d0); e = exp(d0 - mn); sc = exp(m0 - mn); }
-        mn = simd_shuffle(mn, 0u);
-        e = simd_shuffle(e, 0u);
-        sc = simd_shuffle(sc, 0u);
+        mn = max(m0, d0); e = exp(d0 - mn); sc = exp(m0 - mn);
         m0 = mn;
         l0 = l0 * sc + e;
         device const char * vj = (device const char *) v + ((uint64_t) jj * args.KV + g) * 128u * (args.kv_f16 ? 2 : 4);
@@ -945,10 +933,7 @@ kernel void kernel_inkling2_attn_prefill3(
         a02 = a02 * sc + e * v4.z;
         a03 = a03 * sc + e * v4.w;
 
-        if (lane == 0u) { mn = max(m1, d1); e = exp(d1 - mn); sc = exp(m1 - mn); }
-        mn = simd_shuffle(mn, 0u);
-        e = simd_shuffle(e, 0u);
-        sc = simd_shuffle(sc, 0u);
+        mn = max(m1, d1); e = exp(d1 - mn); sc = exp(m1 - mn);
         m1 = mn;
         l1 = l1 * sc + e;
         a10 = a10 * sc + e * v4.x;
@@ -956,10 +941,7 @@ kernel void kernel_inkling2_attn_prefill3(
         a12 = a12 * sc + e * v4.z;
         a13 = a13 * sc + e * v4.w;
 
-        if (lane == 0u) { mn = max(m2, d2); e = exp(d2 - mn); sc = exp(m2 - mn); }
-        mn = simd_shuffle(mn, 0u);
-        e = simd_shuffle(e, 0u);
-        sc = simd_shuffle(sc, 0u);
+        mn = max(m2, d2); e = exp(d2 - mn); sc = exp(m2 - mn);
         m2 = mn;
         l2 = l2 * sc + e;
         a20 = a20 * sc + e * v4.x;
