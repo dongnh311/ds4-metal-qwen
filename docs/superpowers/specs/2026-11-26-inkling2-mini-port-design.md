@@ -756,3 +756,25 @@ tiles and measured 131 ms against 85 ms for the scalar path.
   the weights once per *unique expert*, which the scalar pair path
   already approximates and the tensor tiles cannot exploit at 1.3 rows
   per expert.
+
+### GSQ IQ3_S context range (2026-11-27)
+
+One 29,445-token prompt at ctx 32768 (no other GPU load):
+
+| metric | value |
+| --- | --- |
+| prefill | 216.4 s (~136 tok/s) |
+| decode, 33 greedy tokens | 25.14 tok/s (39.75 ms/token) |
+| KV | 2.32 GiB raw, 13.85 GiB planned |
+
+Short-context decode is 39.6 tok/s and 4K is 35.6.  The 29K decode sits
+0.7 tok/s under the IQ4_NL pack (25.8) and 2.6 under llama.cpp (27.7),
+the same long-context K/V-traffic gap the IQ4 section records, now on
+the GSQ expert types.  The expert GEMM cut this prompt's prefill from
+the IQ4 pack's 265 s at 27.6K to 216 s at 29.4K.
+
+The remaining decode budget is the scalar expert GEMV (one row per
+simdgroup, ~4.7 TFLOP/s on the up pass).  The repo's own summary applies:
+reaching >40 tok/s needs a ~2x MoE kernel (tensor-core or int8 expert
+dot), not another launch fusion; MTP/DSpark stays a loss until that
+kernel also makes a six-row verify cheap.
