@@ -23794,13 +23794,16 @@ int ds4_gpu_inkling2_moe_tensor(
                 gemm_min_env = (e && e[0]) ? strtol(e, NULL, 10) : 9;
             }
             const int use_gemm = gemm_env && (long) T >= gemm_min_env;
-            const uint32_t gtoks = T <= 8 ? 8u : 32u;
+            /* 128-row tiles stage the weight tile once for four times the rows
+             * of the original 32-row form; DS4_INK_MOE_ROWS=32 recovers it. */
             static long g_rows_env = -2;
             if (g_rows_env == -2) {
                 const char *e = getenv("DS4_INK_MOE_ROWS");
-                g_rows_env = (e && e[0]) ? strtol(e, NULL, 10) : 64;
+                g_rows_env = (e && e[0]) ? strtol(e, NULL, 10) : 128;
             }
-            const uint32_t g_rows = g_rows_env == 32 ? 32u : 128u;
+            const uint32_t gtoks = T <= 8 ? 8u : 32u;
+            const uint32_t g_rows = gtoks == 8u ? 128u
+                                  : g_rows_env == 32 ? 32u : 128u;
             const uint32_t gmax_tiles = (uint32_t)((T * n_used + (uint64_t)gtoks - 1u) / gtoks) + n_expert;
             id<MTLComputePipelineState> up_gsq_pipe = gsq_pipe;
             ds4_gpu_inkling2_moe_gsq_args uargs = {
