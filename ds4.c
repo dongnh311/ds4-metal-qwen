@@ -3344,6 +3344,7 @@ typedef enum {
     DS4_SUPPORT_NONE = 0,
     DS4_SUPPORT_MTP_LEGACY,
     DS4_SUPPORT_DSPARK,
+    DS4_SUPPORT_INKLING_DFLASH,
 } ds4_support_kind;
 
 static bool model_get_u32_any(const ds4_model *m, const char *const *keys,
@@ -3635,9 +3636,10 @@ static ds4_tensor *model_find_tensor(const ds4_model *m, const char *name) {
 
 static const char *support_kind_name(ds4_support_kind kind) {
     switch (kind) {
-    case DS4_SUPPORT_MTP_LEGACY: return "legacy MTP";
-    case DS4_SUPPORT_DSPARK:     return "DSpark";
-    case DS4_SUPPORT_NONE:       return "none";
+    case DS4_SUPPORT_MTP_LEGACY:      return "legacy MTP";
+    case DS4_SUPPORT_DSPARK:          return "DSpark";
+    case DS4_SUPPORT_INKLING_DFLASH:  return "Inkling DSpark (dflash)";
+    case DS4_SUPPORT_NONE:            return "none";
     }
     return "unknown";
 }
@@ -3653,6 +3655,22 @@ static ds4_support_kind support_model_detect(
     ds4_dspark_summary s = model_dspark_summary(m);
     if (summary_out) *summary_out = s;
     if (stages_out) *stages_out = s.stages;
+
+    /* Inkling 2 Mini ships a dflash drafter (dense blocks + markov head)
+     * rather than the DeepSeek DSpark stage layout. */
+    if (model_find_tensor(m, "markov_w1.weight") &&
+        model_find_tensor(m, "mask_embd.weight") &&
+        model_find_tensor(m, "blk.0.ctx_mix.weight")) {
+        uint32_t nb = 0;
+        char name[96];
+        while (nb < 16) {
+            snprintf(name, sizeof(name), "blk.%u.attn_norm.weight", nb);
+            if (!model_find_tensor(m, name)) break;
+            nb++;
+        }
+        if (stages_out) *stages_out = nb;
+        return DS4_SUPPORT_INKLING_DFLASH;
+    }
 
     if (s.stages >= 3 &&
         s.has_main_proj &&
@@ -5191,6 +5209,45 @@ typedef struct {
     bool has_target_layers;
     ds4_dspark_stage_weights stage[DS4_DSPARK_MAX_STAGES];
 } ds4_dspark_weights;
+
+/* Inkling 2 Mini dflash drafter: three dense decoder blocks plus the
+ * Markov head.  The token embedding and LM head are borrowed from the
+ * target model, as are the four target hidden taps. */
+typedef struct {
+    ds4_tensor *attn_norm;
+    ds4_tensor *attn_q;
+    ds4_tensor *attn_k;
+    ds4_tensor *attn_v;
+    ds4_tensor *attn_output;
+    ds4_tensor *attn_q_norm;
+    ds4_tensor *attn_k_norm;
+    ds4_tensor *attn_k_ctx_norm;
+    ds4_tensor *attn_k_ctx;
+    ds4_tensor *attn_v_ctx;
+    ds4_tensor *ctx_mix;
+    ds4_tensor *ctx_norm;
+    ds4_tensor *ffn_norm;
+    ds4_tensor *ffn_gate;
+    ds4_tensor *ffn_up;
+    ds4_tensor *ffn_down;
+} ds4_inkling_dflash_block;
+
+typedef struct {
+    uint32_t n_blocks;
+    ds4_inkling_dflash_block block[4];
+    ds4_tensor *output_norm;
+    ds4_tensor *token_embd_norm;
+    ds4_tensor *mask_embd;
+    ds4_tensor *markov_w1;
+    ds4_tensor *markov_w2;
+    ds4_tensor *markov_w2_bias;
+    ds4_tensor *joint_proj;
+    ds4_tensor *joint_proj_bias;
+    ds4_tensor *markov_ctx_mix;
+    ds4_tensor *markov_ctx_norm;
+    uint32_t present_tensors;
+    uint32_t missing_tensors;
+} ds4_inkling_dflash_weights;
 
 /* =========================================================================
  * Fixed Weight Binding and Model Validation.
@@ -10220,6 +10277,65 @@ static void dspark_weights_bind_optional(
     }
 
     dspark_weights_validate_layout(dw);
+}
+
+static ds4_tensor *inkling_dflash_bind(
+        ds4_inkling_dflash_weights *w,
+        const ds4_model            *m,
+        int32_t                     stage,
+        const char                 *suffix,
+        bool                        required) {
+    char name[128];
+    if (stage < 0) {
+        snprintf(name, sizeof(name), "%s", suffix);
+    } else {
+        snprintf(name, sizeof(name), "blk.%d.%s", stage, suffix);
+    }
+    ds4_tensor *t = model_find_tensor(m, name);
+    if (t) {
+        w->present_tensors++;
+    } else if (required) {
+        w->missing_tensors++;
+    }
+    return t;
+}
+
+static void inkling_dflash_weights_bind(ds4_inkling_dflash_weights *w,
+                                        const ds4_model *m,
+                                        uint32_t n_blocks) {
+    memset(w, 0, sizeof(*w));
+    if (!w || !m) return;
+    if (n_blocks > 4) n_blocks = 4;
+    w->n_blocks = n_blocks;
+    for (uint32_t i = 0; i < n_blocks; i++) {
+        ds4_inkling_dflash_block *b = &w->block[i];
+        b->attn_norm      = inkling_dflash_bind(w, m, (int32_t) i, "attn_norm.weight", true);
+        b->attn_q         = inkling_dflash_bind(w, m, (int32_t) i, "attn_q.weight", true);
+        b->attn_k         = inkling_dflash_bind(w, m, (int32_t) i, "attn_k.weight", true);
+        b->attn_v         = inkling_dflash_bind(w, m, (int32_t) i, "attn_v.weight", true);
+        b->attn_output    = inkling_dflash_bind(w, m, (int32_t) i, "attn_output.weight", true);
+        b->attn_q_norm    = inkling_dflash_bind(w, m, (int32_t) i, "attn_q_norm.weight", true);
+        b->attn_k_norm    = inkling_dflash_bind(w, m, (int32_t) i, "attn_k_norm.weight", true);
+        b->attn_k_ctx_norm = inkling_dflash_bind(w, m, (int32_t) i, "attn_k_ctx_norm.weight", true);
+        b->attn_k_ctx     = inkling_dflash_bind(w, m, (int32_t) i, "attn_k_ctx.weight", true);
+        b->attn_v_ctx     = inkling_dflash_bind(w, m, (int32_t) i, "attn_v_ctx.weight", true);
+        b->ctx_mix        = inkling_dflash_bind(w, m, (int32_t) i, "ctx_mix.weight", true);
+        b->ctx_norm       = inkling_dflash_bind(w, m, (int32_t) i, "ctx_norm.weight", true);
+        b->ffn_norm       = inkling_dflash_bind(w, m, (int32_t) i, "ffn_norm.weight", true);
+        b->ffn_gate       = inkling_dflash_bind(w, m, (int32_t) i, "ffn_gate.weight", true);
+        b->ffn_up         = inkling_dflash_bind(w, m, (int32_t) i, "ffn_up.weight", true);
+        b->ffn_down       = inkling_dflash_bind(w, m, (int32_t) i, "ffn_down.weight", true);
+    }
+    w->output_norm     = inkling_dflash_bind(w, m, -1, "output_norm.weight", true);
+    w->token_embd_norm = inkling_dflash_bind(w, m, -1, "token_embd_norm.weight", true);
+    w->mask_embd       = inkling_dflash_bind(w, m, -1, "mask_embd.weight", true);
+    w->markov_w1       = inkling_dflash_bind(w, m, -1, "markov_w1.weight", true);
+    w->markov_w2       = inkling_dflash_bind(w, m, -1, "markov_w2.weight", true);
+    w->markov_w2_bias  = inkling_dflash_bind(w, m, -1, "markov_w2.bias", true);
+    w->joint_proj      = inkling_dflash_bind(w, m, -1, "joint_proj.weight", true);
+    w->joint_proj_bias = inkling_dflash_bind(w, m, -1, "joint_proj.bias", true);
+    w->markov_ctx_mix  = inkling_dflash_bind(w, m, -1, "markov_ctx_mix.weight", true);
+    w->markov_ctx_norm = inkling_dflash_bind(w, m, -1, "markov_ctx_norm.weight", true);
 }
 
 static void weights_free(ds4_weights *w) {
@@ -44727,6 +44843,7 @@ struct ds4_engine {
     ds4_weights weights;
     ds4_mtp_weights mtp_weights;
     ds4_dspark_weights dspark_weights;
+    ds4_inkling_dflash_weights inkling_dflash_weights;
 #ifndef DS4_NO_GPU
     ds4_glm53_vision_weights vision_weights;
     ds4_deepseek4_vision_weights deepseek4_vision_weights;
@@ -75180,8 +75297,6 @@ static int ds4_engine_open_internal(ds4_engine **out,
             (gpu_cfg && gpu_cfg->n_gpus > 1) ? "--gpu placement" :
             opt->distributed.role != DS4_DISTRIBUTED_NONE ? "distributed inference" :
             load_slice ? "a layer slice" :
-            opt->dspark ? "--dspark" :
-            (opt->mtp_path && opt->mtp_path[0]) ? "--mtp-model" :
             (opt->vision_path && opt->vision_path[0]) ? "--vision-model" :
             e->power_percent != 100 ? "--power" : NULL;
         if (bad) {
@@ -75712,6 +75827,9 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 dspark_weights_bind_optional(&e->dspark_weights,
                                              &e->mtp_model,
                                              &dspark);
+            } else if (e->support_kind == DS4_SUPPORT_INKLING_DFLASH) {
+                inkling_dflash_weights_bind(&e->inkling_dflash_weights,
+                                            &e->mtp_model, e->support_stages);
             }
         }
         *out = e;
@@ -75853,6 +75971,17 @@ static int ds4_engine_open_internal(ds4_engine **out,
                         "output may differ from one-token decode due "
                         "to batched floating-point operation order\n");
             }
+        } else if (e->support_kind == DS4_SUPPORT_INKLING_DFLASH) {
+            inkling_dflash_weights_bind(&e->inkling_dflash_weights,
+                                        &e->mtp_model, e->support_stages);
+            fprintf(stderr,
+                    "ds4: Inkling DSpark drafter loaded: %s "
+                    "(blocks=%u tensors=%u missing=%u); "
+                    "speculative runtime not enabled yet\n",
+                    opt->mtp_path,
+                    e->inkling_dflash_weights.n_blocks,
+                    e->inkling_dflash_weights.present_tensors,
+                    e->inkling_dflash_weights.missing_tensors);
         } else {
             fprintf(stderr,
                     "ds4: unsupported --mtp-model support model %s (detected=%s); "
