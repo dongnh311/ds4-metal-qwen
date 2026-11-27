@@ -960,3 +960,29 @@ target hidden states, a Markov head over the previous token, joint
 projection, mask embeddings) is a separate model graph in ds4 and is not
 implemented yet.  The marginal verify cost is still one extra token's
 expert traffic per row, which is what caps the gain.
+
+### What bounds decode now (2026-11-27, after the kernel work)
+
+Per token the graph records ~950 dispatches into one command buffer and
+the GPU busy time is 19.7 ms; the measured wall clock is 22.2 ms.  The
+missing ~2.3 ms is host encoding, and it cannot be hidden by splitting the
+token into more command buffers: committing after the prelude and after
+each loop pass (four buffers per token) measured 43.0 tok/s against 45.0
+for the single buffer, so a commit costs ~0.7 ms of GPU-side drain here.
+That makes 45 tok/s the point where this graph shape stops paying for
+kernel-level work: the GPU side is ALU bound in the dequantizer (see the
+previous section) and the host side is dispatch bound.
+
+The two levers left are structural, not incremental:
+
+* Fuse the ~20 small dispatches each visit records (norms, copies, gate
+  multiply, control gate/apply, residual adds) into a handful of kernels.
+  That is a graph refactor with real correctness risk around buffer
+  aliasing.
+* Port the DSpark drafter (see the projection above), which trades one
+  target pass per token for one per 2.4 tokens at k=2 drafts.
+
+Negative results kept for the record: the IQ4_NL codebook in threadgroup
+memory is slower than the constant table (every group re-copies it, and
+a divergent shared load is not cheaper), and the token split across four
+command buffers is slower for the reason above.
