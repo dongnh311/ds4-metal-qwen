@@ -909,7 +909,7 @@ Decode after the five changes (four runs each, alternating):
 | 4K prompt (ctx 8192) | 35.5-36.3 | **40.9** |
 | 8K prompt (ctx 16384) | 34.3-34.9 | **39.6** |
 | 29.4K prompt (ctx 32768) | 32.1 | 31.9 |
-| 64.8K prompt (ctx 65536) | 26.0 | 26.5 |
+| 64.8K prompt (ctx 65536) | 26.0 | 26.5-27.6 |
 
 GPU busy per token 22.7 -> 19.7 ms.  Six-row verify 83.7 -> 74.3 ms with
 0 argmax mismatches, and the prompt logits of the first four changes are
@@ -1009,6 +1009,7 @@ timing showed the work was not where the model shape suggests:
 | 4K prompt | 28.2 s | **17.3 s** |
 | 8K prompt | 58.0 s | **37.2 s** |
 | 29.4K prompt | 164-187 s | **112 s** |
+| 64.8K prompt | 492.8 s | **372 s** |
 
 Decode is untouched by both (it stays on the GEMV paths) and the prompt
 logits are bit identical.  The remaining prefill time is the expert GEMM
