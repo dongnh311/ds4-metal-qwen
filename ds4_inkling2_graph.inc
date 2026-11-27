@@ -277,6 +277,9 @@ static int ink_gpu_mm(const ds4_model *m, ds4_gpu_tensor *out,
         rc = ds4_gpu_qwen4_multi_gemv_tensor(x, T, (uint32_t)in_dim, 1,
                                              outs, m->map, m->size,
                                              offs, types, rows);
+    } else if (w->type == DS4_TENSOR_Q4_K) {
+        rc = ds4_gpu_matmul_quant_tensor(out, m->map, m->size, w->abs_offset,
+                                         w->type, in_dim, out_dim, x, T);
     } else {
         rc = ds4_gpu_qwen4_dense_mm_tensor(out, x, m->map, m->size,
                                            w->abs_offset, w->type, T,
@@ -1092,7 +1095,8 @@ static int inkling2_gpu_forward_from(const ds4_model *m, const ds4_weights *w,
     /* Balance the chunks so the last one is never a tiny tail: the dense
      * matmul path rounds differently for very small token counts, and a
      * one-token tail would move every logit a little. */
-    if ((uint32_t)T > chunk) {
+    const int fixed_chunk = getenv("DS4_INK_PREFILL_FIXED") != NULL;
+    if (!fixed_chunk && (uint32_t)T > chunk) {
         /* The dense matmul path changes shape below ~16 tokens; keep the
          * balanced tail at 32+ so chunking does not perturb the logits. */
         if (chunk < 64) chunk = 64;

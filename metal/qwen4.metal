@@ -3477,6 +3477,65 @@ kernel void kernel_inkling2_moe_gsq_grouped(
     }
 }
 
+#define INK_MOE_PLAN_TILES 512
+
+kernel void kernel_inkling2_moe_group_zero(device int *plan [[buffer(0)]],
+                                           uint gid [[thread_position_in_grid]]) {
+    if (gid == 0u) {
+        for (int i = 0; i < 128; ++i) plan[i] = 0;
+        for (int i = 0; i < 128; ++i) plan[256 + i] = 0;
+        plan[384] = 0;
+    }
+}
+
+kernel void kernel_inkling2_moe_group_count(device const int *ids [[buffer(0)]],
+                                            device int *plan [[buffer(1)]],
+                                            constant uint &n_pairs [[buffer(2)]],
+                                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= n_pairs) return;
+    const int e = ids[gid];
+    if (e >= 0 && e < 128) {
+        atomic_fetch_add_explicit((device atomic_uint *)(plan + e), 1u,
+                                  memory_order_relaxed);
+    }
+}
+
+kernel void kernel_inkling2_moe_group_plan(device int *plan [[buffer(0)]],
+                                           constant int &toks [[buffer(1)]],
+                                           uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u) return;
+    int off = 0, tile = 0;
+    const int ntoks = toks > 0 ? toks : 1;
+    for (int e = 0; e < 128; ++e) {
+        const int n = plan[e];
+        plan[128 + e] = off;
+        off += n;
+        const int nt = (n + ntoks - 1) / ntoks;
+        for (int k = 0; k < nt; ++k) {
+            device int *slot = plan + INK_MOE_PLAN_TILES + 4 * tile;
+            slot[0] = e;
+            slot[1] = plan[128 + e] + k * ntoks;
+            slot[2] = min(ntoks, n - k * ntoks);
+            slot[3] = 0;
+            tile++;
+        }
+    }
+    plan[384] = tile;
+}
+
+kernel void kernel_inkling2_moe_group_scatter(device const int *ids [[buffer(0)]],
+                                              device int *plan [[buffer(1)]],
+                                              device int *sorted [[buffer(2)]],
+                                              constant uint &n_pairs [[buffer(3)]],
+                                              uint gid [[thread_position_in_grid]]) {
+    if (gid >= n_pairs) return;
+    const int e = ids[gid];
+    if (e < 0 || e >= 128) return;
+    const uint pos = atomic_fetch_add_explicit((device atomic_uint *)(plan + 256 + e), 1u,
+                                               memory_order_relaxed);
+    sorted[plan[128 + e] + (int) pos] = (int) gid;
+}
+
 #define QWEN4_GSQ_MV_SIG constant ds4_metal_args_qwen4_gemv &, device const float *, device const char *, \
     device const char *, device const char *, device const char *, device float *, device float *, \
     device float *, device float *, uint3, ushort, ushort
@@ -3488,6 +3547,8 @@ template [[host_name("kernel_qwen4_gsq_mv_r5")]] kernel void kernel_qwen4_gsq_mv
 template [[host_name("kernel_qwen4_gsq_mv_r6")]] kernel void kernel_qwen4_gsq_mv<6>(QWEN4_GSQ_MV_SIG);
 template [[host_name("kernel_qwen4_gsq_mv_r7")]] kernel void kernel_qwen4_gsq_mv<7>(QWEN4_GSQ_MV_SIG);
 template [[host_name("kernel_qwen4_gsq_mv_r8")]] kernel void kernel_qwen4_gsq_mv<8>(QWEN4_GSQ_MV_SIG);
+
+
 
 /* The 16 codes of chunk c (half h of 32-value block b) as floats, and the chunk's scale: the chunk's
  * dot product is scale * sum(code * x), minus mn * sum(x) for Q5_K.  IQ4_XS reads its values and
@@ -6033,6 +6094,133 @@ static inline void qwen4_dm_stage8(device const char *row, uint k0, uint k_end, 
         qwen4_mm_stage8<float>(row, k0 / 32, (k0 % 32) / 8, type, dst, k_end, false);
     }
 }
+
+/* ---------------------------------------------------------------------------
+ * Grouped routed-expert GEMM for prefill and verification batches.
+ *
+ * The scalar pair GEMV reads an expert's weights once per (token, expert)
+ * pair.  For T>1 we instead bucket the pairs by expert (four small grouping
+ * dispatches), then run 32-row x TOKS-token tiles: the weight tile is staged
+ * once and multiplied with every token that routed to that expert.  TOKS is
+ * 8 for a verification batch and 32 for prefill. */
+
+struct ds4_metal_args_inkling2_moe_gemm {
+    int32_t  in_dim;
+    int32_t  out_rows;
+    int32_t  n_used;
+    int32_t  per_pair;
+    int32_t  weight_type;
+    int32_t  pad0;
+    uint64_t row_bytes;
+    uint64_t expert_stride;
+};
+
+/* plan layout (int32): counts[128] | offsets[128] | cursor[128] | pad[127] |
+ * total_tiles | pad[127] | tilemap[4 * max_tiles].  The tilemap entry is
+ * { expert, first_sorted_index, token_count, 0 }. */
+/* Same staging, half precision: the tensor tiles run at the half rate. */
+static inline void qwen4_dm_stage8_half(device const char *row, uint k0, uint k_end,
+                                        uint type, threadgroup half *dst) {
+    float t[8];
+    if (k0 + 8u <= k_end) {
+        qwen4_gsq_deq8(row, k0 / 32u, (k0 % 32u) / 8u, type, t);
+    } else {
+        for (uint i = 0; i < 8; i++) t[i] = 0.0f;
+        if (k0 < k_end) {
+            float v[8];
+            qwen4_gsq_deq8(row, k0 / 32u, (k0 % 32u) / 8u, type, v);
+            for (uint i = 0; i < k_end - k0; i++) t[i] = v[i];
+        }
+    }
+    for (uint i = 0; i < 8; i++) dst[i] = (half) t[i];
+}
+
+template <uint TOKS>
+kernel void kernel_inkling2_moe_gemm(
+        constant ds4_metal_args_inkling2_moe_gemm & args,
+        device const char  *w,       /* [n_expert][out_rows] rows */
+        device const float *x,       /* [pairs or tokens][in_dim] */
+        device const int   *plan,
+        device const int   *sorted,
+        device       float *dst,     /* [n_pairs][out_rows] */
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const int total = plan[384];
+    if ((int) tgpig.y >= total) return;
+    const uint row0 = tgpig.x * QWEN4_MM_ROWS;
+    if (row0 >= (uint) args.out_rows) return;
+    device const int *tile = plan + INK_MOE_PLAN_TILES + 4 * (int) tgpig.y;
+    const int e = tile[0], first = tile[1], count = tile[2];
+    if (count <= 0) return;
+    const uint ntile = (uint) min((int) TOKS, count);
+
+    threadgroup half As[QWEN4_MM_ROWS * QWEN4_DM_K];
+    threadgroup half Bs[QWEN4_DM_K * TOKS];
+    threadgroup float Cs[4][TOKS / 8][64];
+    simdgroup_float8x8 C[TOKS / 8];
+    for (uint j = 0; j < TOKS / 8; j++) C[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const uint nk = ((uint) args.in_dim + QWEN4_DM_K - 1u) / QWEN4_DM_K;
+    for (uint kb = 0; kb < nk; kb++) {
+        {
+            const uint r = tid / 4, q = tid % 4;
+            if (row0 + r < (uint) args.out_rows) {
+                qwen4_dm_stage8_half(w + (uint64_t) e * args.expert_stride +
+                                         (uint64_t)(row0 + r) * args.row_bytes,
+                                     kb * QWEN4_DM_K + q * 8, (uint) args.in_dim,
+                                     (uint) args.weight_type,
+                                     As + r * QWEN4_DM_K + q * 8);
+            } else {
+                for (uint i = 0; i < 8; i++) As[r * QWEN4_DM_K + q * 8 + i] = 0.0f;
+            }
+        }
+        {
+            for (uint idx = tid; idx < QWEN4_DM_K * TOKS; idx += 128u) {
+                const uint tok = idx % TOKS, k = idx / TOKS;
+                float v = 0.0f;
+                if (tok < ntile && kb * QWEN4_DM_K + k < (uint) args.in_dim) {
+                    const uint pair = (uint) sorted[first + (int) tok];
+                    const uint xrow = args.per_pair ? pair : pair / (uint) args.n_used;
+                    v = x[(uint64_t) xrow * args.in_dim + kb * QWEN4_DM_K + k];
+                }
+                Bs[k * TOKS + tok] = (half) v;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint sub = 0; sub < QWEN4_DM_K / 8; sub++) {
+            simdgroup_half8x8 a, b;
+            simdgroup_load(a, As + (sgitg * 8) * QWEN4_DM_K + sub * 8, QWEN4_DM_K, 0, false);
+            for (uint j = 0; j < TOKS / 8; j++) {
+                simdgroup_load(b, Bs + sub * 8 * TOKS + j * 8, TOKS, 0, false);
+                simdgroup_multiply_accumulate(C[j], a, b, C[j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint j = 0; j < TOKS / 8; j++) simdgroup_store(C[j], Cs[sgitg][j], 8, 0, false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < 4 * (TOKS / 8) * 64; idx += 128) {
+        const uint sg = idx / ((TOKS / 8) * 64), rem = idx % ((TOKS / 8) * 64);
+        const uint j = rem / 64, el = rem % 64;
+        const uint r = el / 8, tok = el % 8;
+        const uint row = row0 + sg * 8 + r;
+        const uint tt = j * 8 + tok;
+        if (row < (uint) args.out_rows && tt < ntile) {
+            const uint pair = (uint) sorted[first + (int) tt];
+            dst[(uint64_t) pair * args.out_rows + row] = Cs[sg][j][el];
+        }
+    }
+}
+
+#define INK_MOE_GEMM_SIG constant ds4_metal_args_inkling2_moe_gemm &, device const char *, \
+    device const float *, device const int *, device const int *, device float *, \
+    uint3, ushort, ushort
+template [[host_name("kernel_inkling2_moe_gemm_t8")]] kernel void kernel_inkling2_moe_gemm<8>(INK_MOE_GEMM_SIG);
+template [[host_name("kernel_inkling2_moe_gemm_t32")]] kernel void kernel_inkling2_moe_gemm<32>(INK_MOE_GEMM_SIG);
+template [[host_name("kernel_inkling2_moe_gemm_t64")]] kernel void kernel_inkling2_moe_gemm<64>(INK_MOE_GEMM_SIG);
+template [[host_name("kernel_inkling2_moe_gemm_t128")]] kernel void kernel_inkling2_moe_gemm<128>(INK_MOE_GEMM_SIG);
+#undef INK_MOE_GEMM_SIG
 
 /* out[t][r] = w[r] . x[t] as 32-row x 32-token tiles; weights are read once
  * per 32 tokens.  Grid (rows/32, tokens/32), 128 threads. */

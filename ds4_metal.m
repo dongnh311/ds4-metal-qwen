@@ -23452,11 +23452,11 @@ typedef struct {
 
 /* The MoE router/expert/combine scratch must outlive the command batch: the
  * buffers are encoded now but only read when the graph commits. */
-static id<MTLBuffer> g_ink_moe_scratch[12];
-static NSUInteger    g_ink_moe_scratch_bytes[12];
+static id<MTLBuffer> g_ink_moe_scratch[20];
+static NSUInteger    g_ink_moe_scratch_bytes[20];
 
 static id<MTLBuffer> ds4_gpu_inkling2_moe_scratch(int slot, NSUInteger bytes) {
-    if (slot < 0 || slot > 11 || bytes == 0) return nil;
+    if (slot < 0 || slot >= 20 || bytes == 0) return nil;
     if (g_ink_moe_scratch[slot] && g_ink_moe_scratch_bytes[slot] >= bytes) {
         return g_ink_moe_scratch[slot];
     }
@@ -23469,6 +23469,18 @@ static id<MTLBuffer> ds4_gpu_inkling2_moe_scratch(int slot, NSUInteger bytes) {
 }
 
 static uint32_t qwen4_expert_row_bytes(uint32_t weight_type, uint32_t in_dim);
+
+/* Mirrors ds4_metal_args_inkling2_moe_gemm in metal/qwen4.metal. */
+typedef struct {
+    int32_t  in_dim;
+    int32_t  out_rows;
+    int32_t  n_used;
+    int32_t  per_pair;
+    int32_t  weight_type;
+    int32_t  pad0;
+    uint64_t row_bytes;
+    uint64_t expert_stride;
+} ds4_metal_args_inkling2_moe_gemm;
 
 int ds4_gpu_inkling2_moe_tensor(
         ds4_gpu_tensor       *out,
@@ -23762,6 +23774,19 @@ int ds4_gpu_inkling2_moe_tensor(
             static int shared_env = -1;
             if (shared_env < 0) shared_env = getenv("DS4_INK_MOE_SHARED") != NULL;
             const int use_pairs = shared_env && T > 1 && T <= 8;
+            static int gemm_env = -1;
+            if (gemm_env < 0) gemm_env = getenv("DS4_INK_MOE_GEMM") == NULL ||
+                                            getenv("DS4_INK_MOE_GEMM")[0] != '0';
+            const int use_gemm = gemm_env && T > 8;
+            static long gtoks_env = -1;
+            if (gtoks_env < 0) {
+                const char *e = getenv("DS4_INK_MOE_GEMM_TOKS");
+                gtoks_env = (e && e[0]) ? strtol(e, NULL, 10) : 0;
+            }
+            const uint32_t gtoks = (gtoks_env == 64 || gtoks_env == 128) ?
+                                   (uint32_t) gtoks_env :
+                                   T <= 8 ? 8u : 32u;
+            const uint32_t gmax_tiles = (uint32_t)((T * n_used + (uint64_t)gtoks - 1u) / gtoks) + n_expert;
             id<MTLComputePipelineState> up_gsq_pipe =
                 use_pairs ? ds4_gpu_get_pipeline("kernel_inkling2_moe_gsq_grouped")
                           : gsq_pipe;
@@ -23776,6 +23801,59 @@ int ds4_gpu_inkling2_moe_tensor(
                 .row_bytes = up_row_bytes,
                 .expert_stride = (uint64_t) 2u * ff * up_row_bytes,
             };
+            id<MTLBuffer> gplan = nil, gsorted = nil;
+            if (use_gemm) {
+                id<MTLComputePipelineState> zpipe =
+                    ds4_gpu_get_pipeline("kernel_inkling2_moe_group_zero");
+                id<MTLComputePipelineState> cpipe =
+                    ds4_gpu_get_pipeline("kernel_inkling2_moe_group_count");
+                id<MTLComputePipelineState> ppipe =
+                    ds4_gpu_get_pipeline("kernel_inkling2_moe_group_plan");
+                id<MTLComputePipelineState> spipe =
+                    ds4_gpu_get_pipeline("kernel_inkling2_moe_group_scatter");
+                if (!zpipe || !cpipe || !ppipe || !spipe) return 0;
+                gplan = ds4_gpu_inkling2_moe_scratch(
+                        11, (NSUInteger) (512 + 4 * gmax_tiles) * sizeof(int32_t));
+                gsorted = ds4_gpu_inkling2_moe_scratch(
+                        12, (NSUInteger) (T * n_used) * sizeof(int32_t));
+                if (!gplan || !gsorted) return 0;
+                const uint32_t npairs = T * n_used;
+                enc = ds4_gpu_compute_encoder(cb);
+                [enc setComputePipelineState:zpipe];
+                [enc setBuffer:gplan offset:0 atIndex:0];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                ds4_gpu_end_compute_encoder(cb, enc);
+
+                enc = ds4_gpu_compute_encoder(cb);
+                [enc setComputePipelineState:cpipe];
+                [enc setBuffer:ids offset:0 atIndex:0];
+                [enc setBuffer:gplan offset:0 atIndex:1];
+                [enc setBytes:&npairs length:sizeof(npairs) atIndex:2];
+                [enc dispatchThreadgroups:
+                        MTLSizeMake((npairs + 255u) / 256u, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ds4_gpu_end_compute_encoder(cb, enc);
+
+                enc = ds4_gpu_compute_encoder(cb);
+                [enc setComputePipelineState:ppipe];
+                [enc setBuffer:gplan offset:0 atIndex:0];
+                [enc setBytes:&gtoks length:sizeof(gtoks) atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                ds4_gpu_end_compute_encoder(cb, enc);
+
+                enc = ds4_gpu_compute_encoder(cb);
+                [enc setComputePipelineState:spipe];
+                [enc setBuffer:ids offset:0 atIndex:0];
+                [enc setBuffer:gplan offset:0 atIndex:1];
+                [enc setBuffer:gsorted offset:0 atIndex:2];
+                [enc setBytes:&npairs length:sizeof(npairs) atIndex:3];
+                [enc dispatchThreadgroups:
+                        MTLSizeMake((npairs + 255u) / 256u, 1, 1)
+                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                ds4_gpu_end_compute_encoder(cb, enc);
+            }
             id<MTLBuffer> glists = nil;
             if (use_pairs) {
                 id<MTLComputePipelineState> list_pipe =
@@ -23794,19 +23872,47 @@ int ds4_gpu_inkling2_moe_tensor(
                 ds4_gpu_end_compute_encoder(cb, enc);
             }
             if (!up_gsq_pipe) return 0;
-            enc = ds4_gpu_compute_encoder(cb);
-            [enc setComputePipelineState:up_gsq_pipe];
-            [enc setBytes:&uargs length:sizeof(uargs) atIndex:0];
-            [enc setBuffer:xb offset:ds4_gpu_tensor_offset(x) atIndex:1];
-            [enc setBuffer:ub offset:(NSUInteger) uoff atIndex:2];
-            [enc setBuffer:ids offset:0 atIndex:3];
-            [enc setBuffer:gmid2 offset:0 atIndex:4];
-            [enc setBuffer:(glists ? glists : ids) offset:0 atIndex:5];
-            [enc dispatchThreadgroups:
-                    MTLSizeMake((2u * ff + gnsg - 1u) / gnsg, 1,
-                                use_pairs ? (NSUInteger) (T * n_used)
-                                          : (NSUInteger) T * n_used)
-                 threadsPerThreadgroup:MTLSizeMake(gnsg * 32u, 1, 1)];
+            if (use_gemm) {
+                ds4_metal_args_inkling2_moe_gemm gaps = {0};
+                gaps.in_dim = (int32_t) E;
+                gaps.out_rows = (int32_t) (2u * ff);
+                gaps.n_used = (int32_t) n_used;
+                gaps.per_pair = 0;
+                gaps.weight_type = (int32_t) expert_type;
+                gaps.row_bytes = up_row_bytes;
+                gaps.expert_stride = (uint64_t) 2u * ff * up_row_bytes;
+                id<MTLComputePipelineState> gpipe = ds4_gpu_get_pipeline(
+                        gtoks == 128u ? "kernel_inkling2_moe_gemm_t128" :
+                        gtoks == 64u  ? "kernel_inkling2_moe_gemm_t64" :
+                        gtoks == 8u   ? "kernel_inkling2_moe_gemm_t8"
+                                      : "kernel_inkling2_moe_gemm_t32");
+                if (!gpipe) return 0;
+                enc = ds4_gpu_compute_encoder(cb);
+                [enc setComputePipelineState:gpipe];
+                [enc setBytes:&gaps length:sizeof(gaps) atIndex:0];
+                [enc setBuffer:ub offset:(NSUInteger) uoff atIndex:1];
+                [enc setBuffer:xb offset:ds4_gpu_tensor_offset(x) atIndex:2];
+                [enc setBuffer:gplan offset:0 atIndex:3];
+                [enc setBuffer:gsorted offset:0 atIndex:4];
+                [enc setBuffer:gmid2 offset:0 atIndex:5];
+                [enc dispatchThreadgroups:
+                        MTLSizeMake((2u * ff + 31u) / 32u, gmax_tiles, 1)
+                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                enc = ds4_gpu_compute_encoder(cb);
+                [enc setComputePipelineState:up_gsq_pipe];
+                [enc setBytes:&uargs length:sizeof(uargs) atIndex:0];
+                [enc setBuffer:xb offset:ds4_gpu_tensor_offset(x) atIndex:1];
+                [enc setBuffer:ub offset:(NSUInteger) uoff atIndex:2];
+                [enc setBuffer:ids offset:0 atIndex:3];
+                [enc setBuffer:gmid2 offset:0 atIndex:4];
+                [enc setBuffer:(glists ? glists : ids) offset:0 atIndex:5];
+                [enc dispatchThreadgroups:
+                        MTLSizeMake((2u * ff + gnsg - 1u) / gnsg, 1,
+                                    use_pairs ? (NSUInteger) (T * n_used)
+                                              : (NSUInteger) T * n_used)
+                     threadsPerThreadgroup:MTLSizeMake(gnsg * 32u, 1, 1)];
+            }
             ds4_gpu_end_compute_encoder(cb, enc);
             INK_MOE_FLUSH("gsq_up");
 
@@ -23830,7 +23936,32 @@ int ds4_gpu_inkling2_moe_tensor(
             INK_MOE_FLUSH("gsq_situ");
 
             enc = ds4_gpu_compute_encoder(cb);
-            if (gsq_down) {
+            if (use_gemm) {
+                ds4_metal_args_inkling2_moe_gemm dargs = {0};
+                dargs.in_dim = (int32_t) ff;
+                dargs.out_rows = (int32_t) E;
+                dargs.n_used = (int32_t) n_used;
+                dargs.per_pair = 1;
+                dargs.weight_type = (int32_t) down_type;
+                dargs.row_bytes = dn_row_bytes;
+                dargs.expert_stride = (uint64_t) E * dn_row_bytes;
+                id<MTLComputePipelineState> gpipe = ds4_gpu_get_pipeline(
+                        gtoks == 128u ? "kernel_inkling2_moe_gemm_t128" :
+                        gtoks == 64u  ? "kernel_inkling2_moe_gemm_t64" :
+                        gtoks == 8u   ? "kernel_inkling2_moe_gemm_t8"
+                                      : "kernel_inkling2_moe_gemm_t32");
+                if (!gpipe) return 0;
+                [enc setComputePipelineState:gpipe];
+                [enc setBytes:&dargs length:sizeof(dargs) atIndex:0];
+                [enc setBuffer:db offset:(NSUInteger) doff atIndex:1];
+                [enc setBuffer:gmid offset:0 atIndex:2];
+                [enc setBuffer:gplan offset:0 atIndex:3];
+                [enc setBuffer:gsorted offset:0 atIndex:4];
+                [enc setBuffer:part offset:0 atIndex:5];
+                [enc dispatchThreadgroups:
+                        MTLSizeMake((E + 31u) / 32u, gmax_tiles, 1)
+                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (gsq_down) {
                 id<MTLComputePipelineState> dn_gsq_pipe =
                     use_pairs ? ds4_gpu_get_pipeline("kernel_inkling2_moe_gsq_grouped")
                               : gsq_pipe;
@@ -57496,11 +57627,11 @@ int ds4_gpu_qwen4_dense_mm_tensor(
         !qwen4_bind_tensor(&b[2], out, (uint64_t)n_tokens * out_rows * sizeof(float), "dense mm output")) {
         return 0;
     }
-    /* The tensor tiles need a whole number of 32-token steps.  F32 rows
-     * (the router logits GEMV) arrive at arbitrary prefill lengths, so run
-     * the aligned prefix on the tensor kernel and recurse on the short tail
-     * through views, the same split the attention output projection uses. */
-    if (weight_type == 0u && n_tokens >= 32u && (n_tokens % 32u) != 0 &&
+    /* The tensor tiles need a whole number of 32-token steps.  Prefill
+     * chunks arrive at arbitrary lengths, so run the aligned prefix on the
+     * tensor kernel and recurse on the short tail through views, the same
+     * split the attention output projection uses. */
+    if (n_tokens >= 32u && (n_tokens % 32u) != 0 &&
         qwen4_dense_nax_ok(weight_type, n_tokens & ~31u, in_dim, out_rows)) {
         const uint32_t aligned = n_tokens & ~31u;
         const uint32_t rem = n_tokens - aligned;
