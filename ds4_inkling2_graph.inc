@@ -267,6 +267,9 @@ static int ink_gpu_mm(const ds4_model *m, ds4_gpu_tensor *out,
     if (w->type == DS4_TENSOR_Q8_0) {
         rc = ds4_gpu_matmul_q8_0_tensor(out, m->map, m->size,
                                         w->abs_offset, in_dim, out_dim, x, T);
+    } else if (w->type == DS4_TENSOR_Q4_K) {
+        rc = ds4_gpu_matmul_quant_tensor(out, m->map, m->size, w->abs_offset,
+                                         w->type, in_dim, out_dim, x, T);
     } else if (T <= 8u) {
         ds4_gpu_tensor *outs[1] = { out };
         const uint64_t offs[1] = { w->abs_offset };
@@ -275,9 +278,6 @@ static int ink_gpu_mm(const ds4_model *m, ds4_gpu_tensor *out,
         rc = ds4_gpu_qwen4_multi_gemv_tensor(x, T, (uint32_t)in_dim, 1,
                                              outs, m->map, m->size,
                                              offs, types, rows);
-    } else if (w->type == DS4_TENSOR_Q4_K) {
-        rc = ds4_gpu_matmul_quant_tensor(out, m->map, m->size, w->abs_offset,
-                                         w->type, in_dim, out_dim, x, T);
     } else {
         rc = ds4_gpu_qwen4_dense_mm_tensor(out, x, m->map, m->size,
                                            w->abs_offset, w->type, T,
