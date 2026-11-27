@@ -263,13 +263,11 @@ static int ink_gpu_mm(const ds4_model *m, ds4_gpu_tensor *out,
      * batch, the tiled GEMM for prefill. */
     struct timespec t0, t1;
     if (!prof) clock_gettime(CLOCK_MONOTONIC, &t0);
-    static int dense_mm_env = -1;
-    if (dense_mm_env < 0) dense_mm_env = getenv("DS4_INK_FORCE_DENSE_MM") != NULL;
     int rc;
     if (w->type == DS4_TENSOR_Q8_0) {
         rc = ds4_gpu_matmul_q8_0_tensor(out, m->map, m->size,
                                         w->abs_offset, in_dim, out_dim, x, T);
-    } else if (T <= 8u && !dense_mm_env) {
+    } else if (T <= 8u) {
         ds4_gpu_tensor *outs[1] = { out };
         const uint64_t offs[1] = { w->abs_offset };
         const uint32_t types[1] = { w->type };
@@ -329,9 +327,7 @@ static int ink_gpu_head(const ds4_model *m, const ds4_tensor *w,
                                           w->abs_offset, in_dim,
                                           DS4_N_VOCAB, x, T);
     }
-    static int dense_head_env = -1;
-    if (dense_head_env < 0) dense_head_env = getenv("DS4_INK_FORCE_DENSE_MM") != NULL;
-    if (T <= 8u && !dense_head_env) {
+    if (T <= 8u) {
         ds4_gpu_tensor *outs[1] = { logits };
         const uint64_t offs[1] = { w->abs_offset };
         const uint32_t types[1] = { w->type };
@@ -1095,8 +1091,7 @@ static int inkling2_gpu_forward_from(const ds4_model *m, const ds4_weights *w,
     /* Balance the chunks so the last one is never a tiny tail: the dense
      * matmul path rounds differently for very small token counts, and a
      * one-token tail would move every logit a little. */
-    const int fixed_chunk = getenv("DS4_INK_PREFILL_FIXED") != NULL;
-    if (!fixed_chunk && (uint32_t)T > chunk) {
+    if ((uint32_t)T > chunk) {
         /* The dense matmul path changes shape below ~16 tokens; keep the
          * balanced tail at 32+ so chunking does not perturb the logits. */
         if (chunk < 64) chunk = 64;
