@@ -3343,6 +3343,7 @@ struct ds4_metal_args_inkling2_moe_gsq {
     int32_t per_pair;
     int32_t type;
     int32_t nsg;
+    int32_t n_pairs;
     uint64_t row_bytes;
     uint64_t expert_stride;
 };
@@ -3385,6 +3386,97 @@ kernel void kernel_inkling2_moe_gsq(
     if (tiisg == 0) dst[(uint64_t) pair * args.out_rows + row] = v;
 }
 
+/* Shared-expert variant: one threadgroup per (expert, row tile) serves every
+ * token of the batch that routed to this expert, dequantizing each weight
+ * chunk once.  A block of T<=8 verification rows selects at most eight of
+ * its rows' pairs, so the list fits in threadgroup memory. */
+template <uint TYPE, uint MAXP>
+static inline void qwen4_gsq_pairs_loop(device const char *row,
+                                        device const float *x,
+                                        uint in_dim, uint per_pair, uint n_used,
+                                        thread const int *plist, uint npair,
+                                        ushort tiisg, thread float *acc) {
+    for (uint t = 0; t < MAXP; t++) acc[t] = 0.0f;
+    device const float *xb[8];
+    for (uint j = 0; j < npair; j++) {
+        const uint xrow = per_pair ? (uint) plist[j] : (uint) plist[j] / n_used;
+        xb[j] = x + (uint64_t) xrow * in_dim;
+    }
+    for (uint c = tiisg; c < in_dim / 16u; c += 32u) {
+        float wv[16];
+        qwen4_gsq_deq8(row, c / 2u, (c % 2u) * 2u, TYPE, wv);
+        qwen4_gsq_deq8(row, c / 2u, (c % 2u) * 2u + 1u, TYPE, wv + 8);
+        for (uint j = 0; j < npair; j++) {
+            device const float4 *xv = (device const float4 *)(xb[j] + c * 16u);
+            float s = 0.0f;
+            for (uint q4 = 0; q4 < 4u; q4++) {
+                const float4 y = xv[q4];
+                s += wv[4u * q4] * y.x + wv[4u * q4 + 1u] * y.y +
+                     wv[4u * q4 + 2u] * y.z + wv[4u * q4 + 3u] * y.w;
+            }
+            acc[j] += s;
+        }
+    }
+}
+
+kernel void kernel_inkling2_moe_gsq_lists(
+        constant ds4_metal_args_inkling2_moe_gsq & args,
+        device const int * ids  [[buffer(1)]],
+        device       int * lists[[buffer(2)]],
+        uint gid [[thread_position_in_grid]]) {
+    if (gid != 0u) return;
+    int nu = 0;
+    for (int e = 0; e < 128; ++e) {
+        int n = 0;
+        for (uint32_t p = 0; p < (uint32_t) args.n_pairs && n < 8; ++p) {
+            if (ids[p] == e) lists[e * 9 + n++] = (int) p;
+        }
+        lists[e * 9 + 8] = n;
+        if (n > 0) lists[128 * 9 + 1 + nu++] = e;
+    }
+    lists[128 * 9] = nu;
+}
+
+kernel void kernel_inkling2_moe_gsq_grouped(
+        constant ds4_metal_args_inkling2_moe_gsq & args,
+        device const float * x   [[buffer(1)]],
+        device const char  * w   [[buffer(2)]],
+        device const int   * ids [[buffer(3)]],
+        device       float * dst [[buffer(4)]],
+        device const int   * lists [[buffer(5)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const int nu = lists[128 * 9];
+    const int z = (int) tgpig.z;
+    if (z >= nu) return;
+    const int e = lists[128 * 9 + 1 + z];
+    int plist[8];
+    const int pcount = lists[e * 9 + 8];
+    for (int j = 0; j < pcount; ++j) plist[j] = lists[e * 9 + j];
+    const int row = (int) tgpig.x * args.nsg + (int) sgitg;
+    if (row >= args.out_rows) return;
+    device const char *wr = w + (uint64_t) e * args.expert_stride +
+                            (uint64_t) row * args.row_bytes;
+    float acc[8];
+    switch (args.type) {
+    case 16: qwen4_gsq_pairs_loop<16, 8>(wr, x, args.in_dim, args.per_pair, args.n_used, plist, (uint) pcount, tiisg, acc); break;
+    case 17: qwen4_gsq_pairs_loop<17, 8>(wr, x, args.in_dim, args.per_pair, args.n_used, plist, (uint) pcount, tiisg, acc); break;
+    case 18: qwen4_gsq_pairs_loop<18, 8>(wr, x, args.in_dim, args.per_pair, args.n_used, plist, (uint) pcount, tiisg, acc); break;
+    case 19: qwen4_gsq_pairs_loop<19, 8>(wr, x, args.in_dim, args.per_pair, args.n_used, plist, (uint) pcount, tiisg, acc); break;
+    case 20: qwen4_gsq_pairs_loop<20, 8>(wr, x, args.in_dim, args.per_pair, args.n_used, plist, (uint) pcount, tiisg, acc); break;
+    case 21: qwen4_gsq_pairs_loop<21, 8>(wr, x, args.in_dim, args.per_pair, args.n_used, plist, (uint) pcount, tiisg, acc); break;
+    case 22: qwen4_gsq_pairs_loop<22, 8>(wr, x, args.in_dim, args.per_pair, args.n_used, plist, (uint) pcount, tiisg, acc); break;
+    case 42: qwen4_gsq_pairs_loop<42, 8>(wr, x, args.in_dim, args.per_pair, args.n_used, plist, (uint) pcount, tiisg, acc); break;
+    default: return;
+    }
+    for (uint j = 0; j < (uint) pcount; j++) {
+        const uint pair = (uint) plist[j];
+        const float v = simd_sum(acc[j]);
+        if (tiisg == 0) dst[(uint64_t) pair * args.out_rows + row] = v;
+    }
+}
+
 #define QWEN4_GSQ_MV_SIG constant ds4_metal_args_qwen4_gemv &, device const float *, device const char *, \
     device const char *, device const char *, device const char *, device float *, device float *, \
     device float *, device float *, uint3, ushort, ushort
@@ -3392,6 +3484,10 @@ template [[host_name("kernel_qwen4_gsq_mv_r1")]] kernel void kernel_qwen4_gsq_mv
 template [[host_name("kernel_qwen4_gsq_mv_r2")]] kernel void kernel_qwen4_gsq_mv<2>(QWEN4_GSQ_MV_SIG);
 template [[host_name("kernel_qwen4_gsq_mv_r3")]] kernel void kernel_qwen4_gsq_mv<3>(QWEN4_GSQ_MV_SIG);
 template [[host_name("kernel_qwen4_gsq_mv_r4")]] kernel void kernel_qwen4_gsq_mv<4>(QWEN4_GSQ_MV_SIG);
+template [[host_name("kernel_qwen4_gsq_mv_r5")]] kernel void kernel_qwen4_gsq_mv<5>(QWEN4_GSQ_MV_SIG);
+template [[host_name("kernel_qwen4_gsq_mv_r6")]] kernel void kernel_qwen4_gsq_mv<6>(QWEN4_GSQ_MV_SIG);
+template [[host_name("kernel_qwen4_gsq_mv_r7")]] kernel void kernel_qwen4_gsq_mv<7>(QWEN4_GSQ_MV_SIG);
+template [[host_name("kernel_qwen4_gsq_mv_r8")]] kernel void kernel_qwen4_gsq_mv<8>(QWEN4_GSQ_MV_SIG);
 
 /* The 16 codes of chunk c (half h of 32-value block b) as floats, and the chunk's scale: the chunk's
  * dot product is scale * sum(code * x), minus mn * sum(x) for Q5_K.  IQ4_XS reads its values and
@@ -3555,6 +3651,10 @@ template [[host_name("kernel_qwen4_gsq_mv2_r1")]] kernel void kernel_qwen4_gsq_m
 template [[host_name("kernel_qwen4_gsq_mv2_r2")]] kernel void kernel_qwen4_gsq_mv2<2>(QWEN4_GSQ_MV2_SIG);
 template [[host_name("kernel_qwen4_gsq_mv2_r3")]] kernel void kernel_qwen4_gsq_mv2<3>(QWEN4_GSQ_MV2_SIG);
 template [[host_name("kernel_qwen4_gsq_mv2_r4")]] kernel void kernel_qwen4_gsq_mv2<4>(QWEN4_GSQ_MV2_SIG);
+template [[host_name("kernel_qwen4_gsq_mv2_r5")]] kernel void kernel_qwen4_gsq_mv2<5>(QWEN4_GSQ_MV2_SIG);
+template [[host_name("kernel_qwen4_gsq_mv2_r6")]] kernel void kernel_qwen4_gsq_mv2<6>(QWEN4_GSQ_MV2_SIG);
+template [[host_name("kernel_qwen4_gsq_mv2_r7")]] kernel void kernel_qwen4_gsq_mv2<7>(QWEN4_GSQ_MV2_SIG);
+template [[host_name("kernel_qwen4_gsq_mv2_r8")]] kernel void kernel_qwen4_gsq_mv2<8>(QWEN4_GSQ_MV2_SIG);
 #undef QWEN4_GSQ_MV2_SIG
 #undef QWEN4_GSQ_MV_SIG
 

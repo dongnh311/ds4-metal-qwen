@@ -1244,6 +1244,7 @@ typedef struct {
 typedef struct {
     int32_t n_expert;
     int32_t n_used;
+    int32_t T;
     float   route_scale;
 } ds4_gpu_inkling2_router_split_args;
 
@@ -1273,6 +1274,7 @@ typedef struct {
     int32_t  per_pair;
     int32_t  type;
     int32_t  nsg;
+    int32_t  n_pairs;
     uint64_t row_bytes;
     uint64_t expert_stride;
 } ds4_gpu_inkling2_moe_gsq_args;
@@ -1304,6 +1306,7 @@ int ds4_gpu_inkling2_moe_tensor(
 typedef struct {
     int32_t E;
     int32_t rank;
+    int32_t T;
     float   eps;
 } ds4_gpu_inkling2_control_args;
 

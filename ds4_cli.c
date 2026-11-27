@@ -1290,7 +1290,8 @@ static int run_inkling2_session(ds4_engine *engine, const cli_config *cfg) {
     if (getenv("DS4_INK_VERIFY_TEST")) {
         /* Compare the batched verify logits against a sequential decode of
          * the same tokens, then roll the state back. */
-        const int vn = 4;
+        const char *vne = getenv("DS4_INK_VERIFY_TEST_N");
+        const int vn = vne && vne[0] ? atoi(vne) : 4;
         const int stride = n_vocab_padded;
         const int start = ds4_session_pos(session);
         const int pre_argmax = ds4_session_argmax(session);
@@ -1317,10 +1318,20 @@ static int run_inkling2_session(ds4_engine *engine, const cli_config *cfg) {
         double vdt = 0.0;
         if (okref &&
             ds4_session_load_snapshot(session, &snap, err, sizeof(err)) == 0) {
-            const double vt0 = cli_now_sec();
-            vok = ds4_session_inkling_verify(session, toks, vn, vlog, NULL,
-                                             err, sizeof(err)) == 0;
-            vdt = cli_now_sec() - vt0;
+            const char *repe = getenv("DS4_INK_VERIFY_TEST_REPS");
+            const int reps = repe && repe[0] ? atoi(repe) : 1;
+            for (int rep = 0; rep < reps; rep++) {
+                if (rep > 0 &&
+                    ds4_session_load_snapshot(session, &snap, err, sizeof(err)) != 0) {
+                    vok = 0;
+                    break;
+                }
+                const double vt0 = cli_now_sec();
+                vok = ds4_session_inkling_verify(session, toks, vn, vlog, NULL,
+                                                 err, sizeof(err)) == 0;
+                vdt = cli_now_sec() - vt0;
+                if (!vok) break;
+            }
         }
         if (vok) {
             int mism = 0;

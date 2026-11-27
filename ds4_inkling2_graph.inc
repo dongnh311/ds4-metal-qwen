@@ -263,11 +263,13 @@ static int ink_gpu_mm(const ds4_model *m, ds4_gpu_tensor *out,
      * batch, the tiled GEMM for prefill. */
     struct timespec t0, t1;
     if (!prof) clock_gettime(CLOCK_MONOTONIC, &t0);
+    static int dense_mm_env = -1;
+    if (dense_mm_env < 0) dense_mm_env = getenv("DS4_INK_FORCE_DENSE_MM") != NULL;
     int rc;
     if (w->type == DS4_TENSOR_Q8_0) {
         rc = ds4_gpu_matmul_q8_0_tensor(out, m->map, m->size,
                                         w->abs_offset, in_dim, out_dim, x, T);
-    } else if (T <= 8u) {
+    } else if (T <= 8u && !dense_mm_env) {
         ds4_gpu_tensor *outs[1] = { out };
         const uint64_t offs[1] = { w->abs_offset };
         const uint32_t types[1] = { w->type };
@@ -293,6 +295,28 @@ static int ink_gpu_mm(const ds4_model *m, ds4_gpu_tensor *out,
     return rc;
 }
 
+/* Four same-input projections in one dispatch: the attention q/k/v and the
+ * relative-position tensor all read the same normalized rows, and the GSQ
+ * multi-GEMV writes up to four outputs per threadgroup. */
+static int ink_gpu_mm2(const ds4_model *m,
+                       ds4_gpu_tensor *const out[2],
+                       const ds4_tensor *const w[2],
+                       uint64_t in_dim,
+                       const uint64_t out_dim[2],
+                       const ds4_gpu_tensor *x, uint32_t T) {
+    if (w[0]->type == DS4_TENSOR_Q8_0 || w[1]->type == DS4_TENSOR_Q8_0) {
+        return ink_gpu_mm(m, out[0], w[0], in_dim, out_dim[0], x, T) &&
+               ink_gpu_mm(m, out[1], w[1], in_dim, out_dim[1], x, T);
+    }
+    ds4_gpu_tensor *outs[2] = { out[0], out[1] };
+    const uint64_t offs[2] = { w[0]->abs_offset, w[1]->abs_offset };
+    const uint32_t types[2] = { w[0]->type, w[1]->type };
+    const uint32_t rows[2] = { (uint32_t)out_dim[0], (uint32_t)out_dim[1] };
+    return ds4_gpu_qwen4_multi_gemv_tensor(x, T, (uint32_t)in_dim, 2,
+                                           outs, m->map, m->size,
+                                           offs, types, rows);
+}
+
 /* Vocabulary projection, type-aware for the GSQ-RCO output head (Q5_K). */
 static int ink_gpu_head(const ds4_model *m, const ds4_tensor *w,
                         ds4_gpu_tensor *logits, const ds4_gpu_tensor *x,
@@ -302,7 +326,9 @@ static int ink_gpu_head(const ds4_model *m, const ds4_tensor *w,
                                           w->abs_offset, in_dim,
                                           DS4_N_VOCAB, x, T);
     }
-    if (T <= 8u) {
+    static int dense_head_env = -1;
+    if (dense_head_env < 0) dense_head_env = getenv("DS4_INK_FORCE_DENSE_MM") != NULL;
+    if (T <= 8u && !dense_head_env) {
         ds4_gpu_tensor *outs[1] = { logits };
         const uint64_t offs[1] = { w->abs_offset };
         const uint32_t types[1] = { w->type };
@@ -465,11 +491,15 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
     const int sdbg = getenv("DS4_INK_STAGE_DEBUG") != NULL;
     if (sdbg) ink_gpu_debug_row("qin", c->qin, 0, E);
     if (tdbg && !ink_gpu_trace_copy(c, c->qin, 1)) return 0;
-    if (!ink_gpu_mm(m, c->q, l->attn_q, E64, q_dim, c->qin, T) ||
-        !ink_gpu_mm(m, c->k, l->attn_k, E64, kv_dim, c->kin, T) ||
-        !ink_gpu_mm(m, c->v, l->attn_v, E64, kv_dim, c->vin, T) ||
-        !ink_gpu_mm(m, c->r, l->ink.attn_rel, E64, rel * H, c->qin, T)) {
-        return 0;
+    {
+        ds4_gpu_tensor *qkv_out[2] = { c->q, c->r };
+        const ds4_tensor *qkv_w[2] = { l->attn_q, l->ink.attn_rel };
+        const uint64_t qkv_dim[2] = { q_dim, rel * H };
+        if (!ink_gpu_mm2(m, qkv_out, qkv_w, E64, qkv_dim, c->qin, T) ||
+            !ink_gpu_mm(m, c->k, l->attn_k, E64, kv_dim, c->kin, T) ||
+            !ink_gpu_mm(m, c->v, l->attn_v, E64, kv_dim, c->vin, T)) {
+            return 0;
+        }
     }
     if (pprof) (void) ds4_gpu_stage_flush("ink", "qkv", visit, c->pos0, T);
     if (sdbg) {
@@ -1366,11 +1396,15 @@ static int ink_gpu_layer_decode(ink_gpu_ctx *c, ink_gpu_state *st,
 
     if (c->trace && !ink_gpu_trace_copy(c, c->qin, 1)) return 0;
     ds4_gpu_tensor *kvin = full ? NULL : c->qin;
-    if (!ink_gpu_mm(m, c->q, l->attn_q, E64, q_dim, c->qin, 1) ||
-        !ink_gpu_mm(m, c->k, l->attn_k, E64, kv_dim, full ? c->kin : kvin, 1) ||
-        !ink_gpu_mm(m, c->v, l->attn_v, E64, kv_dim, full ? c->vin : kvin, 1) ||
-        !ink_gpu_mm(m, c->r, l->ink.attn_rel, E64, rel * H, c->qin, 1)) {
-        return 0;
+    {
+        ds4_gpu_tensor *qkv_out[2] = { c->q, c->r };
+        const ds4_tensor *qkv_w[2] = { l->attn_q, l->ink.attn_rel };
+        const uint64_t qkv_dim[2] = { q_dim, rel * H };
+        if (!ink_gpu_mm2(m, qkv_out, qkv_w, E64, qkv_dim, c->qin, 1) ||
+            !ink_gpu_mm(m, c->k, l->attn_k, E64, kv_dim, full ? c->kin : kvin, 1) ||
+            !ink_gpu_mm(m, c->v, l->attn_v, E64, kv_dim, full ? c->vin : kvin, 1)) {
+            return 0;
+        }
     }
     if (prof) (void) ds4_gpu_stage_flush("ink", "qkv", visit, pos, 1);
 
