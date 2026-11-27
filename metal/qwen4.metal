@@ -3526,14 +3526,18 @@ kernel void kernel_inkling2_moe_group_plan(device int *plan [[buffer(0)]],
 kernel void kernel_inkling2_moe_group_scatter(device const int *ids [[buffer(0)]],
                                               device int *plan [[buffer(1)]],
                                               device int *sorted [[buffer(2)]],
-                                              constant uint &n_pairs [[buffer(3)]],
+                                              device int *sorted_x [[buffer(3)]],
+                                              constant uint &n_used [[buffer(4)]],
+                                              constant uint &n_pairs [[buffer(5)]],
                                               uint gid [[thread_position_in_grid]]) {
     if (gid >= n_pairs) return;
     const int e = ids[gid];
     if (e < 0 || e >= 128) return;
     const uint pos = atomic_fetch_add_explicit((device atomic_uint *)(plan + 256 + e), 1u,
                                                memory_order_relaxed);
-    sorted[plan[128 + e] + (int) pos] = (int) gid;
+    const int at = plan[128 + e] + (int) pos;
+    sorted[at] = (int) gid;
+    sorted_x[at] = n_used ? (int) ((uint) gid / n_used) : (int) gid;
 }
 
 #define QWEN4_GSQ_MV_SIG constant ds4_metal_args_qwen4_gemv &, device const float *, device const char *, \
@@ -3547,6 +3551,7 @@ template [[host_name("kernel_qwen4_gsq_mv_r5")]] kernel void kernel_qwen4_gsq_mv
 template [[host_name("kernel_qwen4_gsq_mv_r6")]] kernel void kernel_qwen4_gsq_mv<6>(QWEN4_GSQ_MV_SIG);
 template [[host_name("kernel_qwen4_gsq_mv_r7")]] kernel void kernel_qwen4_gsq_mv<7>(QWEN4_GSQ_MV_SIG);
 template [[host_name("kernel_qwen4_gsq_mv_r8")]] kernel void kernel_qwen4_gsq_mv<8>(QWEN4_GSQ_MV_SIG);
+
 
 
 
@@ -6142,6 +6147,7 @@ kernel void kernel_inkling2_moe_gemm(
         device const float *x,       /* [pairs or tokens][in_dim] */
         device const int   *plan,
         device const int   *sorted,
+        device const int   *sorted_x,
         device       float *dst,     /* [n_pairs][out_rows] */
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tid   [[thread_index_in_threadgroup]],
@@ -6180,8 +6186,8 @@ kernel void kernel_inkling2_moe_gemm(
                 const uint tok = idx % TOKS, k = idx / TOKS;
                 float v = 0.0f;
                 if (tok < ntile && kb * QWEN4_DM_K + k < (uint) args.in_dim) {
-                    const uint pair = (uint) sorted[first + (int) tok];
-                    const uint xrow = args.per_pair ? pair : pair / (uint) args.n_used;
+                    const uint xrow = args.per_pair ? (uint) sorted[first + (int) tok]
+                                                    : (uint) sorted_x[first + (int) tok];
                     v = x[(uint64_t) xrow * args.in_dim + kb * QWEN4_DM_K + k];
                 }
                 Bs[k * TOKS + tok] = (half) v;
@@ -6214,12 +6220,10 @@ kernel void kernel_inkling2_moe_gemm(
 }
 
 #define INK_MOE_GEMM_SIG constant ds4_metal_args_inkling2_moe_gemm &, device const char *, \
-    device const float *, device const int *, device const int *, device float *, \
+    device const float *, device const int *, device const int *, device const int *, device float *, \
     uint3, ushort, ushort
 template [[host_name("kernel_inkling2_moe_gemm_t8")]] kernel void kernel_inkling2_moe_gemm<8>(INK_MOE_GEMM_SIG);
 template [[host_name("kernel_inkling2_moe_gemm_t32")]] kernel void kernel_inkling2_moe_gemm<32>(INK_MOE_GEMM_SIG);
-template [[host_name("kernel_inkling2_moe_gemm_t64")]] kernel void kernel_inkling2_moe_gemm<64>(INK_MOE_GEMM_SIG);
-template [[host_name("kernel_inkling2_moe_gemm_t128")]] kernel void kernel_inkling2_moe_gemm<128>(INK_MOE_GEMM_SIG);
 #undef INK_MOE_GEMM_SIG
 
 /* out[t][r] = w[r] . x[t] as 32-row x 32-token tiles; weights are read once
