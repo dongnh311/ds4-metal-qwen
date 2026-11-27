@@ -586,3 +586,68 @@ Splitting keys over more than 32 threadgroups was measured worse
 (8K: 32 groups 32.2, 64 groups 28.7, 128 groups 26.5 tok/s), so the
 remaining lever at long context is the K/V traffic itself (f16 cache) or
 a better key-tile schedule, not more splits.
+
+## DSpark drafter port: state and plan (2026-11-27)
+
+### Done
+
+`DS4_SUPPORT_INKLING_DFLASH` detects the drafter from
+`markov_w1.weight` + `mask_embd.weight` + `blk.0.ctx_mix.weight` and counts
+its dense blocks.  `--mtp-model dspark-Inkling-2-Mini-Q8_0.gguf --dspark`
+now loads and binds all 58 tensors (blocks=3, missing=0) and prints the
+runtime-is-not-wired notice.  Decode is untouched (40.27 tok/s on the
+129-token check); the speculative loop is the remaining work.
+
+Drafter facts (from the Q8 GGUF metadata and llama.cpp PR #32218):
+
+- `dflash.block_size = 8`, `target_layers = [5, 23, 41, 48]` (visit
+  indices; 48 = final output), `has_markov_context = true`,
+  `dflash.attention.sliding_window = 1025`, pattern `[W, full, W]`,
+  `final_logit_softcapping = 30`, rope dim 128 / base 1e6.
+- Block: RMSNorm + q/k/v + q/k head norms + o_proj, k_proj_ctx/v_proj_ctx
+  (from the target-tap mix), ctx_mix[4] + ctx_norm, dense FFN 2304->9216->
+  2304, and a second RMSNorm for the FFN input.
+- Draft input block for tokens [anchor, mask x7]: anchor = RMSNorm of the
+  target token embedding (token_embd_norm), other slots = mask_embd rows.
+  It attends over the injected context K/V (all committed tokens) plus the
+  block, non-causal.
+- Base logits = target LM head on the block output (`output_norm` first).
+- Markov chain per draft slot i: w1[prev_token] (rank 256) -> joint_proj
+  of [state(256), w1(256), hidden_i(2304), f_rnn(2304)] (5120 -> 3x256),
+  gate/candidate/tanh -> state, markov = tanh(chunk2) -> markov_w2
+  (256 -> 200058) + bias -> add to base logits -> softcap 30 -> sample.
+  `f_rnn` is markov_ctx_mix[targets] -> markov_ctx_norm, evaluated at the
+  anchor row.
+- Context K/V injection per block: sum_i ctx_mix[i] * target_tap_i ->
+  ctx_norm -> wk_ctx/wv_ctx -> k_ctx head norm -> rope -> cache row at the
+  committed position.
+
+### Remaining work + expected cost
+
+1. **Verify path (T<=4 first).** A verify batch is a normal prefill chunk
+   with `T` draft tokens; the 4-row conv history rings already tolerate
+   T<=4, so no ring restore is needed (rejected KV rows are ignored once
+   `st->pos` is rolled back).  Need per-row logits: run the output mix /
+   norm / lmhead over all T rows into `[T][vocab]` (the existing kernels
+   already accept T) and compare greedy argmax per row; accept
+   `k = first mismatch`, bonus = argmax of the last accepted row.
+   Measured cost today: T=5 verify ~71 ms + draft ~6 ms for 2.96 accepted
+   tokens = neutral.  Porting the decode fusions to T (pre-attn/conv pair/
+   residual/ring) is what makes it win: fixed 34 -> ~22 ms gives ~45 tok/s
+   (+12-15%).
+2. **Trunk taps.** Copy `x` at the entry of visits 5/23/41 and the final
+   normed hidden into a per-chunk tap buffer.  For drafter priming keep a
+   1024-token ring of (token, 4 taps) as in the reference, instead of the
+   whole prompt.
+3. **Drafter Metal graph.** Reuse the Q8 matvec/norm/rope kernels; add
+   (a) ctx-mix + K/V injection, (b) 8-row block attention over
+   [context ring | block] (non-causal, 3 query heads per KV head), (c) the
+   Markov chain (BF16 matvecs) and per-slot sampling.  The drafter's LM
+   head is the target's output tensor (201024x2304 Q8), so one 8-row head
+   pass costs ~1.7 ms; markov_w2 is 102 MB BF16 per draft slot.
+4. **Cycle loop.** Anchor -> drafter drafts -> verify batch -> accept ->
+   inject the accepted anchor's ctx K/V -> repeat.  Greedy only first.
+
+Reference measurement on this machine (llama.cpp PR #32218, same
+checkpoint): 33.1 -> 39.6 tok/s, mean accepted length 2.96, per-position
+acceptance (0.70, 0.48, 0.30, 0.26, 0.22) at n_max=5.
