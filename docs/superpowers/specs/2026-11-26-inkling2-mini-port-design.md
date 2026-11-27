@@ -1023,3 +1023,58 @@ eightfold) measured *slower*: pre_ctrl 293 -> 688 ms and ffn_ctrl 147 ->
 more in dispatch ramp than the saved traffic, and the per-token form is
 kept.  Beating it needs a 32-token batch kernel that keeps the rank
 accumulators in registers, not more chunking.
+
+### DSpark verdict (2026-11-27)
+
+The drafter was not ported, and the numbers say it should not be until the
+verify path changes class.  Measured verify scaling is 20.5 + 9.0*N ms.
+With llama.cpp's acceptance profile (0.76, 0.64, 0.44, 0.36, 0.32 per
+position) a cycle that drafts k tokens and verifies k+1 rows costs:
+
+| drafts k | accepted | verify ms | cycle at 3 ms draft | tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.76 | 35.9 | 38.9 | 45 |
+| 2 | 2.40 | 45.2 | 48.2 | 50 |
+| 3 | 2.84 | 54.7 | 57.7 | 49 |
+| 5 | 3.52 | 74.3 | 77.3 | 46 |
+
+Against 45.0 tok/s of plain decode that is +11% at best, before the
+drafter's own cost is counted honestly: one 8-row block through three
+Q2_K layers plus the draft vocabulary projection re-reads ~420 MB per
+cycle (318 MB of it the target's lm head), so 2-3 ms is optimistic.  The
+reason llama.cpp gains 23% here is that its verify scales at ~7 ms/row
+against our 9, i.e. its expert GEMV is relatively faster, not its drafter
+better.
+
+The marginal verify row is one token's worth of routed-expert weights
+(1.25 GB at ~140 GB/s), so the fix is the same one decode needs: a
+cheaper expert GEMV.  Until then a port is ~1500 lines of drafter graph
+(3 layers, per-layer context K/V from four target taps, Markov head,
+joint projection, mask embeddings, speculation loop) bought with a
+break-even return.
+
+Also measured: running the routed experts through the grouped prefill
+GEMM for a verification batch (T=6) is *slower* (127 ms against 74 ms).
+With six tokens the union of selected experts is ~41 for 48 pairs, so
+there is almost nothing to deduplicate, and the 8-token MMA tile is
+mostly empty; the pair GEMV stays.
+
+### Final state (2026-11-27)
+
+| | GSQ IQ3_S |
+| --- | ---: |
+| decode, ctx 256 | 45.0 tok/s (39.4 before) |
+| decode, 4K prompt | 41.1 (35.5) |
+| decode, 8K prompt | 39.2-39.6 (34.3) |
+| decode, 29.4K prompt | 34.8-36.0 (31.9) |
+| decode, 64.8K prompt | 27.6 (26.0) |
+| prefill, 4K | 17.3 s (28.2) |
+| prefill, 8K | 37.2 s (58.0) |
+| prefill, 29.4K | 110 s (164-187) |
+| prefill, 64.8K | 373 s (493) |
+| six-row verify | 74.2 ms (83.7) |
+| payload roundtrip | 0 maxdiff |
+
+Every kernel change except the memory-bound prefill tiles keeps the
+greedy prompt logits bit identical; verify reports 0 argmax mismatches
+(maxdiff 1.1e-5) and the paged payload round-trips exactly.
