@@ -651,3 +651,44 @@ Drafter facts (from the Q8 GGUF metadata and llama.cpp PR #32218):
 Reference measurement on this machine (llama.cpp PR #32218, same
 checkpoint): 33.1 -> 39.6 tok/s, mean accepted length 2.96, per-position
 acceptance (0.70, 0.48, 0.30, 0.26, 0.22) at n_max=5.
+
+### Batched verify measurements (2026-11-27)
+
+`DS4_INK_VERIFY_TEST=1` compares a 4-row batched verify against a
+sequential decode of the same ids: 0 argmax mismatches over all 4 rows,
+max logit difference 0.054 (batched vs single-row kernels), and
+trim+restore returns the exact pre-verify argmax.
+
+Cost of a 4-token verify batch (stage sum, split MoE path):
+
+| stage | ms |
+| --- | --- |
+| MoE | 40.2 |
+| pre-ctrl (loop controls) | 8.4 |
+| ffn-ctrl | 5.6 |
+| qkv | 3.9 |
+| attn-out | 3.5 |
+| pre-attn | 2.3 |
+| attention + rest | 3.0 |
+| **total** | **66.7** (74-79 wall) |
+
+Why MTP has a low ceiling here:
+
+- the IQ4 MoE is bandwidth-bound *per (token, expert) pair*: 4.47 MB per
+  pair at ~186 GB/s, i.e. ~24 us per pair, and a verified token selects
+  its own 8 of 128 experts.  At T=4 only ~11% of the 32 selections
+  overlap, so batching cannot amortize the MoE; it is linear in T.
+- the only amortizable part is the dense weight traffic (~15 ms/token
+  single-row -> ~4 ms/row at T=4).
+- best-case cycle with a fully fused verify: 4 rows x ~13 ms + ~6 ms
+  drafter = 58 ms for ~2.48 emitted tokens (n_max=3, reference
+  acceptance), i.e. ~23.4 ms/token = ~43 tok/s, only ~+7% over the
+  current 40.  With the current unfused verify it is a net loss.
+- llama.cpp's 1.2x comes from the same dense amortization plus a faster
+  batched MoE; its reference cycle is 74 ms for 2.96 tokens on a 30 ms
+  decode (1.2x), not a large win either.
+
+Conclusion: porting the drafter before making the batched MoE/dense path
+cheaper would spend a large effort for a single-digit percentage.  The
+higher-value next steps are a faster IQ4 expert kernel (helps decode,
+prefill and verify) or finalizing the parity work.
