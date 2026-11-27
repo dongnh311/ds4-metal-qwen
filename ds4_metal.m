@@ -24471,7 +24471,7 @@ int ds4_gpu_inkling2_mix_multi_tensor(
         [enc setBuffer:qbuf offset:(NSUInteger) inner_offset atIndex:6];
         [enc setBuffer:obuf offset:ds4_gpu_tensor_offset(out) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(nq, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+             threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
         if (!ds4_gpu_finish_command_buffer(cb, owned, "Inkling depth mix gather")) return 0;
     }

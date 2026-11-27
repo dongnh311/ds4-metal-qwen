@@ -1265,15 +1265,22 @@ kernel void kernel_inkling2_mix_multi(
         device       float * out   [[buffer(7)]],
         uint tgpig  [[threadgroup_position_in_grid]],
         ushort ti   [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort warp [[simdgroup_index_in_threadgroup]],
         ushort ntg  [[threads_per_threadgroup]]) {
-    threadgroup float red[256];
+    /* One pass per token: each state's RMS and its query dot share the same
+     * row, so both partial sums ride one strided read and are reduced with
+     * warp shuffles instead of a barrier per tree step (the old form ran ten
+     * such reductions, each with eight barriers, on a single threadgroup). */
+    threadgroup float red_ss[8][32];
+    threadgroup float red_dot[8][32];
     threadgroup float norm_scale[8];
-    threadgroup float scores[8];
     threadgroup float weights[8];
 
     const int qi = (int) (tgpig % (uint) args.nq);
     const int E  = args.E;
-    const int ns = args.n_states;
+    const int ns = min(args.n_states, 8);
+    const int nwarp = ntg / 32u;
 
     device const float *row0 = s0;
     device const float *row1 = s1;
@@ -1283,38 +1290,31 @@ kernel void kernel_inkling2_mix_multi(
 #define INK_MIX_ROW(S) ((S) == 0 ? row0 : (S) == 1 ? row1 : \
                         (S) == 2 ? row2 : (S) == 3 ? row3 : row4)
 
-    for (int s = 0; s < ns; ++s) {
-        float ss = 0.0f;
-        device const float *row = INK_MIX_ROW(s);
-        for (int e = ti; e < E; e += ntg) ss += row[e] * row[e];
-        red[ti] = ss;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int stride = ntg / 2; stride > 0; stride >>= 1) {
-            if (ti < stride) red[ti] += red[ti + stride];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (ti == 0) norm_scale[s] = rsqrt(red[0] / (float) E + args.eps);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
+    float ss[8], dt[8];
+    for (int s = 0; s < ns; ++s) { ss[s] = 0.0f; dt[s] = 0.0f; }
     device const float *qv = query + (uint64_t) qi * E;
-    for (int s = 0; s < ns; ++s) {
-        float dot = 0.0f;
-        device const float *row = INK_MIX_ROW(s);
-        for (int e = ti; e < E; e += ntg) dot += row[e] * norm_scale[s] * qv[e];
-        red[ti] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int stride = ntg / 2; stride > 0; stride >>= 1) {
-            if (ti < stride) red[ti] += red[ti + stride];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int e = ti; e < E; e += ntg) {
+        const float q = qv[e];
+        for (int s = 0; s < ns; ++s) {
+            const float r = INK_MIX_ROW(s)[e];
+            ss[s] += r * r;
+            dt[s] += r * q;
         }
-        if (ti == 0) scores[s] = red[0] * args.score_scale;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
+    for (int s = 0; s < ns; ++s) {
+        const float a = simd_sum(ss[s]), b = simd_sum(dt[s]);
+        if (lane == 0) { red_ss[s][warp] = a; red_dot[s][warp] = b; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ti == 0) {
-        float mx = -1e30f;
-        for (int s = 0; s < ns; ++s) mx = max(mx, scores[s]);
+        float scores[8], mx = -1e30f;
+        for (int s = 0; s < ns; ++s) {
+            float a = 0.0f, b = 0.0f;
+            for (int w = 0; w < nwarp; ++w) { a += red_ss[s][w]; b += red_dot[s][w]; }
+            norm_scale[s] = rsqrt(a / (float) E + args.eps);
+            scores[s] = b * norm_scale[s] * args.score_scale;
+            mx = max(mx, scores[s]);
+        }
         float sum = 0.0f;
         for (int s = 0; s < ns; ++s) {
             weights[s] = exp(scores[s] - mx);
