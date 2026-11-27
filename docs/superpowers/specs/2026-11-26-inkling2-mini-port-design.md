@@ -1007,11 +1007,18 @@ timing showed the work was not where the model shape suggests:
 | prefill | before | after |
 | --- | ---: | ---: |
 | 4K prompt | 28.2 s | **17.3 s** |
-| 8K prompt | 58.0 s | 40 s |
+| 8K prompt | 58.0 s | **37.2 s** |
 | 29.4K prompt | 164-187 s | **112 s** |
 
 Decode is untouched by both (it stays on the GEMV paths) and the prompt
 logits are bit identical.  The remaining prefill time is the expert GEMM
 (59%) and the relative-bias attention (22%); the loop control still
 re-reads its 2.4 MB of gain/forget/down weights once per token because
-the batched form only covers eight rows, which is the next 4-5%.
+the batched form only covers eight rows.
+
+Running that control in eight-token groups (which cuts its weight traffic
+eightfold) measured *slower*: pre_ctrl 293 -> 688 ms and ffn_ctrl 147 ->
+444 ms.  Each group is only 64 threadgroups, so 245 of them per call pay
+more in dispatch ramp than the saved traffic, and the per-token form is
+kept.  Beating it needs a 32-token batch kernel that keeps the rank
+accumulators in registers, not more chunking.
