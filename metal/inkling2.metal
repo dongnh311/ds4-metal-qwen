@@ -1349,36 +1349,44 @@ kernel void kernel_inkling2_control(
         device       float * out    [[buffer(6)]],
         uint tgpig  [[threadgroup_position_in_grid]],
         ushort ti   [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort warp [[simdgroup_index_in_threadgroup]],
         ushort ntg  [[threads_per_threadgroup]]) {
-    threadgroup float red[1024];
+    threadgroup float red[32];
     threadgroup float gate[64];
+    threadgroup float scale;
 
     const uint64_t row = (uint64_t) tgpig * args.E;
     const int E = args.E;
     const int R = args.rank;
+    const int nwarps = ntg / 32u;
 
+    /* Warp reductions: the RMS and each rank's 2E dot used to run as one
+     * thread per row and per rank, so a prefill token held a whole
+     * threadgroup with 64 active threads and a 4608-step serial chain. */
     float ss = 0.0f;
     for (int i = ti; i < E; i += ntg) {
         ss += cur[row + i] * cur[row + i] + msg[row + i] * msg[row + i];
     }
-    red[ti] = ss;
+    ss = simd_sum(ss);
+    if (lane == 0) red[warp] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int stride = ntg / 2; stride > 0; stride >>= 1) {
-        if (ti < stride) red[ti] += red[ti + stride];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ti == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < nwarps; ++w) tot += red[w];
+        scale = rsqrt(tot / (float)(2 * E) + args.eps);
     }
-    threadgroup float scale;
-    if (ti == 0) scale = rsqrt(red[0] / (float)(2 * E) + args.eps);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (int r = ti; r < R; r += ntg) {
-        float acc = 0.0f;
+    for (int r = warp; r < R; r += nwarps) {
         device const float * dr = down + (uint64_t) r * 2 * E;
-        for (int i = 0; i < E; ++i) {
+        float acc = 0.0f;
+        for (int i = lane; i < E; i += 32) {
             acc += dr[i] * cur[row + i];
             acc += dr[E + i] * msg[row + i];
         }
-        gate[r] = acc * scale;
+        acc = simd_sum(acc);
+        if (lane == 0) gate[r] = acc * scale;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
