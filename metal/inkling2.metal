@@ -266,37 +266,40 @@ kernel void kernel_inkling2_pre_attn(
         device       float * vhist  [[buffer(12)]],
         uint tgpig [[threadgroup_position_in_grid]],
         ushort lane [[thread_index_in_simdgroup]],
-        ushort ti   [[thread_index_in_threadgroup]]) {
-    const int g = (int) tgpig;
+        ushort warp [[simdgroup_index_in_threadgroup]],
+        ushort ntg  [[threads_per_threadgroup]]) {
+    /* One warp per row: the norm and the writeback are strided across the
+     * lanes, so the row's 128 values load and store as contiguous lines.  The
+     * old form owned a whole row per thread and ran one thread per group. */
+    const int g = (int) tgpig * (int) (ntg / 32u) + (int) warp;
     if (g < args.q_rows) {
-        if (ti != 0) return;
         device float *x = q + (uint64_t) g * args.q_n;
-        device const float *s =
-            q_scale + (uint64_t) (g % args.q_heads) * args.q_n;
+        device const float *s = q_scale + (uint64_t) (g % args.q_heads) * args.q_n;
         float ss = 0.0f;
-        for (int i = 0; i < args.q_n; ++i) {
+        for (int i = (int) lane; i < args.q_n; i += 32) {
             const float v = x[i] * s[i];
             ss += v * v;
         }
+        ss = simd_sum(ss);
         const float norm = sqrt(ss);
         const float f = norm > args.q_threshold ? args.q_threshold / norm : 1.0f;
-        for (int i = 0; i < args.q_n; ++i) x[i] = (x[i] * s[i]) * f;
+        for (int i = (int) lane; i < args.q_n; i += 32) x[i] = (x[i] * s[i]) * f;
         return;
     }
     int base = args.q_rows;
     if (g < base + args.k_rows) {
-        if (ti != 0) return;
         const int row = g - base;
         device float *x = kc + (uint64_t) row * args.k_n;
         float ss = 0.0f;
-        for (int i = 0; i < args.k_n; ++i) ss += x[i] * x[i];
+        for (int i = (int) lane; i < args.k_n; i += 32) ss += x[i] * x[i];
+        ss = simd_sum(ss);
         const float norm = sqrt(ss);
         const float f = norm > args.q_threshold ? args.q_threshold / norm : 1.0f;
         const uint64_t kvb = (uint64_t) args.kv_slot * args.kv_dim +
                              (uint64_t) row * args.k_n;
         const uint64_t hb = (uint64_t) args.hist_slot * args.kv_dim +
                             (uint64_t) row * args.k_n;
-        for (int i = 0; i < args.k_n; ++i) {
+        for (int i = (int) lane; i < args.k_n; i += 32) {
             const float v = x[i] * f;
             x[i] = v;
             if (args.kv_f16) ((device half *) kcache)[kvb + i] = (half) v;
@@ -307,19 +310,19 @@ kernel void kernel_inkling2_pre_attn(
     }
     base += args.k_rows;
     if (g < base + args.r_rows) {
-        if (ti != 0) return;
         const int row = g - base;
         device float *x = r + (uint64_t) row * args.r_n;
         device const float *s =
             r_scale + (uint64_t) (row % args.r_heads) * args.r_n;
         float ss = 0.0f;
-        for (int i = 0; i < args.r_n; ++i) {
+        for (int i = (int) lane; i < args.r_n; i += 32) {
             const float v = x[i] * s[i];
             ss += v * v;
         }
+        ss = simd_sum(ss);
         const float norm = sqrt(ss);
         const float f = norm > args.r_threshold ? args.r_threshold / norm : 1.0f;
-        for (int i = 0; i < args.r_n; ++i) x[i] = (x[i] * s[i]) * f;
+        for (int i = (int) lane; i < args.r_n; i += 32) x[i] = (x[i] * s[i]) * f;
         return;
     }
     base += args.r_rows;
@@ -339,9 +342,9 @@ kernel void kernel_inkling2_pre_attn(
         float4 v = ((device float4 *) x)[lane];
         v *= scale;
         ((device float4 *) x)[lane] = v;
-        const uint64_t base = (uint64_t) row * args.v_n + (uint64_t) lane * 4u;
-        const uint64_t kvb = (uint64_t) args.kv_slot * args.kv_dim + base;
-        const uint64_t hb = (uint64_t) args.hist_slot * args.kv_dim + base;
+        const uint64_t base_off = (uint64_t) row * args.v_n + (uint64_t) lane * 4u;
+        const uint64_t kvb = (uint64_t) args.kv_slot * args.kv_dim + base_off;
+        const uint64_t hb = (uint64_t) args.hist_slot * args.kv_dim + base_off;
         if (args.kv_f16) {
             ((device half *) vcache)[kvb + 0] = (half) v.x;
             ((device half *) vcache)[kvb + 1] = (half) v.y;
@@ -353,10 +356,10 @@ kernel void kernel_inkling2_pre_attn(
             vcache[kvb + 2] = v.z;
             vcache[kvb + 3] = v.w;
         }
-        vhist[hb + 0] = vraw[base + 0];
-        vhist[hb + 1] = vraw[base + 1];
-        vhist[hb + 2] = vraw[base + 2];
-        vhist[hb + 3] = vraw[base + 3];
+        vhist[hb + 0] = vraw[base_off + 0];
+        vhist[hb + 1] = vraw[base_off + 1];
+        vhist[hb + 2] = vraw[base_off + 2];
+        vhist[hb + 3] = vraw[base_off + 3];
     }
 }
 

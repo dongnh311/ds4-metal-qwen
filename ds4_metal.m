@@ -24910,9 +24910,9 @@ int ds4_gpu_inkling2_pre_attn_tensor(
         [enc setBuffer:vcbuf offset:ds4_gpu_tensor_offset(vcache) atIndex:10];
         [enc setBuffer:khbuf offset:ds4_gpu_tensor_offset(khist) atIndex:11];
         [enc setBuffer:vhbuf offset:ds4_gpu_tensor_offset(vhist) atIndex:12];
-        [enc dispatchThreadgroups:
-                MTLSizeMake((NSUInteger) q_rows + k_rows + r_rows + v_rows, 1, 1)
-             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        const NSUInteger pre_rows = (NSUInteger) q_rows + k_rows + r_rows + v_rows;
+        [enc dispatchThreadgroups:MTLSizeMake((pre_rows + 3u) / 4u, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         ds4_gpu_end_compute_encoder(cb, enc);
         if (!ds4_gpu_finish_command_buffer(cb, owned, "Inkling pre-attn")) return 0;
     }
