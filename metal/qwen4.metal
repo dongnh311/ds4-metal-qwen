@@ -3318,6 +3318,7 @@ kernel void kernel_qwen4_gsq_mv(
     switch (args.types[i]) {
     case 6: qwen4_gsq_mv_loop<6, R1>(row, x, args.in_dim, t0, nt, args.zero, tiisg, acc); break;
     case 11: qwen4_gsq_mv_loop<11, R1>(row, x, args.in_dim, t0, nt, args.zero, tiisg, acc); break;
+    case 12: qwen4_gsq_mv_loop<12, R1>(row, x, args.in_dim, t0, nt, args.zero, tiisg, acc); break;
     case 13: qwen4_gsq_mv_loop<13, R1>(row, x, args.in_dim, t0, nt, args.zero, tiisg, acc); break;
     case 14: qwen4_gsq_mv_loop<14, R1>(row, x, args.in_dim, t0, nt, args.zero, tiisg, acc); break;
     case 17: qwen4_gsq_mv_loop<17, R1>(row, x, args.in_dim, t0, nt, args.zero, tiisg, acc); break;
@@ -3333,6 +3334,55 @@ kernel void kernel_qwen4_gsq_mv(
         const float v = simd_sum(acc[t]);
         if (tiisg == 0 && t < nt) o[(uint64_t)(t0 + t) * args.out_rows[i] + local] = v;
     }
+}
+
+struct ds4_metal_args_inkling2_moe_gsq {
+    int32_t out_rows;
+    int32_t in_dim;
+    int32_t n_used;
+    int32_t per_pair;
+    int32_t type;
+    int32_t nsg;
+    uint64_t row_bytes;
+    uint64_t expert_stride;
+};
+
+/* Inkling routed-expert GEMV over the GSQ-RCO mixed types: one simdgroup per
+ * (pair, output row), with the token/expert pair from `ids` on the device.
+ * The dequantizer is shared with the dense qwen4 path, so a type only needs
+ * its qwen4_gsq_deq8 case (16 and 19 included). */
+kernel void kernel_inkling2_moe_gsq(
+        constant ds4_metal_args_inkling2_moe_gsq & args,
+        device const float * x   [[buffer(1)]],
+        device const char  * w   [[buffer(2)]],
+        device const int   * ids [[buffer(3)]],
+        device       float * dst [[buffer(4)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const int pair = (int) tgpig.z;
+    const int e = ids[pair];
+    const int t = pair / args.n_used;
+    const int row = (int) tgpig.x * args.nsg + (int) sgitg;
+    if (row >= args.out_rows) return;
+    const uint64_t xrow = args.per_pair ? (uint64_t) pair : (uint64_t) t;
+    device const float *xt = x + xrow * args.in_dim;
+    device const char *wr = w + (uint64_t) e * args.expert_stride +
+                            (uint64_t) row * args.row_bytes;
+    float acc[1];
+    switch (args.type) {
+    case 16: qwen4_gsq_mv_loop<16, 1>(wr, xt, args.in_dim, 0, 1, 0, tiisg, acc); break;
+    case 17: qwen4_gsq_mv_loop<17, 1>(wr, xt, args.in_dim, 0, 1, 0, tiisg, acc); break;
+    case 18: qwen4_gsq_mv_loop<18, 1>(wr, xt, args.in_dim, 0, 1, 0, tiisg, acc); break;
+    case 19: qwen4_gsq_mv_loop<19, 1>(wr, xt, args.in_dim, 0, 1, 0, tiisg, acc); break;
+    case 20: qwen4_gsq_mv_loop<20, 1>(wr, xt, args.in_dim, 0, 1, 0, tiisg, acc); break;
+    case 21: qwen4_gsq_mv_loop<21, 1>(wr, xt, args.in_dim, 0, 1, 0, tiisg, acc); break;
+    case 22: qwen4_gsq_mv_loop<22, 1>(wr, xt, args.in_dim, 0, 1, 0, tiisg, acc); break;
+    case 42: qwen4_gsq_mv_loop<42, 1>(wr, xt, args.in_dim, 0, 1, 0, tiisg, acc); break;
+    default: qwen4_gsq_mv_loop<30, 1>(wr, xt, args.in_dim, 0, 1, 0, tiisg, acc); break;
+    }
+    const float v = simd_sum(acc[0]);
+    if (tiisg == 0) dst[(uint64_t) pair * args.out_rows + row] = v;
 }
 
 #define QWEN4_GSQ_MV_SIG constant ds4_metal_args_qwen4_gemv &, device const float *, device const char *, \
@@ -4859,6 +4909,52 @@ static inline void qwen4_gsq_deq8(device const char *row, uint b, uint q, uint t
         }
         return;
     }
+    if (type == 16) {   /* IQ2_XXS: 66-byte super-blocks, four 32-value groups */
+        const uint ib32 = b % 8;
+        device const uchar *blk = (device const uchar *)(row + (uint64_t)(b / 8) * 66);
+        device const uchar *q8 = blk + 2 + 8 * ib32;
+        const uint aux1 = (uint) q8[4] | ((uint) q8[5] << 8) |
+                          ((uint) q8[6] << 16) | ((uint) q8[7] << 24);
+        const float db = (float)(*(device const half *)blk) *
+                         (0.5f + (float)(aux1 >> 28)) * 0.25f;
+        constant const uchar *grid = (constant const uchar *)(ds4_metal_iq2xxs_grid + q8[q]);
+        const uint signs = ds4_metal_ksigns_iq2xs[(aux1 >> (7u * q)) & 127u];
+        for (uint i = 0; i < 8; i++) {
+            v[i] = db * (float) grid[i] * ((signs >> i) & 1u ? -1.0f : 1.0f);
+        }
+        return;
+    }
+    if (type == 12) {   /* Q4_K: 144-byte super-blocks, 6-bit scale/min pairs */
+        const uint g = b % 8, l = q * 8;
+        device const uchar *blk = (device const uchar *)(row + (uint64_t)(b / 8) * 144);
+        const float d = (float)(*(device const half *)blk), dmin = (float)(*(device const half *)(blk + 2));
+        device const uchar *sc = blk + 4;
+        uint s, mn;
+        if (g < 4) { s = sc[g] & 63u; mn = sc[g + 4] & 63u; }
+        else { s = (sc[g + 4] & 0xFu) | ((sc[g - 4] & 0xC0u) >> 2); mn = (sc[g + 4] >> 4) | ((sc[g] & 0xC0u) >> 2); }
+        const float ds = d * (float)s, dm = dmin * (float)mn;
+        device const uchar *qs = blk + 16 + (g >> 1) * 32 + l;
+        const uint shift = (g & 1u) * 4u;
+        for (uint i = 0; i < 8; i++) v[i] = ds * (float)((qs[i] >> shift) & 0xFu) - dm;
+        return;
+    }
+    if (type == 19) {   /* IQ1_S: 50-byte super-blocks, grid + signed delta */
+        const uint ib32 = b % 8;
+        device const uchar *blk = (device const uchar *)(row + (uint64_t)(b / 8) * 50);
+        const uint qh = (uint) blk[34 + 2 * ib32] |
+                        ((uint) blk[35 + 2 * ib32] << 8);
+        const float dl = (float)(*(device const half *)blk) *
+                         (float)(2u * ((qh >> 12) & 7u) + 1u);
+        const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+        const uint idx = (uint) blk[2 + 4 * ib32 + q] |
+                         (((qh >> (3u * q)) & 7u) << 8);
+        const ulong g = ds4_metal_iq1s_grid[idx];
+        for (uint i = 0; i < 8; i++) {
+            const int gv = (int)(signed char)((g >> (8u * i)) & 0xFFu);
+            v[i] = dl * (float) gv + dl * delta;
+        }
+        return;
+    }
     if (type == 14) {   /* Q6_K */
         const uint g = b % 8, h = g / 4, k = g % 4, l = q * 8;
         device const uchar *blk = (device const uchar *)(row + (uint64_t)(b / 8) * 210);
@@ -4904,7 +5000,7 @@ static inline void qwen4_mm_stage8(device const char *row, uint b, uint q, uint 
         for (uint i = 0; i < 8; i++) dst[i] = (D)(ds * (float)((qs[i] >> shift) & 0xFu) - dm);
         return;
     }
-    if (type == 6 || type == 11 || type == 13 || type == 14 || type == 17 || type == 18 || (type >= 20 && type <= 23) || type == 42) {
+    if (type == 6 || type == 11 || type == 13 || type == 14 || type == 17 || type == 18 || type == 19 || (type >= 20 && type <= 23) || type == 42) {
         float v[8];
         qwen4_gsq_deq8(row, b, q, type, v);
         for (uint i = 0; i < 8; i++) dst[i] = (D)v[i];

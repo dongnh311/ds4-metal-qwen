@@ -1266,6 +1266,17 @@ typedef struct {
     int32_t q8;
 } ds4_gpu_inkling2_moe_situ_args;
 
+typedef struct {
+    int32_t  out_rows;
+    int32_t  in_dim;
+    int32_t  n_used;
+    int32_t  per_pair;
+    int32_t  type;
+    int32_t  nsg;
+    uint64_t row_bytes;
+    uint64_t expert_stride;
+} ds4_gpu_inkling2_moe_gsq_args;
+
 /* IQ4_NL routed-expert MoE.  x is [T][E] post-FFN-norm, router [n_expert][E]
  * f32, bias [n_expert] f32, gate_up [n_expert][2*ff][E] IQ4_NL, down
  * [n_expert][E][ff] IQ4_NL.  out [T][E] f32; the router weights are the
@@ -1285,6 +1296,7 @@ int ds4_gpu_inkling2_moe_tensor(
         uint32_t                n_used,
         uint32_t                ff,
         uint32_t                expert_type,
+        uint32_t                down_type,
         float                   situ_beta,
         float                   situ_linear_beta,
         float                   route_scale);

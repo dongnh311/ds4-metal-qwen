@@ -138,6 +138,7 @@ static void ink_ref_gpu_moe_test(const ds4_model *m, const float *x,
                 l->ink.ffn_gate_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
                 T, E, DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_N_FF_EXP,
                 l->ink.ffn_gate_up_exps->type,
+                l->ffn_down_exps->type,
                 DS4_SITU_BETA, DS4_SITU_LINEAR_BETA, DS4_ROUTE_SCALE);
         float *out = xmalloc((size_t)bytes);
         double maxdiff = 0.0;

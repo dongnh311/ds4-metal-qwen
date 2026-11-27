@@ -257,19 +257,114 @@ static int ink_gpu_mm(const ds4_model *m, ds4_gpu_tensor *out,
                       uint64_t out_dim, const ds4_gpu_tensor *x, uint32_t T) {
     static int prof = -1;
     if (prof < 0) prof = getenv("DS4_INK_CPU_PROFILE") != NULL;
-    if (!prof) {
-        return ds4_gpu_matmul_q8_0_tensor(out, m->map, m->size,
-                                          w->abs_offset, in_dim, out_dim, x, T);
-    }
+    /* The GSQ-RCO pack mixes Q4_K/Q5_K/Q6_K/IQ4_XS (attention) and BF16
+     * (relation/sink/conv) with the Q8_0 tensors of the earlier packs.  The
+     * Qwen4 dense kernels already cover that set: one GEMV for a short
+     * batch, the tiled GEMM for prefill. */
     struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    const int rc = ds4_gpu_matmul_q8_0_tensor(out, m->map, m->size,
-                                              w->abs_offset, in_dim, out_dim, x, T);
+    if (!prof) clock_gettime(CLOCK_MONOTONIC, &t0);
+    int rc;
+    if (w->type == DS4_TENSOR_Q8_0) {
+        rc = ds4_gpu_matmul_q8_0_tensor(out, m->map, m->size,
+                                        w->abs_offset, in_dim, out_dim, x, T);
+    } else if (T <= 8u) {
+        ds4_gpu_tensor *outs[1] = { out };
+        const uint64_t offs[1] = { w->abs_offset };
+        const uint32_t types[1] = { w->type };
+        const uint32_t rows[1] = { (uint32_t)out_dim };
+        rc = ds4_gpu_qwen4_multi_gemv_tensor(x, T, (uint32_t)in_dim, 1,
+                                             outs, m->map, m->size,
+                                             offs, types, rows);
+    } else {
+        rc = ds4_gpu_qwen4_dense_mm_tensor(out, x, m->map, m->size,
+                                           w->abs_offset, w->type, T,
+                                           (uint32_t)in_dim,
+                                           (uint32_t)out_dim);
+    }
+    if (rc == 0) {
+        fprintf(stderr, "inkgraph mm failed: %.*s type %u %" PRIu64 "x%" PRIu64 " T %u\n",
+                (int)w->name.len, w->name.ptr, w->type, in_dim, out_dim, T);
+    }
+    if (!prof) return rc;
     clock_gettime(CLOCK_MONOTONIC, &t1);
     g_ink_mm_cpu_ms += (t1.tv_sec - t0.tv_sec) * 1000.0 +
                        (t1.tv_nsec - t0.tv_nsec) / 1e6;
     g_ink_mm_cpu_n++;
     return rc;
+}
+
+/* Vocabulary projection, type-aware for the GSQ-RCO output head (Q5_K). */
+static int ink_gpu_head(const ds4_model *m, const ds4_tensor *w,
+                        ds4_gpu_tensor *logits, const ds4_gpu_tensor *x,
+                        uint64_t in_dim, uint32_t T) {
+    if (w->type == DS4_TENSOR_Q8_0) {
+        return ds4_gpu_matmul_q8_0_tensor(logits, m->map, m->size,
+                                          w->abs_offset, in_dim,
+                                          DS4_N_VOCAB, x, T);
+    }
+    if (T <= 8u) {
+        ds4_gpu_tensor *outs[1] = { logits };
+        const uint64_t offs[1] = { w->abs_offset };
+        const uint32_t types[1] = { w->type };
+        const uint32_t rows[1] = { DS4_N_VOCAB };
+        return ds4_gpu_qwen4_multi_gemv_tensor(x, T, (uint32_t)in_dim, 1,
+                                               outs, m->map, m->size,
+                                               offs, types, rows);
+    }
+    return ds4_gpu_qwen4_dense_mm_tensor(logits, x, m->map, m->size,
+                                         w->abs_offset, w->type, T,
+                                         (uint32_t)in_dim, DS4_N_VOCAB);
+}
+
+static float ink_bf16_to_f32(uint16_t h) {
+    const uint32_t u = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+/* Token embedding, type-aware: the Q8_0 packs keep the GPU gather, the
+ * GSQ-RCO pack stores BF16 rows and dequantizes the (few) batch rows here. */
+static int ink_gpu_embed(const ds4_model *m, const ds4_weights *w,
+                         ds4_gpu_tensor *out, const ds4_gpu_tensor *tokens,
+                         int token, uint32_t T, uint64_t E) {
+    const ds4_tensor *emb = w->token_embd;
+    if (!emb) return 0;
+    if (emb->type == DS4_TENSOR_Q8_0) {
+        return tokens
+            ? ds4_gpu_embed_tokens_q8_0_tensor(out, tokens, m->map, m->size,
+                                               emb->abs_offset, DS4_N_VOCAB, T, (uint32_t)E)
+            : ds4_gpu_embed_token_q8_0_tensor(out, m->map, m->size,
+                                              emb->abs_offset, DS4_N_VOCAB,
+                                              (uint32_t)token, (uint32_t)E);
+    }
+    if (emb->type != DS4_TENSOR_BF16 || T == 0 || E == 0) return 0;
+    int32_t *ids = xmalloc((size_t)T * sizeof(int32_t));
+    if (tokens) {
+        if (!ds4_gpu_tensor_read(tokens, 0, ids, (uint64_t)T * sizeof(int32_t))) {
+            free(ids);
+            return 0;
+        }
+    } else {
+        ids[0] = token;
+    }
+    const uint16_t *base = (const uint16_t *)((const uint8_t *)m->map + emb->abs_offset);
+    float *rows = xmalloc((size_t)T * (size_t)E * sizeof(float));
+    int ok = 1;
+    for (uint32_t t = 0; ok && t < T; t++) {
+        if (ids[t] < 0 || (uint32_t)ids[t] >= DS4_N_VOCAB) {
+            ok = 0;
+            break;
+        }
+        const uint16_t *src = base + (uint64_t)(uint32_t)ids[t] * E;
+        float *dst = rows + (uint64_t)t * E;
+        for (uint64_t i = 0; i < E; i++) dst[i] = ink_bf16_to_f32(src[i]);
+    }
+    if (ok) ok = ds4_gpu_tensor_write(out, 0, rows,
+                                     (uint64_t)T * E * sizeof(float)) != 0;
+    free(rows);
+    free(ids);
+    return ok;
 }
 
 enum { INK_TRACE_STAGES = 8 };
@@ -367,6 +462,8 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
         }
     }
 
+    const int sdbg = getenv("DS4_INK_STAGE_DEBUG") != NULL;
+    if (sdbg) ink_gpu_debug_row("qin", c->qin, 0, E);
     if (tdbg && !ink_gpu_trace_copy(c, c->qin, 1)) return 0;
     if (!ink_gpu_mm(m, c->q, l->attn_q, E64, q_dim, c->qin, T) ||
         !ink_gpu_mm(m, c->k, l->attn_k, E64, kv_dim, c->kin, T) ||
@@ -375,6 +472,11 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
         return 0;
     }
     if (pprof) (void) ds4_gpu_stage_flush("ink", "qkv", visit, c->pos0, T);
+    if (sdbg) {
+        ink_gpu_debug_row("q", c->q, 0, q_dim);
+        ink_gpu_debug_row("k", c->k, 0, kv_dim);
+        ink_gpu_debug_row("r", c->r, 0, rel * H);
+    }
 
     const uint64_t dyn_dim = (uint64_t)DS4_N_SCONV * KV;
     if (full) {
@@ -460,6 +562,9 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
     if (pprof) (void) ds4_gpu_stage_flush("ink", "pre_attn", visit, c->pos0, T);
     if (!ink_gpu_mm(m, c->sink, l->ink.attn_sink_proj, E64, H, c->qin, T)) return 0;
 
+    if (sdbg) {
+        ink_gpu_debug_row("sink", c->sink, 0, H);
+    }
     if (!ds4_gpu_inkling2_attn_tensor(
             c->attn, c->q, attn_k, attn_v, c->r, c->sink, m->map, m->size,
             l->ink.attn_rel_bias->abs_offset, T, H, KV, (uint32_t)c->hd,
@@ -469,6 +574,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
         return 0;
     }
     if (pprof) (void) ds4_gpu_stage_flush("ink", "attn", visit, c->pos0, T);
+    if (sdbg) ink_gpu_debug_row("attn", c->attn, 0, q_dim);
 
     if (c->chunked && c->st && !full) {
         if (!ds4_gpu_inkling2_ring_store_tensor(
@@ -487,6 +593,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
         return 0;
     }
     if (pprof) (void) ds4_gpu_stage_flush("ink", "attn_out", visit, c->pos0, T);
+    if (sdbg) ink_gpu_debug_row("attnout", c->attnout, 0, E);
 
     if (c->dirs && c->steer_rank) {
         ds4_gpu_tensor *dirs = ds4_gpu_tensor_view(
@@ -560,10 +667,12 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
             l->ink.ffn_gate_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
             T, E, DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_N_FF_EXP,
             l->ink.ffn_gate_up_exps->type,
+            l->ffn_down_exps->type,
             DS4_SITU_BETA, DS4_SITU_LINEAR_BETA, DS4_ROUTE_SCALE)) {
         return 0;
     }
     if (pprof) (void) ds4_gpu_stage_flush("ink", "moe", visit, c->pos0, T);
+    if (sdbg) ink_gpu_debug_row("ffnout", c->ffn_out, 0, E);
     if (tdbg && !ink_gpu_trace_copy(c, c->ffn_out, 6)) return 0;
     ds4_gpu_tensor *fhist = (c->chunked && c->st) ? c->st->fhist[visit] : NULL;
     if (!ds4_gpu_inkling2_conv_tensor(
@@ -742,9 +851,7 @@ static int inkling2_gpu_forward_chunk(const ds4_model *m, const ds4_weights *w,
     const int prog = getenv("DS4_INK_GRAPH_PROGRESS") != NULL;
     if (prog) fprintf(stderr, "inkprog alloc ok T %d\n", T);
 
-    int ok = ds4_gpu_embed_tokens_q8_0_tensor(
-            c.x, c.tokens, m->map, m->size, w->token_embd->abs_offset,
-            DS4_N_VOCAB, (uint32_t)T, c.E);
+    int ok = ink_gpu_embed(m, w, c.x, c.tokens, 0, (uint32_t)T, c.E);
     if (ok && w->token_norm) {
         ok = ds4_gpu_rms_norm_weight_rows_tensor(
                 c.x, c.x, m->map, m->size, w->token_norm->abs_offset,
@@ -834,18 +941,14 @@ static int inkling2_gpu_forward_chunk(const ds4_model *m, const ds4_weights *w,
     }
     ds4_gpu_tensor *last = NULL;
     if (ok && all_logits) {
-        if (!ds4_gpu_matmul_q8_0_tensor(
-                c.logits, m->map, m->size, w->output->abs_offset, c.E,
-                DS4_N_VOCAB, c.norm, (uint64_t) T)) {
+        if (!ink_gpu_head(m, w->output, c.logits, c.norm, c.E, T)) {
             ok = 0;
         }
     } else if (ok && write_logits) {
         last = ds4_gpu_tensor_view(c.norm,
                 (uint64_t)(T - 1) * c.E * sizeof(float),
                 (uint64_t)c.E * sizeof(float));
-        if (!last || !ds4_gpu_matmul_q8_0_tensor(
-                c.logits, m->map, m->size, w->output->abs_offset, c.E,
-                DS4_N_VOCAB, last, 1)) {
+        if (!last || !ink_gpu_head(m, w->output, c.logits, last, c.E, 1)) {
             ok = 0;
         }
     }
@@ -1395,6 +1498,7 @@ static int ink_gpu_layer_decode(ink_gpu_ctx *c, ink_gpu_state *st,
             l->ink.ffn_gate_up_exps->abs_offset, l->ffn_down_exps->abs_offset,
             1, E, DS4_N_EXPERT, DS4_N_EXPERT_USED, DS4_N_FF_EXP,
             l->ink.ffn_gate_up_exps->type,
+            l->ffn_down_exps->type,
             DS4_SITU_BETA, DS4_SITU_LINEAR_BETA, DS4_ROUTE_SCALE)) {
         return 0;
     }
@@ -1441,9 +1545,7 @@ static int inkling2_gpu_decode(const ds4_model *m, const ds4_weights *w,
         if (dbg) fprintf(stderr, "inkgraph decode begin_commands failed\n");
         return 1;
     }
-    int ok = ds4_gpu_embed_token_q8_0_tensor(
-            c.x, m->map, m->size, w->token_embd->abs_offset,
-            DS4_N_VOCAB, (uint32_t)token, c.E);
+    int ok = ink_gpu_embed(m, w, c.x, NULL, token, 1, c.E);
     if (ok && w->token_norm) {
         ok = ds4_gpu_rms_norm_weight_rows_tensor(
                 c.x, c.x, m->map, m->size, w->token_norm->abs_offset,
@@ -1519,9 +1621,7 @@ static int inkling2_gpu_decode(const ds4_model *m, const ds4_weights *w,
     if (getenv("DS4_METAL_GPU_STAGE_TIMESTAMPS")) {
         (void) ds4_gpu_stage_flush("ink", "outmix", 0, pos, 1);
     }
-    if (ok && !ds4_gpu_matmul_q8_0_tensor(
-            c.logits, m->map, m->size, w->output->abs_offset, c.E,
-            DS4_N_VOCAB, c.norm, 1)) {
+    if (ok && !ink_gpu_head(m, w->output, c.logits, c.norm, c.E, 1)) {
         ok = 0;
     }
     if (getenv("DS4_METAL_GPU_STAGE_TIMESTAMPS")) {

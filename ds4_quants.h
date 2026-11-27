@@ -11,6 +11,27 @@ static float dq_half(const uint8_t *p) {
     return f16_to_f32(h);
 }
 
+/* IQ1_S: 50-byte super-blocks (f16 d, 32 grid bytes, 8 f16 qh words) */
+static void dq_iq1_s(const uint8_t *p, uint64_t n, float *y) {
+    for (uint64_t b = 0; b < n / 256u; b++, p += 50u) {
+        const float d = dq_half(p);
+        const uint8_t *qs = p + 2u, *qh = p + 34u;
+        for (uint32_t ib32 = 0; ib32 < 8u; ib32++) {
+            uint16_t h;
+            memcpy(&h, qh + 2u * ib32, 2);
+            const float dl = d * (float)(2 * ((h >> 12) & 7u) + 1u);
+            const float delta = (h & 0x8000u) ? -0.125f : 0.125f;
+            for (uint32_t l = 0; l < 4u; l++) {
+                const uint8_t *grid = (const uint8_t *)(iq1s_grid + (qs[4u * ib32 + l] | (((h >> (3u * l)) & 7u) << 8)));
+                for (uint32_t j = 0; j < 8u; j++) {
+                    y[j] = dl * ((float)(int8_t)grid[j] + delta);
+                }
+                y += 8;
+            }
+        }
+    }
+}
+
 static void dq_iq2_xxs(const uint8_t *p, uint64_t n, float *y) {
     for (uint64_t b = 0; b < n / 256u; b++, p += 66u) {
         const float d = dq_half(p);

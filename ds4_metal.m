@@ -23468,6 +23468,8 @@ static id<MTLBuffer> ds4_gpu_inkling2_moe_scratch(int slot, NSUInteger bytes) {
     return buffer;
 }
 
+static uint32_t qwen4_expert_row_bytes(uint32_t weight_type, uint32_t in_dim);
+
 int ds4_gpu_inkling2_moe_tensor(
         ds4_gpu_tensor       *out,
         const ds4_gpu_tensor *x,
@@ -23483,14 +23485,19 @@ int ds4_gpu_inkling2_moe_tensor(
         uint32_t                n_used,
         uint32_t                ff,
         uint32_t                expert_type,
+        uint32_t                down_type,
         float                   situ_beta,
         float                   situ_linear_beta,
         float                   route_scale) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
+    const int up_supported = expert_type == 8u || expert_type == 20u ||
+        expert_type == 16u || expert_type == 17u || expert_type == 18u ||
+        expert_type == 19u || expert_type == 21u || expert_type == 22u;
+    const int down_supported = down_type == 8u || down_type == 20u ||
+        down_type == 42u;
     if (!out || !x || T == 0 || E == 0 || E % 32u != 0 || ff == 0 ||
         ff % 32u != 0 || n_expert == 0 || n_expert > 256 || n_used == 0 ||
-        n_used > 16 || 2u * ff > 2304u ||
-        (expert_type != 20u && expert_type != 8u)) {
+        n_used > 16 || 2u * ff > 2304u || !up_supported || !down_supported) {
         return 0;
     }
     const int q8_0 = expert_type == 8u;
@@ -23507,9 +23514,15 @@ int ds4_gpu_inkling2_moe_tensor(
 
         const uint64_t router_bytes = (uint64_t) n_expert * E * sizeof(float);
         const uint64_t bias_bytes = (uint64_t) n_expert * sizeof(float);
-        const uint64_t block_bytes = q8_0 ? 34u : 18u;
-        const uint64_t up_row_bytes = (uint64_t) (E / 32u) * block_bytes;
-        const uint64_t dn_row_bytes = (uint64_t) (ff / 32u) * block_bytes;
+        const uint64_t up_row_bytes = q8_0
+            ? (uint64_t) (E / 32u) * 34u
+            : expert_type == 20u ? (uint64_t) (E / 32u) * 18u
+            : qwen4_expert_row_bytes(expert_type, E);
+        const uint64_t dn_row_bytes = down_type == 8u
+            ? (uint64_t) (ff / 32u) * 34u
+            : down_type == 20u ? (uint64_t) (ff / 32u) * 18u
+            : qwen4_expert_row_bytes(down_type, ff);
+        if (up_row_bytes == 0 || dn_row_bytes == 0) return 0;
         const uint64_t gate_up_bytes = (uint64_t) n_expert * 2u * ff * up_row_bytes;
         const uint64_t down_bytes = (uint64_t) n_expert * E * dn_row_bytes;
         if (router_offset > model_size || router_bytes > model_size - router_offset ||
@@ -23724,6 +23737,122 @@ int ds4_gpu_inkling2_moe_tensor(
         }
 
         INK_MOE_FLUSH("router");
+        const int gsq_up = expert_type != 8u && expert_type != 20u;
+        const int gsq_down = down_type != 8u && down_type != 20u;
+        if (grouped_env && (gsq_up || gsq_down)) {
+            id<MTLComputePipelineState> gsq_pipe =
+                ds4_gpu_get_pipeline("kernel_inkling2_moe_gsq");
+            if (!gsq_pipe || !situ_pipe || !combine_scaled_pipe) return 0;
+            const NSUInteger mid_bytes =
+                (NSUInteger) T * n_used * ff * sizeof(float);
+            const NSUInteger mid2_bytes =
+                (NSUInteger) T * n_used * 2u * ff * sizeof(float);
+            id<MTLBuffer> gmid = ds4_gpu_inkling2_moe_scratch(5, mid_bytes);
+            id<MTLBuffer> gmid2 = ds4_gpu_inkling2_moe_scratch(8, mid2_bytes);
+            if (!gmid || !gmid2) return 0;
+            const uint32_t gnsg = 8u;
+
+            ds4_gpu_inkling2_moe_gsq_args uargs = {
+                .out_rows = (int32_t) (2u * ff),
+                .in_dim = (int32_t) E,
+                .n_used = (int32_t) n_used,
+                .per_pair = 0,
+                .type = (int32_t) expert_type,
+                .nsg = (int32_t) gnsg,
+                .row_bytes = up_row_bytes,
+                .expert_stride = (uint64_t) 2u * ff * up_row_bytes,
+            };
+            enc = ds4_gpu_compute_encoder(cb);
+            [enc setComputePipelineState:gsq_pipe];
+            [enc setBytes:&uargs length:sizeof(uargs) atIndex:0];
+            [enc setBuffer:xb offset:ds4_gpu_tensor_offset(x) atIndex:1];
+            [enc setBuffer:ub offset:(NSUInteger) uoff atIndex:2];
+            [enc setBuffer:ids offset:0 atIndex:3];
+            [enc setBuffer:gmid2 offset:0 atIndex:4];
+            [enc dispatchThreadgroups:
+                    MTLSizeMake((2u * ff + gnsg - 1u) / gnsg, 1,
+                                (NSUInteger) T * n_used)
+                 threadsPerThreadgroup:MTLSizeMake(gnsg * 32u, 1, 1)];
+            ds4_gpu_end_compute_encoder(cb, enc);
+
+            ds4_gpu_inkling2_moe_situ_args situ = {
+                .n_pairs = (int32_t) (T * n_used),
+                .ff = (int32_t) ff,
+                .situ_beta = situ_beta,
+                .situ_linear_beta = situ_linear_beta,
+                .q8 = 0,
+            };
+            enc = ds4_gpu_compute_encoder(cb);
+            [enc setComputePipelineState:situ_pipe];
+            [enc setBytes:&situ length:sizeof(situ) atIndex:0];
+            [enc setBuffer:gmid2 offset:0 atIndex:1];
+            [enc setBuffer:gmid offset:0 atIndex:2];
+            [enc setBuffer:gmid offset:0 atIndex:3];
+            [enc setBuffer:gmid offset:0 atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(ff, (NSUInteger) T * n_used, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            ds4_gpu_end_compute_encoder(cb, enc);
+
+            enc = ds4_gpu_compute_encoder(cb);
+            if (gsq_down) {
+                ds4_gpu_inkling2_moe_gsq_args dargs = {
+                    .out_rows = (int32_t) E,
+                    .in_dim = (int32_t) ff,
+                    .n_used = (int32_t) n_used,
+                    .per_pair = 1,
+                    .type = (int32_t) down_type,
+                    .nsg = (int32_t) gnsg,
+                    .row_bytes = dn_row_bytes,
+                    .expert_stride = (uint64_t) E * dn_row_bytes,
+                };
+                [enc setComputePipelineState:gsq_pipe];
+                [enc setBytes:&dargs length:sizeof(dargs) atIndex:0];
+                [enc setBuffer:gmid offset:0 atIndex:1];
+                [enc setBuffer:db offset:(NSUInteger) doff atIndex:2];
+                [enc setBuffer:ids offset:0 atIndex:3];
+                [enc setBuffer:part offset:0 atIndex:4];
+                [enc dispatchThreadgroups:
+                        MTLSizeMake((E + gnsg - 1u) / gnsg, 1,
+                                    (NSUInteger) T * n_used)
+                     threadsPerThreadgroup:MTLSizeMake(gnsg * 32u, 1, 1)];
+            } else {
+                ds4_gpu_inkling2_gemv_iq4_args dargs = {
+                    .out_rows = (int32_t) E,
+                    .in_dim = (int32_t) ff,
+                    .row_bytes = dn_row_bytes,
+                    .expert_stride = (uint64_t) E * dn_row_bytes,
+                    .n_used = (int32_t) n_used,
+                    .per_pair = 1,
+                    .debug = 0,
+                    .nsg = (int32_t) gnsg,
+                };
+                [enc setComputePipelineState:gemv_pipe];
+                [enc setBytes:&dargs length:sizeof(dargs) atIndex:0];
+                [enc setBuffer:db offset:(NSUInteger) doff atIndex:1];
+                [enc setBuffer:gmid offset:0 atIndex:2];
+                [enc setBuffer:ids offset:0 atIndex:3];
+                [enc setBuffer:part offset:0 atIndex:4];
+                [enc dispatchThreadgroups:
+                        MTLSizeMake((E + gnsg - 1u) / gnsg, 1,
+                                    (NSUInteger) T * n_used)
+                     threadsPerThreadgroup:MTLSizeMake(gnsg * 32u, 1, 1)];
+            }
+            ds4_gpu_end_compute_encoder(cb, enc);
+
+            enc = ds4_gpu_compute_encoder(cb);
+            [enc setComputePipelineState:combine_scaled_pipe];
+            [enc setBuffer:part offset:0 atIndex:0];
+            [enc setBuffer:ob offset:ds4_gpu_tensor_offset(out) atIndex:1];
+            [enc setBuffer:wts offset:0 atIndex:2];
+            const int32_t gn = (int32_t) n_used;
+            const int32_t ge = (int32_t) E;
+            [enc setBytes:&gn length:sizeof(gn) atIndex:3];
+            [enc setBytes:&ge length:sizeof(ge) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(E, T, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            ds4_gpu_end_compute_encoder(cb, enc);
+            return 1;
+        }
         ds4_gpu_inkling2_moe_args eargs = {
             .n_used = (int32_t) n_used,
             .E = (int32_t) E,
@@ -52184,6 +52313,7 @@ static uint32_t qwen4_expert_row_bytes(uint32_t weight_type, uint32_t in_dim) {
     case 14u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 210u;   /* q6_K */
     case 17u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 74u;    /* iq2_xs */
     case 18u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 98u;    /* iq3_xxs */
+    case 19u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 50u;    /* iq1_s */
     case 20u: return (in_dim / 32u) * 18u;                            /* iq4_nl */
     case 21u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 110u;   /* iq3_s */
     case 22u: return (in_dim % 256u) ? 0u : (in_dim / 256u) * 82u;    /* iq2_s */
@@ -56607,7 +56737,7 @@ static uint32_t qwen4_moe_mm_nt(uint32_t n_tokens, uint32_t type, const char *en
  * for every other type. */
 static uint32_t qwen4_mm_gsq_block(uint32_t type) {
     switch (type) {
-    case 11u: case 13u: case 14u: case 17u: case 18u: case 21u: case 22u: case 23u: return 256u;
+    case 12u: case 11u: case 13u: case 14u: case 17u: case 18u: case 21u: case 22u: case 23u: return 256u;
     case 6u: case 20u: return 32u;
     case 42u: return 64u;
     default: return 0u;

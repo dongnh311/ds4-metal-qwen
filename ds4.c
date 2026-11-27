@@ -2563,6 +2563,7 @@ enum {
     DS4_TENSOR_IQ2_XXS  = 16,
     DS4_TENSOR_IQ2_XS   = 17,
     DS4_TENSOR_IQ3_XXS  = 18,
+    DS4_TENSOR_IQ1_S    = 19,
     DS4_TENSOR_IQ4_NL   = 20,
     DS4_TENSOR_IQ3_S    = 21,
     DS4_TENSOR_IQ2_S    = 22,
@@ -2683,7 +2684,8 @@ static const gguf_type_info *tensor_type(uint32_t type) {
 
 /* The GSQ-RCO types: CPU rows (ds4_quants.h) and the Metal qwen4_row_dot. */
 static bool qwen4_type_is_gsq(uint32_t type) {
-    return type == DS4_TENSOR_Q3_K || type == DS4_TENSOR_Q5_0 || type == DS4_TENSOR_Q5_K || type == DS4_TENSOR_Q6_K || type == DS4_TENSOR_IQ2_XS ||
+    return type == DS4_TENSOR_Q3_K || type == DS4_TENSOR_Q5_0 || type == DS4_TENSOR_Q5_K || type == DS4_TENSOR_Q6_K ||
+           type == DS4_TENSOR_IQ2_XXS || type == DS4_TENSOR_IQ1_S || type == DS4_TENSOR_IQ2_XS ||
            type == DS4_TENSOR_IQ2_S || type == DS4_TENSOR_IQ3_XXS || type == DS4_TENSOR_IQ3_S ||
            type == DS4_TENSOR_IQ4_NL || type == DS4_TENSOR_IQ4_XS || type == DS4_TENSOR_Q2_0;
 }
@@ -2707,6 +2709,7 @@ uint64_t ds4_iq_table_entry(const char *table, uint32_t i) {
     if (!strcmp(table, "iq3xxs") && i < 256) return iq3xxs_grid[i];
     if (!strcmp(table, "iq3s") && i < 512) return iq3s_grid[i];
     if (!strcmp(table, "iq4nl") && i < 16) return (uint64_t)(int64_t)kvalues_iq4nl[i];
+    if (!strcmp(table, "iq1s") && i < 2048) return iq1s_grid[i];
     return 0;
 }
 
@@ -5487,6 +5490,7 @@ static DS4_MAYBE_UNUSED uint64_t routed_expert_block_bytes(uint32_t type) {
     case DS4_TENSOR_Q5_K:    return sizeof(block_q5_K);
     case DS4_TENSOR_Q6_K:    return sizeof(block_q6_K);
     case DS4_TENSOR_MXFP4:   return sizeof(block_mxfp4);
+    case DS4_TENSOR_IQ1_S:   return 50;
     case DS4_TENSOR_IQ2_XS:  return 74;
     case DS4_TENSOR_IQ2_S:   return 82;
     case DS4_TENSOR_IQ3_XXS: return 98;
@@ -71618,6 +71622,7 @@ int ds4_dequant_row(uint32_t type, const void *src, uint64_t n, float *out) {
     case DS4_TENSOR_Q5_K:    dq_q5_k(p, n, out); return 0;
     case DS4_TENSOR_Q6_K:    dq_q6_k(p, n, out); return 0;
     case DS4_TENSOR_IQ2_XXS: dq_iq2_xxs(p, n, out); return 0;
+    case DS4_TENSOR_IQ1_S:   dq_iq1_s(p, n, out); return 0;
     case DS4_TENSOR_IQ2_XS:  dq_iq2_xs(p, n, out); return 0;
     case DS4_TENSOR_IQ2_S:   dq_iq2_s(p, n, out); return 0;
     case DS4_TENSOR_IQ3_XXS: dq_iq3_xxs(p, n, out); return 0;
