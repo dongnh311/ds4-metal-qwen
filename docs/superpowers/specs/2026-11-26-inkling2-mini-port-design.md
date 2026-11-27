@@ -986,3 +986,32 @@ Negative results kept for the record: the IQ4_NL codebook in threadgroup
 memory is slower than the constant table (every group re-copies it, and
 a divergent shared load is not cheaper), and the token split across four
 command buffers is slower for the reason above.
+
+### Prefill: two tiling bugs (2026-11-27)
+
+Prefill was 28.2 s for a 4K prompt and 164-187 s for 29K, and per-stage
+timing showed the work was not where the model shape suggests:
+
+1. `ink_gpu_mm2` (the q and relative-position projections, which share
+   one normalized input) always took the multi-row GEMV.  That kernel
+   only covers eight rows, so a 2K-token chunk fell through to a
+   row-at-a-time matvec: q cost 2721 ms of a 9108 ms chunk while the k
+   and v projections of the same shape, which go through `ink_gpu_mm`,
+   cost 246 ms.  Above eight rows both projections now use the tiled
+   GEMM: qkv 2721 -> 246 ms.
+2. The grouped expert GEMM staged a 32-row weight tile per threadgroup,
+   so the activation tile was re-staged for each of the 72 row tiles.
+   The kernel is templated on the row tile and runs 128 rows, keeping one
+   C tile per 8-row block: moe 4450 -> 3509 ms per chunk.
+
+| prefill | before | after |
+| --- | ---: | ---: |
+| 4K prompt | 28.2 s | **17.3 s** |
+| 8K prompt | 58.0 s | 40 s |
+| 29.4K prompt | 164-187 s | **112 s** |
+
+Decode is untouched by both (it stays on the GEMV paths) and the prompt
+logits are bit identical.  The remaining prefill time is the expert GEMM
+(59%) and the relative-bias attention (22%); the loop control still
+re-reads its 2.4 MB of gain/forget/down weights once per token because
+the batched form only covers eight rows, which is the next 4-5%.
