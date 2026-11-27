@@ -1365,7 +1365,10 @@ static id<MTLCommandBuffer> ds4_gpu_command_buffer(int *owned) {
     return cb;
 }
 
+static unsigned long long g_ink_dispatch_count;
+unsigned long long ds4_gpu_dispatch_count(void) { return g_ink_dispatch_count; }
 static id<MTLComputeCommandEncoder> ds4_gpu_compute_encoder(id<MTLCommandBuffer> cb) {
+    g_ink_dispatch_count++;
     if (g_batch_cb && cb == g_batch_cb) {
         g_batch_has_work = YES;
         if (g_timeline_enabled && g_timeline_batch) {

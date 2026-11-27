@@ -340,7 +340,11 @@ static int ink_gpu_mm2(const ds4_model *m,
                        uint64_t in_dim,
                        const uint64_t out_dim[2],
                        const ds4_gpu_tensor *x, uint32_t T) {
-    if (w[0]->type == DS4_TENSOR_Q8_0 || w[1]->type == DS4_TENSOR_Q8_0) {
+    /* The multi-GEMV only covers batches up to eight rows; a prefill chunk
+     * must reach the tiled GEMM or it runs the whole chunk through a
+     * row-at-a-time matvec (the q projection was 2.7 s per 2K chunk). */
+    if (T > 8u || w[0]->type == DS4_TENSOR_Q8_0 ||
+        w[1]->type == DS4_TENSOR_Q8_0) {
         return ink_gpu_mm(m, out[0], w[0], in_dim, out_dim[0], x, T) &&
                ink_gpu_mm(m, out[1], w[1], in_dim, out_dim[1], x, T);
     }
