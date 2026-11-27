@@ -1096,3 +1096,29 @@ instead of four byte loads is *slower* (moe up 3.78 -> 3.86 ms), the same
 result the byte-to-float exponent trick and the threadgroup codebook gave.
 The remaining gap to the 0.90 ms streaming floor is arithmetic that this
 instruction set cannot express more cheaply.
+
+### Prefill control and the last attention experiments (2026-11-27)
+
+The fused loop-control kernel (used above eight rows) gave each rank one
+thread for a 4608-step serial dot, so a prefill token occupied a whole
+threadgroup with 64 active threads.  One warp per rank with the lanes over
+E, plus a warp reduction for the RMS, gives pre_ctrl 293 -> 234 ms and
+ffn_ctrl 147 -> 103 ms per 1963-token chunk (chunk GPU 5713 -> 5614 ms),
+with bit-identical prompt logits.
+
+That is the last place in prefill where one thread owned a long chain.
+Measured and rejected around it:
+
+| attempt | result |
+| --- | --- |
+| apply half of the control as warp-per-element | 240 vs 234 ms (bandwidth bound, already at its L2 floor) |
+| prefill attention with 4 warps (halves its 12 KB state) | 1313 vs 1329 ms, residency is not the limit |
+| prefill router as warp-per-expert | 3321 vs 3306 ms (already L2 resident) |
+| prefill chunk 2048 / 4096 / 8192 | 16.5 s each |
+| routed experts through the dense GEMM per expert | dense GEMM is 1.4-2.2 TMAC/s at 86-172 tokens, i.e. the same as the grouped expert GEMM |
+| 4-byte codebook read + `float4(uchar4)` convert | moe up 3.78 -> 3.86 ms |
+
+The decode split attention now loads one key ahead (K and V for j+nwarps
+before computing j).  It is bit identical and strictly better scheduling,
+but at 29K the stage reads 5.7-6.0 ms either way, so it is not claimed as
+a measured win.
