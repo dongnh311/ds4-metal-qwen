@@ -1452,10 +1452,13 @@ static int run_inkling2_ref(ds4_engine *engine, const cli_config *cfg) {
         setenv("DS4_INK_PREFILL_CHUNK", buf, 1);
     }
     {
+        /* The Metal session graph is the fast path and the only one that
+         * reads the GSQ-RCO pack (BF16 embedding, Q4_K/Q5_K attention).
+         * The CPU reference stays available with DS4_INK_SESSION=0. */
         const char *session_env = getenv("DS4_INK_SESSION");
-        if (session_env && session_env[0] && session_env[0] != '0') {
-            return run_inkling2_session(engine, cfg);
-        }
+        int use_session = cfg->engine.backend == DS4_BACKEND_METAL;
+        if (session_env && session_env[0]) use_session = session_env[0] != '0';
+        if (use_session) return run_inkling2_session(engine, cfg);
     }
     build_prompt(engine, &cfg->gen, &prompt);
     const int n_predict = cfg->gen.n_predict > 0 ? cfg->gen.n_predict : 16;
