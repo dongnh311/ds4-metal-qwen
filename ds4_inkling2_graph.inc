@@ -289,6 +289,10 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
     const uint64_t E64 = E, q_dim = c->q_dim, kv_dim = c->kv_dim;
     const uint64_t rel = c->rel;
     const float eps = DS4_RMS_EPS;
+    static int pprof_env = -1;
+    if (pprof_env < 0)
+        pprof_env = getenv("DS4_METAL_GPU_STAGE_TIMESTAMPS") != NULL;
+    const int pprof = pprof_env != 0;
 
     if (!ds4_gpu_tensor_copy(c->inp, 0, c->x, 0, c->bytes_e)) return 0;
 
@@ -330,6 +334,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
             inputs[j] = c->ctrl[j];
         }
     }
+    if (pprof) (void) ds4_gpu_stage_flush("ink", "pre_ctrl", visit, c->pos0, T);
 
     if (full) {
         if (!ds4_gpu_rms_norm_weight_rows_tensor(
@@ -360,6 +365,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
         !ink_gpu_mm(m, c->r, l->ink.attn_rel, E64, rel * H, c->qin, T)) {
         return 0;
     }
+    if (pprof) (void) ds4_gpu_stage_flush("ink", "qkv", visit, c->pos0, T);
 
     const uint64_t dyn_dim = (uint64_t)DS4_N_SCONV * KV;
     if (full) {
@@ -442,6 +448,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
         }
     }
 
+    if (pprof) (void) ds4_gpu_stage_flush("ink", "pre_attn", visit, c->pos0, T);
     if (!ink_gpu_mm(m, c->sink, l->ink.attn_sink_proj, E64, H, c->qin, T)) return 0;
 
     if (!ds4_gpu_inkling2_attn_tensor(
@@ -452,6 +459,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
             a_base, a_linear, DS4_LOG_SCALE_ALPHA)) {
         return 0;
     }
+    if (pprof) (void) ds4_gpu_stage_flush("ink", "attn", visit, c->pos0, T);
 
     if (c->chunked && c->st && !full) {
         if (!ds4_gpu_inkling2_ring_store_tensor(
@@ -469,6 +477,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
         !ink_gpu_mm(m, c->attnout, l->attn_output, q_dim, E64, c->attn, T)) {
         return 0;
     }
+    if (pprof) (void) ds4_gpu_stage_flush("ink", "attn_out", visit, c->pos0, T);
 
     if (c->dirs && c->steer_rank) {
         ds4_gpu_tensor *dirs = ds4_gpu_tensor_view(
@@ -501,6 +510,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
     } else if (!ds4_gpu_add_tensor(c->x, c->inp, c->conv, (uint32_t)(T * E))) {
         return 0;
     }
+    if (pprof) (void) ds4_gpu_stage_flush("ink", "residual", visit, c->pos0, T);
 
     if (tdbg && !ink_gpu_trace_copy(c, c->x, 3)) return 0;
     if (!ds4_gpu_tensor_copy(c->ffn_res, 0, c->x, 0, c->bytes_e)) return 0;
@@ -511,6 +521,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
             l->ink.ffn_res_query->abs_offset, c->n_bank + 1, T, E, 1, eps)) {
         return 0;
     }
+    if (pprof) (void) ds4_gpu_stage_flush("ink", "ffn_mix", visit, c->pos0, T);
 
     ds4_gpu_tensor *ffn_src = c->ffn_in;
     if (messages) {
@@ -524,6 +535,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
         }
         ffn_src = c->ctrl[0];
     }
+    if (pprof) (void) ds4_gpu_stage_flush("ink", "ffn_ctrl", visit, c->pos0, T);
 
     if (tdbg && !ink_gpu_trace_copy(c, ffn_src, 4)) return 0;
     if (!ds4_gpu_rms_norm_weight_rows_tensor(
@@ -532,6 +544,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
         return 0;
     }
     if (tdbg && !ink_gpu_trace_copy(c, c->norm, 5)) return 0;
+    if (pprof) (void) ds4_gpu_stage_flush("ink", "ffn_pre", visit, c->pos0, T);
     if (!ds4_gpu_inkling2_moe_tensor(
             c->ffn_out, c->norm, m->map, m->size,
             l->ffn_gate_inp->abs_offset, l->ffn_exp_probs_b->abs_offset,
@@ -541,6 +554,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
             DS4_SITU_BETA, DS4_SITU_LINEAR_BETA, DS4_ROUTE_SCALE)) {
         return 0;
     }
+    if (pprof) (void) ds4_gpu_stage_flush("ink", "moe", visit, c->pos0, T);
     if (tdbg && !ink_gpu_trace_copy(c, c->ffn_out, 6)) return 0;
     ds4_gpu_tensor *fhist = (c->chunked && c->st) ? c->st->fhist[visit] : NULL;
     if (!ds4_gpu_inkling2_conv_tensor(
@@ -571,6 +585,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
             return 0;
         }
     }
+    if (pprof) (void) ds4_gpu_stage_flush("ink", "ffn_done", visit, c->pos0, T);
     if (tdbg) {
         if (!ink_gpu_trace_copy(c, c->x, 7)) return 0;
         c->trace_slot++;
@@ -811,6 +826,10 @@ static int inkling2_gpu_forward_chunk(const ds4_model *m, const ds4_weights *w,
     if (prog) fprintf(stderr, "inkprog encoded ok %d\n", ok);
     if (dbg) fprintf(stderr, "inkgraph: encoded ok %d T %u n_bank %u\n", ok, c.T, c.n_bank);
     if (ds4_gpu_end_commands() == 0) ok = 0;
+    if (getenv("DS4_METAL_GPU_STAGE_TIMESTAMPS")) {
+        (void) ds4_gpu_synchronize();
+        ds4_gpu_stage_report("ink_prefill", c.pos0, T);
+    }
 
     if (ok && write_logits) {
         ok = ds4_gpu_tensor_read(c.logits, 0, logits,

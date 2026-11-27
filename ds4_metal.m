@@ -23542,23 +23542,23 @@ int ds4_gpu_inkling2_moe_tensor(
             ? ds4_gpu_inkling2_moe_scratch(4, (NSUInteger) T * (E / 32u) * sizeof(float))
             : nil;
         uint32_t split = 0;
-        if (T <= 8) {
-            split = 8;
-            static long split_env_val = -2;
-            if (split_env_val == -2) {
-                const char *e = getenv("DS4_INK_MOE_SPLIT");
-                split_env_val = (e && e[0]) ? strtol(e, NULL, 10) : 8;
-            }
-            if (split_env_val >= 1 && split_env_val <= 32) {
-                split = (uint32_t) split_env_val;
-            }
+        static long split_env_val = -2;
+        if (split_env_val == -2) {
+            const char *e = getenv("DS4_INK_MOE_SPLIT");
+            split_env_val = (e && e[0]) ? strtol(e, NULL, 10) : -1;
+        }
+        if (T <= 8) split = 8;
+        if (split_env_val >= 1 && split_env_val <= 32) {
+            split = (uint32_t) split_env_val;
         }
         static int grouped_env = -1;
         if (grouped_env < 0) {
             const char *e = getenv("DS4_INK_MOE_GROUPED");
             grouped_env = !(e && e[0] == '0');
         }
-        const int grouped = split > 1 && !q8_0 && grouped_env;
+        /* The grouped GEMV is indexed by (token, expert) pair, so it serves
+         * prefills as well; keep T<=8 on the legacy split path when asked. */
+        const int grouped = (T > 1 || split > 1) && !q8_0 && grouped_env;
         static int router_split_env = -1;
         if (router_split_env < 0) {
             const char *e = getenv("DS4_INK_ROUTER_SPLIT");
@@ -23570,7 +23570,7 @@ int ds4_gpu_inkling2_moe_tensor(
                   10, (NSUInteger) 2 * n_expert * sizeof(float))
             : nil;
         id<MTLBuffer> mid = nil, midq = nil, mids = nil, mid2 = nil;
-        if (split > 1) {
+        if (split > 1 || grouped) {
             const NSUInteger mid_bytes = (NSUInteger) T * n_used * ff * sizeof(float);
             const NSUInteger midq_bytes = (NSUInteger) T * n_used * ff;
             const NSUInteger mids_bytes = (NSUInteger) T * n_used * (ff / 32u) * sizeof(float);
@@ -24269,6 +24269,13 @@ int ds4_gpu_inkling2_attn_tensor(
         const int decode = T == 1 && head_dim == 128 && (n_head % 4u) == 0 &&
             !attn_old_env;
         const int decode_split = decode && attn_split_env;
+        static int attn_pf3_env = -1;
+        if (attn_pf3_env < 0) {
+            const char *e = getenv("DS4_INK_ATTN_PREFILL3");
+            attn_pf3_env = !(e && e[0] == '0');
+        }
+        const int prefill3 = !decode && attn_pf3_env && T > 1 &&
+                             head_dim == 128 && n_head == 3u * n_head_kv;
         static long attn_groups_env = -2;
         if (attn_groups_env == -2) {
             const char *e = getenv("DS4_INK_ATTN_GROUPS");
@@ -24313,6 +24320,7 @@ int ds4_gpu_inkling2_attn_tensor(
         if (decode_two_stage && !attn_part) return 0;
         id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline(
             attn_part3 ? "kernel_inkling2_attn_decode_part3"
+            : prefill3 ? "kernel_inkling2_attn_prefill3"
             : decode_two_stage ? "kernel_inkling2_attn_decode_part"
             : decode_split ? "kernel_inkling2_attn_decode_split"
                            : decode ? "kernel_inkling2_attn_decode"
@@ -24335,6 +24343,10 @@ int ds4_gpu_inkling2_attn_tensor(
         if (attn_part3) {
             [enc dispatchThreadgroups:
                     MTLSizeMake((NSUInteger) n_head_kv * attn_groups, 1, 1)
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (prefill3) {
+            [enc dispatchThreadgroups:
+                    MTLSizeMake((NSUInteger) T, n_head_kv, 1)
                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (decode_two_stage) {
             [enc dispatchThreadgroups:
