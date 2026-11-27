@@ -2481,6 +2481,7 @@ struct ds4_metal_args_inkling2_gather {
     int32_t cap;
     int32_t base;
     int32_t pos0;
+    int32_t kv_f16;
 };
 
 kernel void kernel_inkling2_gather(
@@ -2494,8 +2495,16 @@ kernel void kernel_inkling2_gather(
     if (r >= args.rows || c >= args.width) return;
     const int abs = args.base + r;
     const int src = abs < args.pos0 ? (abs % args.cap) : (abs - args.pos0);
-    device const float * row = abs < args.pos0 ? ring : chunk;
-    dst[(uint64_t) r * args.width + c] = row[(uint64_t) src * args.width + c];
+    float v;
+    if (abs < args.pos0) {
+        v = args.kv_f16 ? (float) ((device const half *) ring)[(uint64_t) src * args.width + c]
+                        : ring[(uint64_t) src * args.width + c];
+    } else {
+        v = chunk[(uint64_t) src * args.width + c];
+    }
+    const uint64_t di = (uint64_t) r * args.width + c;
+    if (args.kv_f16) ((device half *) dst)[di] = (half) v;
+    else dst[di] = v;
 }
 
 // One-token fused ring store: KV cache rows plus the four 4-row history

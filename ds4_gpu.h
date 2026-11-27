@@ -1527,6 +1527,7 @@ typedef struct {
     int32_t cap;
     int32_t base;
     int32_t pos0;
+    int32_t kv_f16;
 } ds4_gpu_inkling2_gather_args;
 
 /* dst[r] = ring[(base+r)%cap] for base+r < pos0, else chunk[base+r-pos0].
@@ -1539,7 +1540,8 @@ int ds4_gpu_inkling2_gather_tensor(
         uint32_t                width,
         uint32_t                cap,
         uint32_t                base,
-        uint32_t                pos0);
+        uint32_t                pos0,
+        uint32_t                kv_f16);
 
 typedef struct {
     int32_t rows;

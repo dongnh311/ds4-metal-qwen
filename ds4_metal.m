@@ -24996,15 +24996,17 @@ int ds4_gpu_inkling2_gather_tensor(
         uint32_t                width,
         uint32_t                cap,
         uint32_t                base,
-        uint32_t                pos0) {
+        uint32_t                pos0,
+        uint32_t                kv_f16) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!dst || !chunk || !ring || rows == 0 || width == 0 || cap == 0) return 0;
     @autoreleasepool {
-        const uint64_t dst_bytes = (uint64_t) rows * width * sizeof(float);
+        const uint64_t elem = kv_f16 ? sizeof(uint16_t) : sizeof(float);
+        const uint64_t dst_bytes = (uint64_t) rows * width * elem;
         const uint64_t chunk_off = pos0 > base ? pos0 - base : 0;
         const uint64_t chunk_rows = rows > chunk_off ? rows - chunk_off : 0;
         const uint64_t chunk_bytes = chunk_rows * width * sizeof(float);
-        const uint64_t ring_bytes = (uint64_t) cap * width * sizeof(float);
+        const uint64_t ring_bytes = (uint64_t) cap * width * elem;
         id<MTLBuffer> db = ds4_gpu_tensor_buffer(dst);
         id<MTLBuffer> cb = ds4_gpu_tensor_buffer(chunk);
         id<MTLBuffer> rb = ds4_gpu_tensor_buffer(ring);
@@ -25020,6 +25022,7 @@ int ds4_gpu_inkling2_gather_tensor(
             .cap = (int32_t) cap,
             .base = (int32_t) base,
             .pos0 = (int32_t) pos0,
+            .kv_f16 = (int32_t) kv_f16,
         };
         int owned = 0;
         id<MTLCommandBuffer> cbmb = ds4_gpu_command_buffer(&owned);

@@ -56,13 +56,20 @@ static float *inkling2_load_steer(uint32_t *rank_out) {
 static ds4_gpu_tensor *ink_gpu_alloc_rows(uint64_t rows, uint64_t width);
 static ds4_gpu_tensor *ink_gpu_alloc_rows_half(uint64_t rows, uint64_t width);
 
-/* Half KV pays off once the eight full-attention visits dominate the K/V
- * traffic.  Explicit DS4_INK_KV_F16=1/0 overrides; the default switches at
- * the 16K context tier (4K still wants f32, 8K and above prefer f16). */
+/* Half KV pays off once the full-attention stream dominates.  The main
+ * switch turns on at 8K; the small sliding-window caches join only up to a
+ * 16K context, where they still fit beside the full stream.  Explicit
+ * DS4_INK_KV_F16=1/0 and DS4_INK_KV_F16_SWA=1/0 override both. */
 static int inkling2_kv_f16_choice(uint32_t cap) {
     const char *e = getenv("DS4_INK_KV_F16");
     if (e && e[0]) return e[0] != '0';
-    return cap >= 16384u;
+    return cap >= 8192u;
+}
+
+static int inkling2_kv_f16_swa_choice(uint32_t cap, int on) {
+    const char *e = getenv("DS4_INK_KV_F16_SWA");
+    if (e && e[0]) return e[0] != '0';
+    return on && cap <= 16384u;
 }
 
 /* Incremental decode state: one KV cache per visit and 4-row history rings
@@ -73,6 +80,7 @@ typedef struct {
     uint32_t        cap;
     uint32_t        pos;
     int             kv_f16;
+    int             kv_f16_swa;
     uint8_t         kv_f16_v[INK_N_VISIT];
     uint32_t        cap_v[INK_N_VISIT];
     ds4_gpu_tensor *kcache[INK_N_VISIT];
@@ -117,6 +125,7 @@ static ink_gpu_state *inkling2_gpu_state_new(const ds4_weights *w, uint32_t cap)
     ink_gpu_state *st = xcalloc(1, sizeof(*st));
     st->cap = cap;
     st->kv_f16 = inkling2_kv_f16_choice(cap);
+    st->kv_f16_swa = inkling2_kv_f16_swa_choice(cap, st->kv_f16);
     const uint32_t E = DS4_N_EMBD;
     const uint32_t kv_dim = DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
     for (uint32_t v = 0; v < INK_N_VISIT; v++) {
@@ -125,7 +134,8 @@ static ink_gpu_state *inkling2_gpu_state_new(const ds4_weights *w, uint32_t cap)
         const uint32_t capv = full ? cap
                                   : (cap < DS4_N_SWA ? cap : DS4_N_SWA);
         st->cap_v[v] = capv;
-        st->kv_f16_v[v] = (uint8_t) (st->kv_f16 && full);
+        st->kv_f16_v[v] = (uint8_t) (st->kv_f16 &&
+                                     (full || st->kv_f16_swa));
         st->kcache[v] = st->kv_f16_v[v] ? ink_gpu_alloc_rows_half(capv, kv_dim)
                                         : ink_gpu_alloc_rows(capv, kv_dim);
         st->vcache[v] = st->kv_f16_v[v] ? ink_gpu_alloc_rows_half(capv, kv_dim)
@@ -598,10 +608,12 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
             const uint32_t rows = c->pos0 + T - a_base;
             if (!ds4_gpu_inkling2_gather_tensor(
                     c->swa_k, c->kc, c->st->kcache[visit], rows,
-                    (uint32_t)kv_dim, capv, a_base, c->pos0) ||
+                    (uint32_t)kv_dim, capv, a_base, c->pos0,
+                    c->st->kv_f16_v[visit]) ||
                 !ds4_gpu_inkling2_gather_tensor(
                     c->swa_v, c->vc, c->st->vcache[visit], rows,
-                    (uint32_t)kv_dim, capv, a_base, c->pos0)) {
+                    (uint32_t)kv_dim, capv, a_base, c->pos0,
+                    c->st->kv_f16_v[visit])) {
                 return 0;
             }
             attn_k = c->swa_k;
@@ -625,7 +637,7 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
             DS4_N_REL, DS4_N_REL_EXTENT, DS4_N_SWA, full ? 1u : 0u,
             full ? 1u : 0u, DS4_N_LOG_SCALE_FLOOR, a_pos0, a_nkv, a_cap,
             a_base, a_linear, DS4_LOG_SCALE_ALPHA,
-            (c->chunked && c->st && full) ? c->st->kv_f16_v[visit] : 0)) {
+            (c->chunked && c->st) ? c->st->kv_f16_v[visit] : 0)) {
         return 0;
     }
     if (pprof) (void) ds4_gpu_stage_flush("ink", "attn", visit, c->pos0, T);
@@ -634,10 +646,10 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
     if (c->chunked && c->st && !full) {
         if (!ds4_gpu_inkling2_ring_store_tensor(
                 c->st->kcache[visit], c->kc, T, (uint32_t)kv_dim,
-                c->st->cap_v[visit], c->pos0, 0, 0) ||
+                c->st->cap_v[visit], c->pos0, 0, c->st->kv_f16_v[visit]) ||
             !ds4_gpu_inkling2_ring_store_tensor(
                 c->st->vcache[visit], c->vc, T, (uint32_t)kv_dim,
-                c->st->cap_v[visit], c->pos0, 0, 0)) {
+                c->st->cap_v[visit], c->pos0, 0, c->st->kv_f16_v[visit])) {
             return 0;
         }
     }

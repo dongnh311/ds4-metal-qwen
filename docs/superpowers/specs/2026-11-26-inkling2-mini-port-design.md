@@ -806,38 +806,38 @@ expert-major tensor-core tile would be needed, and the padded 8-token
 tensor tile measured 2x slower at T=1.  DSpark stays a loss until such a
 verify kernel exists.
 
-### F16 KV cache for long context (2026-11-27)
+### F16 KV cache (2026-11-27)
 
-The KV caches now store the eight full-attention visits in half precision
-when the context is large; the forty sliding-window visits stay f32.  The
-ring store, the decode pre-attention cache write, and the scalar/vector
-attention loads all take a `kv_f16` path, and the paged payload records
-the format in header slot 6 (old snapshots are rejected rather than read
-with the wrong element size).
+The KV caches switch to half precision once the context is large enough.
+The eight full-attention visits always join first (at 8K); the forty
+sliding-window visits join only up to a 16K context, where their small
+rings still fit beside the full stream.  The ring store, the decode
+pre-attention cache write, the SWA gather, and the scalar/vector
+attention loads all take a `kv_f16` path.  The paged payload records the
+combined format in header slot 6 and rejects snapshots saved with another
+format.
 
 The first attempt failed because `kernel_inkling2_ring_store` still wrote
-f32 rows into the half cache and the fast `prefill3`/`part3` kernels read
-half K/V through `float4`; the scalar `attn` fallback masked the store bug
-only until the first full layer.  After patching both, the path is exact
-enough for greedy decode:
+f32 rows into the half cache (raw bytes showed the float `-0.6749`) and
+the fast `prefill3`/`part3` kernels read half K/V through `float4`.  After
+patching both, the path is exact enough for greedy decode:
 
-| context (ctx) | f32 KV | f16 full KV |
+| context (ctx) | f32 KV | adaptive f16 KV |
 | --- | ---: | ---: |
-| 256 | 39.5-39.9 tok/s | same (threshold keeps f32) |
-| 4K prompt (ctx 8192) | **35.5 tok/s** | 34.7 (2.5% loss) |
-| 8K prompt (ctx 16384) | 33.8 tok/s | **34.3-34.9** |
-| 29.4K prompt (ctx 32768) | 25.1 tok/s | **32.1 tok/s** |
+| 256, 4K itself | 39.6-39.9 / 35.5 | f32 (unchanged) |
+| 4K prompt (ctx 8192) | 35.5 | **36.3** (paired A/B: 35.58/35.45 vs 36.33/36.27) |
+| 8K prompt (ctx 16384) | 33.8 | **35.2** |
+| 29.4K prompt (ctx 32768) | 25.1 | **32.1** (full-only at this size) |
 | 29.4K prefill | 216 s | **164 s** |
 
-Six-row verify with f16 is 83.5 ms with zero argmax mismatches
-(maxdiff 2.7e-5).  The default switches at `cap >= 16384`; `DS4_INK_KV_F16=1`
-forces half at any context and `=0` forces f32.  The reported KV GiB still
-counts f32 (the allocator is conservative), so the half full-visit caches
-use less than the plan prints.
+Six-row verify: 83.9 ms at ctx 8192 (all-visit f16, maxdiff 8e-4) and
+83.5 ms at short context (full-only f16, maxdiff 2.7e-5), zero argmax
+mismatches in both.  The f16 payload round-trip is 0 maxdiff (6.9 MB at
+ctx 8192, 7.7 MB at ctx 256 full-only).
 
-An all-visit f16 variant (sliding-window caches too) was measured as a
-mixed result: 4K 36.25 tok/s and 8K 35.19 against 35.5 and 34.3-34.9
-for full-only, but 29K only 29.1 tok/s with a 189 s prefill against
-32.1 and 164 s.  The small SWA caches stop paying once the full-attention
-stream evicts them, and the half gather costs more than the traffic it
-saves there, so the release keeps f16 for the eight full visits only.
+Policy: `DS4_INK_KV_F16=1/0` forces the main switch, and
+`DS4_INK_KV_F16_SWA=1/0` forces the sliding-window part; defaults are
+`cap >= 8192` for the main switch and `cap <= 16384` for SWA.  At 29K
+turning SWA on as well measured 29.1 tok/s against 32.1, so the long
+context keeps the full-only form.  The reported KV GiB still counts f32
+(the allocator is conservative); the half caches use less.

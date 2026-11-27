@@ -66548,7 +66548,8 @@ static int inkling2_session_save_payload(ds4_session *s, FILE *fp,
     const uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS] = {
         DS4_SESSION_PAYLOAD_MAGIC, DS4_SESSION_PAYLOAD_VERSION,
         (uint32_t)s->ctx_size, s->prefill_cap, cap, cap,
-        metal ? (uint32_t) s->ink_state->kv_f16 : 0u,
+        metal ? (uint32_t) (s->ink_state->kv_f16 |
+                            (s->ink_state->kv_f16_swa << 1)) : 0u,
         (uint32_t)s->checkpoint.len, INK_N_VISIT,
         DS4_N_HEAD_KV * DS4_N_HEAD_DIM, DS4_N_EMBD, DS4_N_VOCAB,
         INKLING2_PAYLOAD_TAG,
@@ -66623,8 +66624,9 @@ static int inkling2_session_load_payload(ds4_session *s, FILE *fp,
         payload_set_err(err, errlen, "Inkling snapshot state kind does not match the session backend");
         return 1;
     }
-    if (saved_state &&
-        h[6] != (uint32_t) inkling2_kv_f16_choice((uint32_t) s->ctx_size)) {
+    const int want_f16 = inkling2_kv_f16_choice((uint32_t) s->ctx_size);
+    const int want_swa = inkling2_kv_f16_swa_choice((uint32_t) s->ctx_size, want_f16);
+    if (saved_state && h[6] != (uint32_t) (want_f16 | (want_swa << 1))) {
         payload_set_err(err, errlen, "Inkling snapshot KV format does not match this build");
         return 1;
     }
