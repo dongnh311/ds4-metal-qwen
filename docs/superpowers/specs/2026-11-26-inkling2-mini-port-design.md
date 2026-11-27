@@ -521,3 +521,49 @@ prefill runs at ~390 tok/s (2.6 ms/token).  Prerequisite for MTP/DSpark:
 optimize the T>1 graph (grouped MoE GEMM, fewer per-visit dispatches) until
 an extra verify row costs <=5 ms; then port the drafter and the Markov
 chain on top of the existing chunked-prefill/verify path.
+
+## Prefill / batched pass (2026-11-27)
+
+The batched graph is now the remaining performance gap, and it is also the
+gate for speculative decoding.  Before this pass, a 4K-token prompt cost
+48.1 s of prefill (~80 tok/s) against llama.cpp's ~390 tok/s.
+
+What was wrong and what changed:
+
+- **Prefill attention** ran one *thread* per (token, head) and walked every
+  key with a 128-float local accumulator.  It is now a flash-style kernel:
+  one threadgroup per (token, KV head), eight warps split the causal key
+  range, and the three query heads that share a KV head reuse each K/V
+  load (the same structure as the decode part3 kernel).  Attention at 481
+  tokens fell 722 -> 48 ms; a 4K prompt's prefill fell 48.1 -> 26.5 s
+  (145 tok/s).  Gates, chunk 256/2048 parity, steering and payload
+  roundtrip all still pass.
+- **Prefill MoE** used the scalar one-threadgroup-per-(token, expert)
+  kernel because the grouped IQ4 GEMV was gated to T <= 8.  The grouped
+  GEMV handles an arbitrary pair index, so it now runs for T > 1 too
+  (481 tokens: 4.61 -> 3.85 s).  Q8 expert blocks (physical blocks 20-23)
+  keep the legacy path.
+
+Measured decode after this pass (unchanged by prefill work):
+
+| positions | ds4 | llama.cpp |
+| --- | --- | --- |
+| ~130 | 40.0-40.2 tok/s | 38.0 |
+| 2K | 37.5 | - |
+| 4K | 36.8 | 33.2 |
+| 8K | 32.1 | - |
+
+The remaining prefill cost is ~91% MoE (481-token stage sum: MoE 2.90 s,
+attention 0.05 s, everything else 0.25 s).  At large T the grouped GEMV
+reads ~35.8 MB of expert weights per token per visit (~6.6 TB for a 4K
+prefill) and sits at DRAM bandwidth; bucketing the (token, expert) pairs
+by expert to reuse the weights from L2 was tried and only bought ~1.5%.
+The real fix is an expert-major GEMM (read an expert's rows once and
+apply them to all of its tokens, with the token tile staged in
+threadgroup memory), which would also cut the verify cost that currently
+makes DSpark/MTP a net loss:
+
+- a 5-draft verify batch currently costs ~35 ms fixed + ~13 ms/row, so a
+  3-token DSpark cycle (~2.96 accepted) does not beat plain decode;
+- the reference llama.cpp DSpark run only gets 1.2x, and it relies on a
+  ~390 tok/s batched prefill to make verification cheap.
