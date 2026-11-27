@@ -742,12 +742,14 @@ per pair.  Decode (T=1) and verification (T<=8) stay on the scalar pair
 GEMV: six rows spread over ~37 distinct experts, so the GEMM pads 8-token
 tiles and measured 131 ms against 85 ms for the scalar path.
 
-- 4K-token (5889-token) prefill: **63.3 -> 31.9 s** (IQ4_NL reference:
-  25.5 s; llama.cpp: ~15 s).
-- The remaining chunk budget is MoE 5.5 s, qkv 2.7 s, attention 1.4 s,
-  attn-out 0.3 s.  MoE and qkv are dequant-bound in the tiles: wider
-  64/128-token tiles amortize the weight dequant but lose more to
-  register pressure (MoE 6.0/7.3 s against 5.5 s at 32 tokens).
+- 4K-token (5889-token) prefill: **63.3 -> 28.1 s**.  The scatter pass
+  now stores each pair's input row beside the pair, removing the 64-bit
+  division from the per-k-block B staging (31.9 -> 28.1 s on its own).
+- The remaining 1963-token chunk budget: MoE 4.9 s (up 3.1, down 1.6),
+  qkv 3.0 s, attention 1.6 s, attn-out 0.3 s, controls 0.5 s.  Wider
+  64/128-token expert tiles amortize the weight dequant but lose more to
+  register pressure and B-load duplication (30.7/33.7 s against 28.1 s
+  at 32 tokens), so the 32-token tile is the dispatch default.
 - DSpark is unchanged: verification is still 83.5 ms for six rows, so
   the projected cycle remains ~37 tok/s against the 39.5 base.  The
   expert GEMM fixes prefill, not speculation; six-row verification needs
