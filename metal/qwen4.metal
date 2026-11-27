@@ -3386,6 +3386,187 @@ kernel void kernel_inkling2_moe_gsq(
     if (tiisg == 0) dst[(uint64_t) pair * args.out_rows + row] = v;
 }
 
+/* Unscaled 8-value code run of one expert row plus its block scale, so the
+ * caller can accumulate `scale * dot(codes, y)` once per 32-value group
+ * instead of multiplying every dequantized value by the scale.  Types whose
+ * dequant is affine with a min fall back to the plain dequantizer with scale 1;
+ * the routed experts only use the factorable GSQ types. */
+template <uint TYPE>
+static inline float qwen4_gsq_codes8(device const char *row, uint b, uint q, thread float *v) {
+    if (TYPE == 21) {   /* IQ3_S */
+        const uint ib32 = b % 8u;
+        device const uchar *blk = (device const uchar *)(row + (uint64_t)(b / 8u) * 110u);
+        const uint qh = blk[66 + ib32], s = blk[74 + 4 * ib32 + q];
+        device const uchar *qs = blk + 2 + 8 * ib32 + 2 * q;
+        constant const uchar *g1 = (constant const uchar *)(ds4_metal_iq3s_grid + ((uint)qs[0] | ((qh << (8u - 2u * q)) & 256u)));
+        constant const uchar *g2 = (constant const uchar *)(ds4_metal_iq3s_grid + ((uint)qs[1] | ((qh << (7u - 2u * q)) & 256u)));
+        for (uint i = 0; i < 4u; i++) {
+            v[i] = (float)g1[i] * ((s >> i) & 1u ? -1.0f : 1.0f);
+            v[4u + i] = (float)g2[i] * ((s >> (i + 4u)) & 1u ? -1.0f : 1.0f);
+        }
+        return (float)(*(device const half *)blk) *
+               (float)(1u + 2u * ((blk[106 + ib32 / 2] >> (4u * (ib32 & 1u))) & 0xFu));
+    }
+    if (TYPE == 16 || TYPE == 17 || TYPE == 18 || TYPE == 22) {  /* IQ2/IQ3 grid types */
+        const uint ib32 = b % 8u;
+        float db;
+        uint signs;
+        constant const uchar *g;
+        if (TYPE == 16) {          /* IQ2_XXS: 66-byte super-blocks */
+            device const uchar *blk = (device const uchar *)(row + (uint64_t)(b / 8u) * 66u);
+            device const uchar *q8 = blk + 2 + 8 * ib32;
+            const uint aux = (uint)q8[4] | ((uint)q8[5] << 8) | ((uint)q8[6] << 16) | ((uint)q8[7] << 24);
+            db = (float)(*(device const half *)blk) * (0.5f + (float)(aux >> 28)) * 0.25f;
+            g = (constant const uchar *)(ds4_metal_iq2xxs_grid + q8[q]);
+            signs = ds4_metal_ksigns_iq2xs[(aux >> (7u * q)) & 127u];
+        } else if (TYPE == 17) {   /* IQ2_XS: 74-byte super-blocks */
+            device const uchar *blk = (device const uchar *)(row + (uint64_t)(b / 8u) * 74u);
+            const uint sc = blk[66 + ib32];
+            db = (float)(*(device const half *)blk) * (0.5f + (float)(q < 2 ? (sc & 0xFu) : (sc >> 4))) * 0.25f;
+            const uint gi = ((device const ushort *)(blk + 2))[4 * ib32 + q];
+            g = (constant const uchar *)(ds4_metal_iq2xs_grid + (gi & 511u));
+            signs = ds4_metal_ksigns_iq2xs[gi >> 9];
+        } else if (TYPE == 18) {   /* IQ3_XXS: 98-byte super-blocks */
+            device const uchar *blk = (device const uchar *)(row + (uint64_t)(b / 8u) * 98u);
+            device const ushort *ss = (device const ushort *)(blk + 66) + 2 * ib32;
+            const uint aux = (uint)ss[0] | ((uint)ss[1] << 16);
+            db = (float)(*(device const half *)blk) * (0.5f + (float)(aux >> 28)) * 0.5f;
+            signs = ds4_metal_ksigns_iq2xs[(aux >> (7u * q)) & 127u];
+            device const uchar *qs = blk + 2 + 8 * ib32 + 2 * q;
+            g = (constant const uchar *)(ds4_metal_iq3xxs_grid + qs[0]);
+            for (uint i = 0; i < 4u; i++) v[i] = (float)g[i] * ((signs >> i) & 1u ? -1.0f : 1.0f);
+            g = (constant const uchar *)(ds4_metal_iq3xxs_grid + qs[1]);
+            for (uint i = 0; i < 4u; i++) v[4u + i] = (float)g[i] * ((signs >> (i + 4u)) & 1u ? -1.0f : 1.0f);
+            return db;
+        } else {                   /* IQ2_S: 82-byte super-blocks */
+            device const uchar *blk = (device const uchar *)(row + (uint64_t)(b / 8u) * 82u);
+            const uint qh = blk[66 + ib32], sc = blk[74 + ib32];
+            db = (float)(*(device const half *)blk) * (0.5f + (float)(q < 2 ? (sc & 0xFu) : (sc >> 4))) * 0.25f;
+            g = (constant const uchar *)(ds4_metal_iq2s_grid +
+                ((uint)blk[2 + 4 * ib32 + q] | ((qh << (8u - 2u * q)) & 0x300u)));
+            signs = blk[34 + 4 * ib32 + q];
+        }
+        for (uint i = 0; i < 8u; i++) v[i] = (float)g[i] * ((signs >> i) & 1u ? -1.0f : 1.0f);
+        return db;
+    }
+    if (TYPE == 20 || TYPE == 23) {   /* IQ4_NL / IQ4_XS */
+        device const uchar *qs;
+        float dl;
+        if (TYPE == 20) {
+            device const uchar *blk = (device const uchar *)(row + (uint64_t)b * 18u);
+            dl = (float)(*(device const half *)blk);
+            qs = blk + 2;
+        } else {
+            const uint ib32 = b % 8u;
+            device const uchar *blk = (device const uchar *)(row + (uint64_t)(b / 8u) * 136u);
+            const uint scales_h = (uint)*(device const ushort *)(blk + 2);
+            const int ls = (int)(((blk[4 + ib32 / 2] >> (4u * (ib32 % 2u))) & 0xFu) | (((scales_h >> (2u * ib32)) & 3u) << 4));
+            dl = (float)(*(device const half *)blk) * (float)(ls - 32);
+            qs = blk + 8 + 16 * ib32;
+        }
+        qs += (q & 1u) * 8;
+        const bool hi = q >= 2;
+        for (uint i = 0; i < 8u; i++) v[i] = ds4_metal_kvalues_iq4nl[hi ? (qs[i] >> 4) : (qs[i] & 0xFu)];
+        return dl;
+    }
+    if (TYPE == 19) {   /* IQ1_S: value = dl * (grid + delta) */
+        const uint ib32 = b % 8u;
+        device const uchar *blk = (device const uchar *)(row + (uint64_t)(b / 8u) * 50u);
+        const uint qh = (uint)blk[34 + 2 * ib32] | ((uint)blk[35 + 2 * ib32] << 8);
+        const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+        const uint idx = (uint)blk[2 + 4 * ib32 + q] | (((qh >> (3u * q)) & 7u) << 8);
+        const ulong g = ds4_metal_iq1s_grid[idx];
+        for (uint i = 0; i < 8u; i++)
+            v[i] = (float)(int)(signed char)((g >> (8u * i)) & 0xFFu) + delta;
+        return (float)(*(device const half *)blk) * (float)(2u * ((qh >> 12) & 7u) + 1u);
+    }
+    if (TYPE == 42) {   /* Q2_0 */
+        device const uchar *blk = (device const uchar *)(row + (uint64_t)(b / 2u) * 18u);
+        device const uchar *qs = blk + 2 + ((b % 2u) * 32u + q * 8u) / 4u;
+        for (uint i = 0; i < 8u; i++) {
+            const uint c = (qs[i >> 2] >> ((i & 3u) * 2u)) & 3u;
+            v[i] = as_type<float>(0x4B000000u | c) - 8388609.0f;
+        }
+        return (float)(*(device const half *)blk);
+    }
+    qwen4_gsq_deq8(row, b, q, TYPE, v);
+    return 1.0f;
+}
+
+/* NR consecutive rows of one expert share the lane's 16 activation values and
+ * accumulate `scale * dot(codes, y)`, so the block scale costs one multiply per
+ * 16 weights instead of 16.  The routed-expert GEMV is ALU bound well above the
+ * streaming floor, so sharing the loads and the scale matters. */
+template <uint TYPE, uint NR>
+static inline void inkling2_moe_gsq_nr_loop(device const char *er, uint row_bytes, uint row0,
+                                            uint out_rows, device const float *xt, uint in_dim,
+                                            ushort tiisg, thread float *acc) {
+    for (uint r = 0; r < NR; r++) acc[r] = 0.0f;
+    for (uint c = tiisg; c < in_dim / 16u; c += 32u) {
+        const float4 a = ((device const float4 *)(xt + c * 16u))[0];
+        const float4 b = ((device const float4 *)(xt + c * 16u))[1];
+        const float4 e = ((device const float4 *)(xt + c * 16u))[2];
+        const float4 f = ((device const float4 *)(xt + c * 16u))[3];
+        const float y[16] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w,
+                              e.x, e.y, e.z, e.w, f.x, f.y, f.z, f.w };
+        for (uint r = 0; r < NR; r++) {
+            if (row0 + r >= out_rows) break;
+            device const char *rowp = er + (uint64_t)(row0 + r) * row_bytes;
+            float v[16];
+            const float sc = qwen4_gsq_codes8<TYPE>(rowp, c / 2u, (c % 2u) * 2u, v);
+            qwen4_gsq_codes8<TYPE>(rowp, c / 2u, (c % 2u) * 2u + 1u, v + 8);
+            float p = 0.0f;
+            for (uint i = 0; i < 16u; i++) p += v[i] * y[i];
+            acc[r] += sc * p;
+        }
+    }
+}
+
+template <uint NR>
+kernel void kernel_inkling2_moe_gsq_nr(
+        constant ds4_metal_args_inkling2_moe_gsq & args,
+        device const float * x   [[buffer(1)]],
+        device const char  * w   [[buffer(2)]],
+        device const int   * ids [[buffer(3)]],
+        device       float * dst [[buffer(4)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const int pair = (int) tgpig.z;
+    const int e = ids[pair];
+    const int t = pair / args.n_used;
+    const uint nsg = ntg.x / 32u;
+    const uint row0 = (tgpig.x * nsg + (uint)sgitg) * NR;
+    if (row0 >= (uint)args.out_rows) return;
+    const uint64_t xrow = args.per_pair ? (uint64_t) pair : (uint64_t) t;
+    device const float *xt = x + xrow * args.in_dim;
+    device const char *er = w + (uint64_t) e * args.expert_stride;
+    float acc[NR];
+    switch (args.type) {
+    case 16: inkling2_moe_gsq_nr_loop<16, NR>(er, args.row_bytes, row0, (uint)args.out_rows, xt, (uint)args.in_dim, tiisg, acc); break;
+    case 17: inkling2_moe_gsq_nr_loop<17, NR>(er, args.row_bytes, row0, (uint)args.out_rows, xt, (uint)args.in_dim, tiisg, acc); break;
+    case 18: inkling2_moe_gsq_nr_loop<18, NR>(er, args.row_bytes, row0, (uint)args.out_rows, xt, (uint)args.in_dim, tiisg, acc); break;
+    case 19: inkling2_moe_gsq_nr_loop<19, NR>(er, args.row_bytes, row0, (uint)args.out_rows, xt, (uint)args.in_dim, tiisg, acc); break;
+    case 20: inkling2_moe_gsq_nr_loop<20, NR>(er, args.row_bytes, row0, (uint)args.out_rows, xt, (uint)args.in_dim, tiisg, acc); break;
+    case 21: inkling2_moe_gsq_nr_loop<21, NR>(er, args.row_bytes, row0, (uint)args.out_rows, xt, (uint)args.in_dim, tiisg, acc); break;
+    case 22: inkling2_moe_gsq_nr_loop<22, NR>(er, args.row_bytes, row0, (uint)args.out_rows, xt, (uint)args.in_dim, tiisg, acc); break;
+    case 42: inkling2_moe_gsq_nr_loop<42, NR>(er, args.row_bytes, row0, (uint)args.out_rows, xt, (uint)args.in_dim, tiisg, acc); break;
+    default: inkling2_moe_gsq_nr_loop<30, NR>(er, args.row_bytes, row0, (uint)args.out_rows, xt, (uint)args.in_dim, tiisg, acc); break;
+    }
+    for (uint r = 0; r < NR; r++) {
+        if (row0 + r >= (uint)args.out_rows) break;
+        const float v = simd_sum(acc[r]);
+        if (tiisg == 0) dst[(uint64_t)pair * args.out_rows + row0 + r] = v;
+    }
+}
+
+#define INKLING2_MOE_GSQ_NR_SIG constant ds4_metal_args_inkling2_moe_gsq &, device const float *, \
+    device const char *, device const int *, device float *, uint3, ushort, ushort, ushort3
+template [[host_name("kernel_inkling2_moe_gsq_nr2")]] kernel void kernel_inkling2_moe_gsq_nr<2>(INKLING2_MOE_GSQ_NR_SIG);
+template [[host_name("kernel_inkling2_moe_gsq_nr4")]] kernel void kernel_inkling2_moe_gsq_nr<4>(INKLING2_MOE_GSQ_NR_SIG);
+#undef INKLING2_MOE_GSQ_NR_SIG
+
 /* plan layout (int32): counts[128] | offsets[128] | cursor[128] | pad[127] |
  * total_tiles | pad[127] | tilemap[4 * max_tiles].  The tilemap entry is
  * { expert, first_sorted_index, token_count, 0 }. */

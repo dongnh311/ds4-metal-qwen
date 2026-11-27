@@ -23770,6 +23770,20 @@ int ds4_gpu_inkling2_moe_tensor(
                 gnsg_env = (e && e[0]) ? strtol(e, NULL, 10) : 4;
             }
             const uint32_t gnsg = gnsg_env >= 1 && gnsg_env <= 16 ? (uint32_t) gnsg_env : 8u;
+            static long gnr_env = -2;
+            if (gnr_env == -2) {
+                const char *e = getenv("DS4_INK_MOE_GSQ_NR");
+                gnr_env = (e && e[0]) ? strtol(e, NULL, 10) : 4;
+            }
+            const uint32_t gnr = (gnr_env == 2 || gnr_env == 4) ? (uint32_t) gnr_env : 1u;
+            id<MTLComputePipelineState> nr_pipe = nil;
+            if (gnr > 1) {
+                char nr_name[48];
+                snprintf(nr_name, sizeof(nr_name), "kernel_inkling2_moe_gsq_nr%u", gnr);
+                nr_pipe = ds4_gpu_get_pipeline(nr_name);
+                if (!nr_pipe) return 0;
+            }
+            id<MTLComputePipelineState> routed_pipe = nr_pipe;
 
             static int gemm_env = -1;
             if (gemm_env < 0) gemm_env = getenv("DS4_INK_MOE_GEMM") == NULL ||
@@ -23874,14 +23888,14 @@ int ds4_gpu_inkling2_moe_tensor(
                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 enc = ds4_gpu_compute_encoder(cb);
-                [enc setComputePipelineState:up_gsq_pipe];
+                [enc setComputePipelineState:routed_pipe ? routed_pipe : up_gsq_pipe];
                 [enc setBytes:&uargs length:sizeof(uargs) atIndex:0];
                 [enc setBuffer:xb offset:ds4_gpu_tensor_offset(x) atIndex:1];
                 [enc setBuffer:ub offset:(NSUInteger) uoff atIndex:2];
                 [enc setBuffer:ids offset:0 atIndex:3];
                 [enc setBuffer:gmid2 offset:0 atIndex:4];
                 [enc dispatchThreadgroups:
-                        MTLSizeMake((2u * ff + gnsg - 1u) / gnsg, 1,
+                        MTLSizeMake((2u * ff + gnsg * gnr - 1u) / (gnsg * gnr), 1,
                                     (NSUInteger) T * n_used)
                      threadsPerThreadgroup:MTLSizeMake(gnsg * 32u, 1, 1)];
             }
@@ -23946,14 +23960,14 @@ int ds4_gpu_inkling2_moe_tensor(
                     .expert_stride = (uint64_t) E * dn_row_bytes,
                 };
                 if (!dn_gsq_pipe) return 0;
-                [enc setComputePipelineState:dn_gsq_pipe];
+                [enc setComputePipelineState:routed_pipe ? routed_pipe : dn_gsq_pipe];
                 [enc setBytes:&dargs length:sizeof(dargs) atIndex:0];
                 [enc setBuffer:gmid offset:0 atIndex:1];
                 [enc setBuffer:db offset:(NSUInteger) doff atIndex:2];
                 [enc setBuffer:ids offset:0 atIndex:3];
                 [enc setBuffer:part offset:0 atIndex:4];
                 [enc dispatchThreadgroups:
-                        MTLSizeMake((E + gnsg - 1u) / gnsg, 1,
+                        MTLSizeMake((E + gnsg * gnr - 1u) / (gnsg * gnr), 1,
                                     (NSUInteger) T * n_used)
                      threadsPerThreadgroup:MTLSizeMake(gnsg * 32u, 1, 1)];
             } else {
