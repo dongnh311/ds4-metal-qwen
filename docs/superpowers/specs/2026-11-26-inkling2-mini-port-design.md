@@ -805,3 +805,18 @@ another scalar variant: a true hardware int8 dot (dp4a) or an
 expert-major tensor-core tile would be needed, and the padded 8-token
 tensor tile measured 2x slower at T=1.  DSpark stays a loss until such a
 verify kernel exists.
+
+### F16 KV cache attempt (2026-11-27)
+
+A half-precision KV cache was prototyped behind `DS4_INK_KV_F16`: half
+state allocation, half ring stores, a half gather for the sliding-window
+view, and a `kv_f16` load path in the attention kernels.  The gather and
+store paths round-trip correctly (per-row maxdiff 0.001-0.003 against
+the f32 chunk), and the **decode** attention kernel passes the reference
+at T=1 (maxdiff 0.0068).  The **prefill** `kernel_inkling2_attn` f16
+path failed the reference at T=5 (maxdiff 8.4e5): its K/V row addressing
+is still wrong despite the same byte-offset form the decode kernel uses.
+The prototype was reverted rather than leave a broken path in the tree;
+the transient 43 tok/s seen with it was on wrong logits and is not a
+measurement.  Fixing the prefill kernel is the prerequisite for retrying
+the long-context lever.  Short-context decode remains at 39.9 tok/s.
