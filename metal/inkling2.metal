@@ -1413,40 +1413,36 @@ kernel void kernel_inkling2_control_gate(
         ushort lane[[thread_index_in_simdgroup]],
         ushort warp[[simdgroup_index_in_threadgroup]],
         ushort ntg [[threads_per_threadgroup]]) {
-    /* Four ranks per threadgroup, each rank's 2E dot split over two warps
-     * (one for the cur half, one for the msg half).  The two warps of rank 0
-     * also produce the RMS reduction while the other warps run their dots,
-     * so the norm and the rank gates overlap instead of serialising. */
+    /* One rank per threadgroup: four warps per half (cur, msg), each reading a
+     * quarter of E.  The old form put four ranks in the group with two warps
+     * each, so a decoded token's whole rank reduction ran on 16 threadgroups
+     * and stalled on load latency. */
     threadgroup float dots[8];
-    threadgroup float norm2[2];
+    threadgroup float norm2[8];
     const int E = args.E;
-    const int R = args.rank;
-    const int khalf = (int) warp & 1;
-    const int wrel = (int) warp >> 1;
-    const int r = (int) tgpig * 4 + wrel;
+    const int r = (int) tgpig;
+    const int part = (int) warp & 3;
+    const int khalf = (int) warp >> 2;
+    const int lo = part * (E / 4);
+    const int hi = part == 3 ? E : (part + 1) * (E / 4);
+    if (r >= args.rank) return;
+    device const float *dr = down + (uint64_t) r * 2 * E + (uint64_t) khalf * E;
     device const float *src = khalf ? msg : cur;
-    float acc = 0.0f;
-    float ss = 0.0f;
-    if (r < R) {
-        device const float *dr = down + (uint64_t) r * 2 * E + (uint64_t) khalf * E;
-        for (int i = (int) lane; i < E; i += 32) {
-            acc += dr[i] * src[i];
-            if (wrel == 0) ss += src[i] * src[i];
-        }
+    float acc = 0.0f, ss = 0.0f;
+    for (int i = lo + (int) lane; i < hi; i += 32) {
+        acc += dr[i] * src[i];
+        ss += src[i] * src[i];
     }
-    const float total = simd_sum(acc);
-    if (lane == 0) dots[warp] = total;
-    if (wrel == 0) {
-        const float ssum = simd_sum(ss);
-        if (lane == 0) norm2[khalf] = ssum;
-    }
+    acc = simd_sum(acc);
+    ss = simd_sum(ss);
+    if (lane == 0) { dots[warp] = acc; norm2[warp] = ss; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ti == 0) {
-        const float scale = rsqrt((norm2[0] + norm2[1]) / (float)(2 * E) + args.eps);
-        for (int k = 0; k < 4; ++k) {
-            const int rr = (int) tgpig * 4 + k;
-            if (rr < R) gates[rr] = (dots[2 * k] + dots[2 * k + 1]) * scale;
-        }
+        const float scale = rsqrt((norm2[0] + norm2[1] + norm2[2] + norm2[3] +
+                                   norm2[4] + norm2[5] + norm2[6] + norm2[7]) /
+                                  (float)(2 * E) + args.eps);
+        gates[r] = (dots[0] + dots[1] + dots[2] + dots[3] +
+                    dots[4] + dots[5] + dots[6] + dots[7]) * scale;
     }
 }
 
@@ -1495,44 +1491,41 @@ kernel void kernel_inkling2_control_gate_batch(
         ushort warp[[simdgroup_index_in_threadgroup]],
         ushort ntg [[threads_per_threadgroup]]) {
     threadgroup float dots[8 * 8];
-    threadgroup float norm2[2 * 8];
+    threadgroup float norm2[8 * 8];
     const int E = args.E;
     const int R = args.rank;
     const int T = args.T;
-    const int khalf = (int) warp & 1;
-    const int wrel = (int) warp >> 1;
-    const int r = (int) tgpig * 4 + wrel;
-    float acc[8];
-    float ss[8];
+    const int r = (int) tgpig;
+    const int part = (int) warp & 3;
+    const int khalf = (int) warp >> 2;
+    const int lo = part * (E / 4);
+    const int hi = part == 3 ? E : (part + 1) * (E / 4);
+    if (r >= R) return;
+    device const float *dr = down + (uint64_t) r * 2 * E + (uint64_t) khalf * E;
+    float acc[8], ss[8];
     for (int t = 0; t < T; ++t) { acc[t] = 0.0f; ss[t] = 0.0f; }
-    if (r < R) {
-        device const float *dr = down + (uint64_t) r * 2 * E + (uint64_t) khalf * E;
-        for (int i = (int) lane; i < E; i += 32) {
-            const float dv = dr[i];
-            for (int t = 0; t < T; ++t) {
-                device const float *src = (khalf ? msg : cur) + (uint64_t) t * E;
-                acc[t] += dv * src[i];
-                if (wrel == 0) ss[t] += src[i] * src[i];
-            }
+    for (int i = lo + (int) lane; i < hi; i += 32) {
+        const float dv = dr[i];
+        for (int t = 0; t < T; ++t) {
+            device const float *src = (khalf ? msg : cur) + (uint64_t) t * E;
+            acc[t] += dv * src[i];
+            ss[t] += src[i] * src[i];
         }
     }
     for (int t = 0; t < T; ++t) {
-        const float total = simd_sum(acc[t]);
-        if (lane == 0) dots[warp * T + t] = total;
-        if (wrel == 0) {
-            const float ssum = simd_sum(ss[t]);
-            if (lane == 0) norm2[khalf * T + t] = ssum;
-        }
+        acc[t] = simd_sum(acc[t]);
+        ss[t] = simd_sum(ss[t]);
+        if (lane == 0) { dots[warp * T + t] = acc[t]; norm2[warp * T + t] = ss[t]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (ti == 0) {
         for (int t = 0; t < T; ++t) {
-            const float scale = rsqrt((norm2[t] + norm2[T + t]) / (float)(2 * E) + args.eps);
-            for (int k = 0; k < 4; ++k) {
-                const int rr = (int) tgpig * 4 + k;
-                if (rr < R) gates[t * R + rr] =
-                    (dots[(2 * k) * T + t] + dots[(2 * k + 1) * T + t]) * scale;
-            }
+            float n2 = 0.0f;
+            for (int k = 0; k < 8; ++k) n2 += norm2[k * T + t];
+            const float scale = rsqrt(n2 / (float)(2 * E) + args.eps);
+            float s = 0.0f;
+            for (int k = 0; k < 8; ++k) s += dots[k * T + t];
+            gates[t * R + r] = s * scale;
         }
     }
 }

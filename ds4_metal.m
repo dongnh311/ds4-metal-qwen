@@ -24288,7 +24288,7 @@ int ds4_gpu_inkling2_control_tensor(
             [enc setBuffer:mb offset:ds4_gpu_tensor_offset(message) atIndex:2];
             [enc setBuffer:db offset:(NSUInteger)doff atIndex:3];
             [enc setBuffer:gates offset:0 atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((rank + 3u) / 4u, 1, 1)
+            [enc dispatchThreadgroups:MTLSizeMake(rank, 1, 1)
                  threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             ds4_gpu_end_compute_encoder(cb_, enc);
 
