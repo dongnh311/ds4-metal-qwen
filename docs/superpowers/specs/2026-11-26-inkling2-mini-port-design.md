@@ -858,3 +858,83 @@ The reported KV still counts f32; the half full-visit caches use about
 1.1 GiB.  The remaining long-context cost is the quadratic full-attention
 work and the per-token full-KV stream, not capacity: the eight full
 visits read ~1.07 GiB of f16 K/V per token at this length.
+
+### Decode kernel work: where the time actually goes (2026-11-27)
+
+The per-stage GPU timer (`DS4_METAL_GPU_STAGE_TIMESTAMPS` plus
+`DS4_INK_MOE_SUBPROFILE`) shows a decoded token spending 22.7 ms of GPU
+time before this work:
+
+| stage | ms/token | what it is |
+| --- | ---: | --- |
+| moe up | 4.30 | 8 experts x 2304 rows, IQ1_S..IQ3_S |
+| moe down | 4.05 | 8 experts x 2304 rows, Q2_0 / IQ4_NL |
+| qkv | 2.96 | q/k/v projections (Q6_K/Q5_K) |
+| attn_out | 2.62 | per-head gate and output (Q5_K/Q6_K) |
+| pre_ctrl | 2.20 | loop control: rank-64 gate + apply |
+| lmhead | 1.32 | Q5_K vocabulary |
+| pre_attn | 1.21 | q/k/v norms and cache stores |
+| ffn_mix | 1.03 | depth mix over the residual banks |
+| router | 1.01 | 128-expert score + top-8 |
+| attn | 0.67 | relative-bias attention |
+| ffn_ctrl | 0.65 | loop control for the FFN stream |
+
+A diagnostic kernel that streamed one expert's weight bytes with 16-byte
+coalesced loads and no dequantization finished the up projection in
+**0.90 ms** instead of 4.30, so the routed-expert GEMV is ALU bound, not
+memory bound.  Four changes followed:
+
+1. Four consecutive expert rows per simdgroup, with the lane's 16
+   activation values loaded once.  The `qwen4_gsq_codes8` dequantizer
+   returns unscaled codes plus the block scale so the kernel accumulates
+   `scale * dot(codes, y)` once per 16 weights instead of multiplying
+   each value: moe up 4.30 -> 3.78 ms.
+2. One threadgroup per control rank (four warps per cur/msg half) instead
+   of four ranks per group with two warps: pre_ctrl 2.20 -> 1.80,
+   ffn_ctrl 0.65 -> 0.35 ms.
+3. The depth mix reads each state once for both its RMS and its query
+   dot, reduces with warp shuffles instead of ten barrier trees, and runs
+   1024 threads: ffn_mix 1.03 -> 0.62, pre_ctrl 1.80 -> 1.42 ms.
+4. Router scores spread over eight warps per expert: 0.61 -> 0.36 ms.
+   Pre-attention gives each row a warp instead of a whole thread:
+   1.20 -> 0.38 ms.
+
+Decode after the five changes (four runs each, alternating):
+
+| context | before | after |
+| --- | ---: | ---: |
+| short (ctx 256) | 39.4-39.5 | **44.94-45.03** |
+| 4K prompt (ctx 8192) | 35.5-36.3 | **40.2-40.7** |
+| 8K prompt (ctx 16384) | 34.3-34.9 | **39.3** |
+| 29.4K prompt (ctx 32768) | 32.1 | 31.9 (within run-to-run noise) |
+
+GPU busy per token 22.7 -> 20.1 ms.  Six-row verify 83.7 -> 74.3 ms with
+0 argmax mismatches, and the prompt logits of the first four changes are
+bit identical to the one-row kernels.  Prefill is unchanged (28-30 s at
+4K, thermal spread).
+
+Rejected on the way: staging the IQ3_S/IQ2_S/IQ4_NL codebooks in
+threadgroup memory (slower than the constant tables and it mis-read the
+8-byte grid entries), the byte-to-float exponent trick (neutral), and an
+8-value lane map (more loop overhead than the 16-value one).
+
+### DSpark projection with the faster verify (2026-11-27)
+
+Verify time now scales as 20.6 + 9.0*N ms (29.3, 35.9, 45.2, 54.7, 64.0,
+74.3 for N = 1..6).  With llama.cpp's measured per-position acceptance
+(0.76, 0.64, 0.44, 0.36, 0.32) a DSpark cycle that drafts k tokens and
+verifies k+1 rows would run at:
+
+| drafts k | accepted | verify ms | tok/s (3 ms draft) |
+| ---: | ---: | ---: | ---: |
+| 1 | 1.76 | 35.9 | 45 |
+| 2 | 2.40 | 45.2 | 50 |
+| 3 | 2.84 | 54.7 | 49 |
+| 5 | 3.52 | 74.3 | 46 |
+
+So speculation is now worth about +10% at k=2 rather than a loss, but the
+drafter itself (3 Q2_K layers, per-layer context K/V mixed from four
+target hidden states, a Markov head over the previous token, joint
+projection, mask embeddings) is a separate model graph in ds4 and is not
+implemented yet.  The marginal verify cost is still one extra token's
+expert traffic per row, which is what caps the gain.
