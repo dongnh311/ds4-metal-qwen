@@ -567,3 +567,22 @@ makes DSpark/MTP a net loss:
   3-token DSpark cycle (~2.96 accepted) does not beat plain decode;
 - the reference llama.cpp DSpark run only gets 1.2x, and it relies on a
   ~390 tok/s batched prefill to make verification cheap.
+
+### Context-range check (after the prefill attention pass)
+
+| positions | ds4 decode | llama.cpp decode |
+| --- | --- | --- |
+| ~130 | 40.0-40.2 tok/s | 38.0 |
+| 2K | 37.5 | - |
+| 4K | 36.8 | 33.2 |
+| 8K | 32.1 | - |
+| 27.6K (32K ctx) | 25.8 | 27.7 |
+
+The 27.6K prompt prefill fell from 672 s to ~265 s (104 tok/s) after the
+attention rewrite.  At 32K the decode is 7% behind llama.cpp: both engines
+read ~1.8 GB of full-attention K/V per token there (8 visits x 27.6K keys
+x 8 KV heads x 1 KB), and ds4 runs that stream at ~55% of DRAM peak.
+Splitting keys over more than 32 threadgroups was measured worse
+(8K: 32 groups 32.2, 64 groups 28.7, 128 groups 26.5 tok/s), so the
+remaining lever at long context is the K/V traffic itself (f16 cache) or
+a better key-tile schedule, not more splits.
