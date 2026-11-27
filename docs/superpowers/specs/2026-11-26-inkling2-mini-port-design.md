@@ -841,3 +841,20 @@ Policy: `DS4_INK_KV_F16=1/0` forces the main switch, and
 turning SWA on as well measured 29.1 tok/s against 32.1, so the long
 context keeps the full-only form.  The reported KV GiB still counts f32
 (the allocator is conservative); the half caches use less.
+
+### 64K validation (2026-11-27)
+
+A 64,779-token prompt at ctx 65536 (adaptive f16: full visits half, SWA
+f32) completes coherently:
+
+| metric | value |
+| --- | --- |
+| prefill | 492.8 s (~131 tok/s) |
+| decode, 33 greedy tokens | 25.96 tok/s (38.48 ms/token) |
+| KV plan (f32 accounting) | 4.32 GiB |
+| planned total | 5.22 GiB |
+
+The reported KV still counts f32; the half full-visit caches use about
+1.1 GiB.  The remaining long-context cost is the quadratic full-attention
+work and the per-token full-KV stream, not capacity: the eight full
+visits read ~1.07 GiB of f16 K/V per token at this length.
