@@ -778,3 +778,30 @@ simdgroup, ~4.7 TFLOP/s on the up pass).  The repo's own summary applies:
 reaching >40 tok/s needs a ~2x MoE kernel (tensor-core or int8 expert
 dot), not another launch fusion; MTP/DSpark stays a loss until that
 kernel also makes a six-row verify cheap.
+
+### Decode ceiling attempts (2026-11-27)
+
+The Q4_K attention projection now uses the classic tuned Q4_K GEMV
+(commit `39172030`): 39.72-39.80 -> 39.87-39.91 tok/s, and the prefill
+logits return to the GEMM reference (23.3480/19.5244/20.1039, Paris
+48.9040).  Everything else tried against the decode budget lost:
+
+| attempt | result |
+| --- | --- |
+| IQ4 down + Q8 activation (scalar int8 MAC) | 33.3 tok/s, reverted |
+| Q6_K on the two-row mv2 kernel | 39.6 tok/s, reverted |
+| Q6_K via the generic multi-GEMV fallback | 38.8 tok/s, reverted |
+| 8-token expert GEMM for T=1 | 21.2 tok/s, reverted |
+| shared-expert MoE (one weight read per expert) | slower, removed |
+| control-apply warps 4/16 | wrong control output, reverted |
+| MoE NR0=4 | 34.8 tok/s, keep NR0=2 |
+| prefll chunk 8192 / fixed 2048 | thermal artifact; paired ABBA says default 2048 (27.56 s) is equal |
+
+Decode is 39.87-39.91 tok/s, six-row verify 83.7 ms / 0 mismatches,
+5889-token prefill 27.56 s.  This is within 0.5% of the best
+non-speculative figure measured on this model family (ds4 IQ4_NL
+40.0-40.2) and above llama.cpp's GSQ 39.5.  The next step above 40 is not
+another scalar variant: a true hardware int8 dot (dp4a) or an
+expert-major tensor-core tile would be needed, and the padded 8-token
+tensor tile measured 2x slower at T=1.  DSpark stays a loss until such a
+verify kernel exists.
