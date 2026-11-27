@@ -10,6 +10,10 @@
 // supplies.  K/V use the dynamic taps on full-attention layers; the attention
 // and FFN post-convolutions are static.
 
+/* Conv-history rings are 8 rows so a T<=6 verify chunk can append the whole
+ * batch and still leave the 3 older taps a rolled-back decode reads intact. */
+#define INK_HIST_MASK 7
+
 struct ds4_metal_args_inkling2_conv {
     int32_t T;
     int32_t C;
@@ -40,7 +44,7 @@ kernel void kernel_inkling2_conv(
         float srcv[4];
         for (int i = 0; i < 3; ++i) {
             const int src = args.hist_pos - 3 + i;
-            srcv[i] = src >= 0 ? hist[(src & 3) * args.C + c] : 0.0f;
+            srcv[i] = src >= 0 ? hist[(src & INK_HIST_MASK) * args.C + c] : 0.0f;
         }
         srcv[3] = x[c];
         float acc = 0.0f;
@@ -67,7 +71,7 @@ kernel void kernel_inkling2_conv(
             const int src = args.hist_pos + t0 - (args.n_conv - 1 - lag);
             if (src < 0) continue;
             const float v = src < args.hist_pos
-                                ? hist[(src & 3) * args.C + c]
+                                ? hist[(src & INK_HIST_MASK) * args.C + c]
                                 : x[(src - args.hist_pos) * args.C + c];
             acc += w[c * args.n_conv + lag] * v;
         }
@@ -76,7 +80,7 @@ kernel void kernel_inkling2_conv(
                 const int src = args.hist_pos + t0 - lag;
                 if (src < 0) continue;
                 const float v = src < args.hist_pos
-                                    ? hist[(src & 3) * args.C + c]
+                                    ? hist[(src & INK_HIST_MASK) * args.C + c]
                                     : x[(src - args.hist_pos) * args.C + c];
                 acc += dyn[((uint64_t) t0 * args.n_heads + h) * args.n_conv + lag] * v;
             }
@@ -132,7 +136,7 @@ kernel void kernel_inkling2_conv_pair(
     float srcv[4];
     for (int i = 0; i < 3; ++i) {
         const int src = args.hist_pos - 3 + i;
-        srcv[i] = src >= 0 ? hist[(src & 3) * args.C + c] : 0.0f;
+        srcv[i] = src >= 0 ? hist[(src & INK_HIST_MASK) * args.C + c] : 0.0f;
     }
     srcv[3] = x[c];
     float acc = 0.0f;
@@ -165,7 +169,7 @@ kernel void kernel_inkling2_conv_ffn(
     float srcv[4];
     for (int i = 0; i < 3; ++i) {
         const int s = args.hist_pos - 3 + i;
-        srcv[i] = s >= 0 ? hist[(s & 3) * args.C + c] : 0.0f;
+        srcv[i] = s >= 0 ? hist[(s & INK_HIST_MASK) * args.C + c] : 0.0f;
     }
     srcv[3] = src[c];
     float acc = 0.0f;
@@ -173,7 +177,7 @@ kernel void kernel_inkling2_conv_ffn(
         acc += w[c * args.n_conv + lag] * srcv[lag];
     }
     x[c] = x[c] + (src[c] + acc) * args.scale;
-    const int slot = (int) (args.hist_pos & 3);
+    const int slot = (int) (args.hist_pos & INK_HIST_MASK);
     adst[(uint64_t) slot * args.C + c] = asrc[c];
     fdst[(uint64_t) slot * args.C + c] = src[c];
 }

@@ -114,10 +114,10 @@ static ink_gpu_state *inkling2_gpu_state_new(const ds4_weights *w, uint32_t cap)
         st->cap_v[v] = capv;
         st->kcache[v] = ink_gpu_alloc_rows(capv, kv_dim);
         st->vcache[v] = ink_gpu_alloc_rows(capv, kv_dim);
-        st->khist[v] = ink_gpu_alloc_rows(4, kv_dim);
-        st->vhist[v] = ink_gpu_alloc_rows(4, kv_dim);
-        st->ahist[v] = ink_gpu_alloc_rows(4, E);
-        st->fhist[v] = ink_gpu_alloc_rows(4, E);
+        st->khist[v] = ink_gpu_alloc_rows(8, kv_dim);
+        st->vhist[v] = ink_gpu_alloc_rows(8, kv_dim);
+        st->ahist[v] = ink_gpu_alloc_rows(8, E);
+        st->fhist[v] = ink_gpu_alloc_rows(8, E);
         if (!st->kcache[v] || !st->vcache[v] || !st->khist[v] ||
             !st->vhist[v] || !st->ahist[v] || !st->fhist[v] ||
             !st->ahist[v] || !st->fhist[v]) {
@@ -155,6 +155,7 @@ struct ink_gpu_ctx {
     ds4_gpu_tensor    *ctrl[3];
     ds4_gpu_tensor    *bank[4];
     ds4_gpu_tensor    *tau, *tokens, *dirs, *logits;
+    ds4_gpu_tensor    *taps;
     ds4_gpu_tensor    *trace;
     uint32_t           trace_slot;
     uint32_t           pos0;
@@ -181,6 +182,7 @@ static void ink_gpu_ctx_free(ink_gpu_ctx *c) {
     }
     for (uint32_t i = 0; i < 3; i++) ds4_gpu_tensor_free(c->ctrl[i]);
     ds4_gpu_tensor_free(c->logits);
+    ds4_gpu_tensor_free(c->taps);
     ds4_gpu_tensor_free(c->trace);
     ds4_gpu_tensor_free(c->dirs);
     ds4_gpu_tensor_free(c->tokens);
@@ -295,6 +297,13 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
     const int pprof = pprof_env != 0;
 
     if (!ds4_gpu_tensor_copy(c->inp, 0, c->x, 0, c->bytes_e)) return 0;
+    if (c->taps && (visit == 5 || visit == 23 || visit == 41)) {
+        const uint32_t slot = visit == 5 ? 0u : visit == 23 ? 1u : 2u;
+        if (!ds4_gpu_tensor_copy(c->taps, (uint64_t)slot * c->bytes_e,
+                                 c->inp, 0, c->bytes_e)) {
+            return 0;
+        }
+    }
 
     ds4_gpu_tensor *inputs[3] = { c->x, c->x, c->x };
     if (l->ink.attn_res_query && c->n_bank > 0) {
@@ -569,19 +578,19 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
     }
     if (c->st && c->chunked) {
         ink_gpu_state *st = c->st;
-        const uint32_t hist_rows = T < 4 ? T : 4;
+        const uint32_t hist_rows = T < 8 ? T : 8;
         const uint32_t hist0 = c->pos0 + T - hist_rows;
         const uint32_t src0 = T - hist_rows;
         if (!ds4_gpu_inkling2_ring_store_tensor(
-                st->khist[visit], c->k, hist_rows, (uint32_t)kv_dim, 4,
+                st->khist[visit], c->k, hist_rows, (uint32_t)kv_dim, 8,
                 hist0, src0) ||
             !ds4_gpu_inkling2_ring_store_tensor(
-                st->vhist[visit], c->v, hist_rows, (uint32_t)kv_dim, 4,
+                st->vhist[visit], c->v, hist_rows, (uint32_t)kv_dim, 8,
                 hist0, src0) ||
             !ds4_gpu_inkling2_ring_store_tensor(
-                st->ahist[visit], c->attnout, hist_rows, E, 4, hist0, src0) ||
+                st->ahist[visit], c->attnout, hist_rows, E, 8, hist0, src0) ||
             !ds4_gpu_inkling2_ring_store_tensor(
-                st->fhist[visit], c->ffn_out, hist_rows, E, 4, hist0, src0)) {
+                st->fhist[visit], c->ffn_out, hist_rows, E, 8, hist0, src0)) {
             return 0;
         }
     }
@@ -597,7 +606,8 @@ static int inkling2_gpu_forward_chunk(const ds4_model *m, const ds4_weights *w,
                                       const int *tokens, int T, float *logits,
                                       const float *steer, uint32_t steer_rank,
                                       ink_gpu_state *st, uint32_t pos0,
-                                      int write_logits) {
+                                      int write_logits, float *all_logits,
+                                      float *taps_out) {
     if (!m || !w || !tokens || T <= 0 || (write_logits && !logits) || !st) {
         return 1;
     }
@@ -661,7 +671,11 @@ static int inkling2_gpu_forward_chunk(const ds4_model *m, const ds4_weights *w,
     for (uint32_t i = 0; i < 3; i++) c.ctrl[i] = ink_gpu_alloc_rows(T, c.E);
     c.tau = ink_gpu_alloc_rows(T, 1);
     c.tokens = ds4_gpu_tensor_alloc((uint64_t)T * sizeof(int32_t));
-    c.logits = ds4_gpu_tensor_alloc((uint64_t)DS4_N_VOCAB * sizeof(float));
+    c.logits = ds4_gpu_tensor_alloc(
+            (uint64_t)(all_logits ? T : 1) * DS4_N_VOCAB * sizeof(float));
+    if (taps_out) {
+        c.taps = ink_gpu_alloc_rows((uint64_t)4 * T, c.E);
+    }
     const int trace_layers = getenv("DS4_INK_TRACE_LAYERS") != NULL;
     if (trace_layers) {
         c.trace = ds4_gpu_tensor_alloc((uint64_t)64 * INK_TRACE_STAGES *
@@ -685,6 +699,10 @@ static int inkling2_gpu_forward_chunk(const ds4_model *m, const ds4_weights *w,
             ink_gpu_ctx_free(&c);
             return 1;
         }
+    }
+    if (taps_out && !c.taps) {
+        ink_gpu_ctx_free(&c);
+        return 1;
     }
     if ((steer && steer_rank) && !c.dirs) {
         ink_gpu_ctx_free(&c);
@@ -810,8 +828,18 @@ static int inkling2_gpu_forward_chunk(const ds4_model *m, const ds4_weights *w,
     if (prog) fprintf(stderr, "inkprog postlude ok %d\n", ok);
     if (dbg && ok) ink_gpu_debug_row("outmix", c.ffn_in, (uint64_t)T - 1, c.E);
     if (dbg && ok) ink_gpu_debug_row("outnorm", c.norm, (uint64_t)T - 1, c.E);
+    if (ok && c.taps && !ds4_gpu_tensor_copy(
+            c.taps, (uint64_t) 3 * c.bytes_e, c.norm, 0, c.bytes_e)) {
+        ok = 0;
+    }
     ds4_gpu_tensor *last = NULL;
-    if (ok && write_logits) {
+    if (ok && all_logits) {
+        if (!ds4_gpu_matmul_q8_0_tensor(
+                c.logits, m->map, m->size, w->output->abs_offset, c.E,
+                DS4_N_VOCAB, c.norm, (uint64_t) T)) {
+            ok = 0;
+        }
+    } else if (ok && write_logits) {
         last = ds4_gpu_tensor_view(c.norm,
                 (uint64_t)(T - 1) * c.E * sizeof(float),
                 (uint64_t)c.E * sizeof(float));
@@ -834,6 +862,22 @@ static int inkling2_gpu_forward_chunk(const ds4_model *m, const ds4_weights *w,
     if (ok && write_logits) {
         ok = ds4_gpu_tensor_read(c.logits, 0, logits,
                                  (uint64_t)DS4_N_VOCAB * sizeof(float)) != 0;
+    }
+    if (ok && all_logits) {
+        ok = ds4_gpu_tensor_read(
+                c.logits, 0, all_logits,
+                (uint64_t) T * DS4_N_VOCAB * sizeof(float)) != 0;
+        if (ok && DS4_LOGIT_SOFTCAP != 0.0f) {
+            const float cap = DS4_LOGIT_SOFTCAP;
+            for (uint64_t i = 0; i < (uint64_t) T * DS4_N_VOCAB; i++) {
+                all_logits[i] = cap * tanhf(all_logits[i] / cap);
+            }
+        }
+    }
+    if (ok && taps_out) {
+        ok = ds4_gpu_tensor_read(
+                c.taps, 0, taps_out,
+                (uint64_t) 4 * T * c.E * sizeof(float)) != 0;
     }
     if (dbg && ok && write_logits) {
         int bi = 0;
@@ -936,7 +980,7 @@ static int inkling2_gpu_forward_from(const ds4_model *m, const ds4_weights *w,
         }
         rc = inkling2_gpu_forward_chunk(
                 m, w, tokens + off, (int)tc, last ? logits : NULL,
-                steer, steer_rank, st, start + off, last);
+                steer, steer_rank, st, start + off, last, NULL, NULL);
     }
     if (rc == 0) st->pos = start + (uint32_t)T;
     return rc;
@@ -974,6 +1018,25 @@ static int inkling2_gpu_forward_suffix(const ds4_model *m, const ds4_weights *w,
     }
     return inkling2_gpu_forward_from(m, w, tokens, T, logits, steer,
                                      steer_rank, st, st->pos);
+}
+
+/* Verification forward: T <= 8 tokens starting at st->pos, returning the
+ * language head for every row plus the four target taps (visit 5/23/41 and
+ * the final normed hidden).  The caller accepts a prefix and calls
+ * inkling2_gpu_verify_trim to roll the state back. */
+static int inkling2_gpu_verify_forward(const ds4_model *m, const ds4_weights *w,
+                                       const int *tokens, int T,
+                                       float *all_logits, float *taps,
+                                       const float *steer,
+                                       uint32_t steer_rank, ink_gpu_state *st) {
+    if (!m || !w || !tokens || !all_logits || T <= 0 || T > 8 || !st) return 1;
+    if (st->pos + (uint32_t)T > st->cap) return 1;
+    if (!ds4_gpu_tensor_api_available()) return 1;
+    const int rc = inkling2_gpu_forward_chunk(
+            m, w, tokens, T, NULL, steer, steer_rank, st, st->pos, 0,
+            all_logits, taps);
+    if (rc == 0) st->pos += (uint32_t) T;
+    return rc;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1240,7 +1303,7 @@ static int ink_gpu_layer_decode(ink_gpu_ctx *c, ink_gpu_state *st,
             1 * KV, (uint32_t)c->hd,
             1 * H, (uint32_t)rel, H,
             1 * KV, (uint32_t)c->hd,
-            (uint32_t) kv_dim, pos % capv, pos & 3u,
+            (uint32_t) kv_dim, pos % capv, pos & 7u,
             DS4_QK_CLIP, DS4_REL_CLIP, eps)) {
         return 0;
     }

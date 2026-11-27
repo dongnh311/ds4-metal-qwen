@@ -83149,6 +83149,56 @@ static int ds4_session_eval_probe_tp(ds4_session *s, int token, bool probe_mtp,
     return rc;
 }
 
+int ds4_session_inkling_verify(ds4_session *s, const int *tokens, int n,
+                               float *logits_all, float *taps,
+                               char *err, size_t errlen) {
+    if (!s || !s->engine || !ds4_model_is_inkling2() || !logits_all) {
+        if (err) snprintf(err, errlen, "Inkling verify: invalid arguments");
+        return 1;
+    }
+    ds4_engine *e = s->engine;
+    if (e->backend != DS4_BACKEND_METAL || !s->ink_state) {
+        if (err) snprintf(err, errlen, "Inkling verify requires Metal state");
+        return 1;
+    }
+    if (!s->checkpoint_valid ||
+        s->ink_state->pos != (uint32_t) s->checkpoint.len) {
+        if (err) snprintf(err, errlen, "Inkling verify requires a synchronized checkpoint");
+        return 1;
+    }
+    if (n <= 0 || n > 8 || (int) s->checkpoint.len + n >= s->ctx_size) {
+        if (err) snprintf(err, errlen, "Inkling verify batch size is out of range");
+        return 1;
+    }
+    uint32_t steer_rank = 0;
+    float *steer = inkling2_load_steer(&steer_rank);
+    const int rc = inkling2_gpu_verify_forward(
+            &e->model, &e->weights, tokens, n, logits_all, taps,
+            steer, steer_rank, s->ink_state);
+    free(steer);
+    if (rc != 0) {
+        s->checkpoint.len = 0;
+        s->checkpoint_valid = false;
+        if (err) snprintf(err, errlen, "Inkling verify forward failed");
+        return 1;
+    }
+    for (int i = 0; i < n; i++) token_vec_push(&s->checkpoint, tokens[i]);
+    s->checkpoint_valid = true;
+    s->mtp_draft_valid = false;
+    return 0;
+}
+
+int ds4_session_inkling_trim(ds4_session *s, int pos) {
+    if (!s || !s->ink_state || pos < 0 || pos > (int) s->checkpoint.len) {
+        return 1;
+    }
+    s->checkpoint.len = pos;
+    s->ink_state->pos = (uint32_t) pos;
+    s->checkpoint_valid = true;
+    s->mtp_draft_valid = false;
+    return 0;
+}
+
 int ds4_session_eval(ds4_session *s, int token, char *err, size_t errlen) {
     bool probe_mtp = true;
 #ifndef DS4_NO_GPU

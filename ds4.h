@@ -755,6 +755,15 @@ void ds4_session_payload_file_free(ds4_session_payload_file *payload);
 int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen);
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen);
+
+/* Inkling speculative verification: forward n <= 8 tokens starting at the
+ * current position, returning the language head of every row plus the four
+ * target taps ([4][n][n_embd] f32).  The verified ids are appended to the
+ * checkpoint; ds4_session_inkling_trim rolls back to an accepted prefix. */
+int ds4_session_inkling_verify(ds4_session *s, const int *tokens, int n,
+                               float *logits_all, float *taps,
+                               char *err, size_t errlen);
+int ds4_session_inkling_trim(ds4_session *s, int pos);
 int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen);
 void ds4_session_snapshot_free(ds4_session_snapshot *snap);
 

@@ -24525,7 +24525,7 @@ int ds4_gpu_inkling2_pre_attn_tensor(
         id<MTLBuffer> vhbuf = ds4_gpu_tensor_buffer(vhist);
         const uint64_t kv_bytes = (uint64_t) kv_dim * sizeof(float);
         const uint64_t kv_row = (uint64_t) kv_slot * kv_bytes;
-        const uint64_t hist_bytes = 4u * kv_bytes;
+        const uint64_t hist_bytes = 8u * kv_bytes;
         if (!qbuf || !kbuf || !rbuf || !vbuf || !khraw || !vhraw ||
             !kcbuf || !vcbuf || !khbuf || !vhbuf ||
             ds4_gpu_tensor_bytes(q) < (uint64_t) q_rows * q_n * sizeof(float) ||
@@ -24775,7 +24775,7 @@ int ds4_gpu_inkling2_ring_store_all_tensor(
             .E = (int32_t) E,
             .cap_kv = (int32_t) cap_kv,
             .pos = (int32_t) pos,
-            .slot4 = (int32_t) (pos & 3u),
+            .slot4 = (int32_t) (pos & 7u),
             .mode = (int32_t) mode,
         };
         int owned = 0;
@@ -24924,7 +24924,7 @@ int ds4_gpu_inkling2_conv_tensor(
 
         id<MTLBuffer> hbuf = nil;
         if (use_hist) {
-            const uint64_t hbytes = (uint64_t)4 * C * sizeof(float);
+            const uint64_t hbytes = (uint64_t)8 * C * sizeof(float);
             hbuf = ds4_gpu_tensor_buffer(history);
             if (!hbuf || ds4_gpu_tensor_bytes(history) < hbytes) {
                 fprintf(stderr, "ds4: Metal Inkling conv history is undersized\n");
@@ -25006,7 +25006,7 @@ int ds4_gpu_inkling2_conv_ffn_tensor(
     }
     @autoreleasepool {
         const uint64_t act_bytes = (uint64_t) C * sizeof(float);
-        const uint64_t hist_bytes = (uint64_t) 4 * C * sizeof(float);
+        const uint64_t hist_bytes = (uint64_t) 8 * C * sizeof(float);
         id<MTLBuffer> xb = ds4_gpu_tensor_buffer(x);
         id<MTLBuffer> sb = ds4_gpu_tensor_buffer(src);
         id<MTLBuffer> hb = ds4_gpu_tensor_buffer(hist);
@@ -25099,7 +25099,7 @@ int ds4_gpu_inkling2_conv_pair_tensor(
     @autoreleasepool {
         const uint64_t act_bytes = (uint64_t) C * sizeof(float);
         const uint64_t dyn_bytes = (uint64_t) n_conv * n_heads * sizeof(float);
-        const uint64_t hist_bytes = (uint64_t) 4 * C * sizeof(float);
+        const uint64_t hist_bytes = (uint64_t) 8 * C * sizeof(float);
         id<MTLBuffer> xb0 = ds4_gpu_tensor_buffer(x0);
         id<MTLBuffer> xb1 = ds4_gpu_tensor_buffer(x1);
         id<MTLBuffer> ob0 = ds4_gpu_tensor_buffer(out0);

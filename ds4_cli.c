@@ -1287,6 +1287,74 @@ static int run_inkling2_session(ds4_engine *engine, const cli_config *cfg) {
         free(after);
         ds4_session_snapshot_free(&snap);
     }
+    if (getenv("DS4_INK_VERIFY_TEST")) {
+        /* Compare the batched verify logits against a sequential decode of
+         * the same tokens, then roll the state back. */
+        const int vn = 4;
+        const int stride = n_vocab_padded;
+        const int start = ds4_session_pos(session);
+        const int pre_argmax = ds4_session_argmax(session);
+        ds4_session_snapshot snap = {0};
+        int toks[8];
+        float *ref = malloc((size_t) vn * stride * sizeof(float));
+        float *vlog = malloc((size_t) vn * stride * sizeof(float));
+        int okref = ref && vlog &&
+            ds4_session_save_snapshot(session, &snap, err, sizeof(err)) == 0;
+        for (int i = 0; okref && i < vn; i++) {
+            toks[i] = ds4_session_argmax(session);
+            if (toks[i] < 0) { okref = 0; break; }
+            if (ds4_session_eval(session, toks[i], err, sizeof(err)) != 0) {
+                okref = 0;
+                break;
+            }
+            if (ds4_session_copy_logits(session, ref + (size_t) i * stride,
+                                        stride) != stride) {
+                okref = 0;
+                break;
+            }
+        }
+        int vok = 0;
+        double vdt = 0.0;
+        if (okref &&
+            ds4_session_load_snapshot(session, &snap, err, sizeof(err)) == 0) {
+            const double vt0 = cli_now_sec();
+            vok = ds4_session_inkling_verify(session, toks, vn, vlog, NULL,
+                                             err, sizeof(err)) == 0;
+            vdt = cli_now_sec() - vt0;
+        }
+        if (vok) {
+            int mism = 0;
+            double maxd = 0.0;
+            for (int i = 0; i < vn; i++) {
+                const float *a = vlog + (size_t) i * stride;
+                const float *b = ref + (size_t) i * stride;
+                int ai = 0, bi = 0;
+                for (int j = 1; j < n_vocab; j++) {
+                    if (a[j] > a[ai]) ai = j;
+                    if (b[j] > b[bi]) bi = j;
+                }
+                if (ai != bi) mism++;
+                for (int j = 0; j < n_vocab; j++) {
+                    const double d = fabs((double) a[j] - (double) b[j]);
+                    if (d > maxd) maxd = d;
+                }
+            }
+            fprintf(stderr,
+                    "ds4: ink verify test n=%d %.2f ms argmax mismatches %d maxdiff %.6f\n",
+                    vn, vdt * 1000.0, mism, maxd);
+            ds4_session_inkling_trim(session, start);
+            if (ds4_session_load_snapshot(session, &snap, err, sizeof(err)) == 0) {
+                fprintf(stderr, "ds4: ink verify trim/restore argmax %d/%d\n",
+                        ds4_session_argmax(session), pre_argmax);
+            }
+        } else {
+            fprintf(stderr, "ds4: ink verify test failed: %s\n",
+                    err[0] ? err : "unexpected state");
+        }
+        ds4_session_snapshot_free(&snap);
+        free(ref);
+        free(vlog);
+    }
     printf("\n");
     fflush(stdout);
     logits = malloc((size_t)n_vocab_padded * sizeof(logits[0]));
