@@ -6233,7 +6233,7 @@ static inline void qwen4_dm_stage8_half(device const char *row, uint k0, uint k_
     for (uint i = 0; i < 8; i++) dst[i] = (half) t[i];
 }
 
-template <uint TOKS>
+template <uint TOKS, uint ROWS>
 kernel void kernel_inkling2_moe_gemm(
         constant ds4_metal_args_inkling2_moe_gemm & args,
         device const char  *w,       /* [n_expert][out_rows] rows */
@@ -6247,29 +6247,34 @@ kernel void kernel_inkling2_moe_gemm(
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
     const int total = plan[384];
     if ((int) tgpig.y >= total) return;
-    const uint row0 = tgpig.x * QWEN4_MM_ROWS;
+    const uint row0 = tgpig.x * ROWS;
     if (row0 >= (uint) args.out_rows) return;
     device const int *tile = plan + INK_MOE_PLAN_TILES + 4 * (int) tgpig.y;
     const int e = tile[0], first = tile[1], count = tile[2];
     if (count <= 0) return;
     const uint ntile = (uint) min((int) TOKS, count);
 
-    threadgroup half As[QWEN4_MM_ROWS * QWEN4_DM_K];
+    /* Each simdgroup owns ROWS/4 rows; every 8-row block keeps its own C tile
+     * so the weight tile is staged once for ROWS rows instead of 32. */
+    constexpr uint NRB = ROWS / 32u;
+    threadgroup half As[ROWS * QWEN4_DM_K];
     threadgroup half Bs[QWEN4_DM_K * TOKS];
-    threadgroup float Cs[4][TOKS / 8][64];
-    simdgroup_float8x8 C[TOKS / 8];
-    for (uint j = 0; j < TOKS / 8; j++) C[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    threadgroup float Cs[4][NRB][TOKS / 8][64];
+    simdgroup_float8x8 C[NRB][TOKS / 8];
+    for (uint rb = 0; rb < NRB; rb++)
+        for (uint j = 0; j < TOKS / 8; j++)
+            C[rb][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     const uint nk = ((uint) args.in_dim + QWEN4_DM_K - 1u) / QWEN4_DM_K;
     for (uint kb = 0; kb < nk; kb++) {
-        {
-            const uint r = tid / 4, q = tid % 4;
+        for (uint r = tid / 4u; r < ROWS; r += 32u) {
+            const uint q = tid % 4u;
             if (row0 + r < (uint) args.out_rows) {
                 qwen4_dm_stage8_half(w + (uint64_t) e * args.expert_stride +
                                          (uint64_t)(row0 + r) * args.row_bytes,
-                                     kb * QWEN4_DM_K + q * 8, (uint) args.in_dim,
+                                     kb * QWEN4_DM_K + q * 8u, (uint) args.in_dim,
                                      (uint) args.weight_type,
-                                     As + r * QWEN4_DM_K + q * 8);
+                                     As + r * QWEN4_DM_K + q * 8u);
             } else {
                 for (uint i = 0; i < 8; i++) As[r * QWEN4_DM_K + q * 8 + i] = 0.0f;
             }
@@ -6288,26 +6293,34 @@ kernel void kernel_inkling2_moe_gemm(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint sub = 0; sub < QWEN4_DM_K / 8; sub++) {
-            simdgroup_half8x8 a, b;
-            simdgroup_load(a, As + (sgitg * 8) * QWEN4_DM_K + sub * 8, QWEN4_DM_K, 0, false);
-            for (uint j = 0; j < TOKS / 8; j++) {
-                simdgroup_load(b, Bs + sub * 8 * TOKS + j * 8, TOKS, 0, false);
-                simdgroup_multiply_accumulate(C[j], a, b, C[j]);
+            simdgroup_half8x8 b;
+            for (uint rb = 0; rb < NRB; rb++) {
+                simdgroup_half8x8 a;
+                simdgroup_load(a, As + (sgitg * (ROWS / 4u) + rb * 8u) * QWEN4_DM_K + sub * 8u,
+                               QWEN4_DM_K, 0, false);
+                for (uint j = 0; j < TOKS / 8; j++) {
+                    simdgroup_load(b, Bs + sub * 8u * TOKS + j * 8u, TOKS, 0, false);
+                    simdgroup_multiply_accumulate(C[rb][j], a, b, C[rb][j]);
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint j = 0; j < TOKS / 8; j++) simdgroup_store(C[j], Cs[sgitg][j], 8, 0, false);
+    for (uint rb = 0; rb < NRB; rb++)
+        for (uint j = 0; j < TOKS / 8; j++)
+            simdgroup_store(C[rb][j], Cs[sgitg][rb][j], 8, 0, false);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint idx = tid; idx < 4 * (TOKS / 8) * 64; idx += 128) {
-        const uint sg = idx / ((TOKS / 8) * 64), rem = idx % ((TOKS / 8) * 64);
-        const uint j = rem / 64, el = rem % 64;
-        const uint r = el / 8, tok = el % 8;
-        const uint row = row0 + sg * 8 + r;
-        const uint tt = j * 8 + tok;
+    for (uint idx = tid; idx < 4u * NRB * (TOKS / 8u) * 64u; idx += 128u) {
+        const uint per_sg = NRB * (TOKS / 8u) * 64u;
+        const uint sg = idx / per_sg, rem = idx % per_sg;
+        const uint rb = rem / ((TOKS / 8u) * 64u), rem2 = rem % ((TOKS / 8u) * 64u);
+        const uint j = rem2 / 64u, el = rem2 % 64u;
+        const uint r = el / 8u, tok = el % 8u;
+        const uint row = row0 + sg * (ROWS / 4u) + rb * 8u + r;
+        const uint tt = j * 8u + tok;
         if (row < (uint) args.out_rows && tt < ntile) {
             const uint pair = (uint) sorted[first + (int) tt];
-            dst[(uint64_t) pair * args.out_rows + row] = Cs[sg][j][el];
+            dst[(uint64_t) pair * args.out_rows + row] = Cs[sg][rb][j][el];
         }
     }
 }
@@ -6315,8 +6328,9 @@ kernel void kernel_inkling2_moe_gemm(
 #define INK_MOE_GEMM_SIG constant ds4_metal_args_inkling2_moe_gemm &, device const char *, \
     device const float *, device const int *, device const int *, device const int *, device float *, \
     uint3, ushort, ushort
-template [[host_name("kernel_inkling2_moe_gemm_t8")]] kernel void kernel_inkling2_moe_gemm<8>(INK_MOE_GEMM_SIG);
-template [[host_name("kernel_inkling2_moe_gemm_t32")]] kernel void kernel_inkling2_moe_gemm<32>(INK_MOE_GEMM_SIG);
+template [[host_name("kernel_inkling2_moe_gemm_t8")]] kernel void kernel_inkling2_moe_gemm<8, 32>(INK_MOE_GEMM_SIG);
+template [[host_name("kernel_inkling2_moe_gemm_t32")]] kernel void kernel_inkling2_moe_gemm<32, 32>(INK_MOE_GEMM_SIG);
+template [[host_name("kernel_inkling2_moe_gemm_t32r128")]] kernel void kernel_inkling2_moe_gemm<32, 128>(INK_MOE_GEMM_SIG);
 #undef INK_MOE_GEMM_SIG
 
 /* out[t][r] = w[r] . x[t] as 32-row x 32-token tiles; weights are read once

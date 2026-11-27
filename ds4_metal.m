@@ -23793,6 +23793,12 @@ int ds4_gpu_inkling2_moe_tensor(
                                             getenv("DS4_INK_MOE_GEMM")[0] != '0';
             const int use_gemm = gemm_env && T > 8;
             const uint32_t gtoks = T <= 8 ? 8u : 32u;
+            static long g_rows_env = -2;
+            if (g_rows_env == -2) {
+                const char *e = getenv("DS4_INK_MOE_ROWS");
+                g_rows_env = (e && e[0]) ? strtol(e, NULL, 10) : 64;
+            }
+            const uint32_t g_rows = g_rows_env == 32 ? 32u : 128u;
             const uint32_t gmax_tiles = (uint32_t)((T * n_used + (uint64_t)gtoks - 1u) / gtoks) + n_expert;
             id<MTLComputePipelineState> up_gsq_pipe = gsq_pipe;
             ds4_gpu_inkling2_moe_gsq_args uargs = {
@@ -23875,7 +23881,8 @@ int ds4_gpu_inkling2_moe_tensor(
                 gaps.expert_stride = (uint64_t) 2u * ff * up_row_bytes;
                 id<MTLComputePipelineState> gpipe = ds4_gpu_get_pipeline(
                         gtoks == 8u ? "kernel_inkling2_moe_gemm_t8"
-                                    : "kernel_inkling2_moe_gemm_t32");
+                                    : g_rows == 32u ? "kernel_inkling2_moe_gemm_t32"
+                                                    : "kernel_inkling2_moe_gemm_t32r128");
                 if (!gpipe) return 0;
                 enc = ds4_gpu_compute_encoder(cb);
                 [enc setComputePipelineState:gpipe];
@@ -23887,7 +23894,7 @@ int ds4_gpu_inkling2_moe_tensor(
                 [enc setBuffer:gsortedx offset:0 atIndex:5];
                 [enc setBuffer:gmid2 offset:0 atIndex:6];
                 [enc dispatchThreadgroups:
-                        MTLSizeMake((2u * ff + 31u) / 32u, gmax_tiles, 1)
+                        MTLSizeMake((2u * ff + g_rows - 1u) / g_rows, gmax_tiles, 1)
                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 enc = ds4_gpu_compute_encoder(cb);
@@ -23936,7 +23943,8 @@ int ds4_gpu_inkling2_moe_tensor(
                 dargs.expert_stride = (uint64_t) E * dn_row_bytes;
                 id<MTLComputePipelineState> gpipe = ds4_gpu_get_pipeline(
                         gtoks == 8u ? "kernel_inkling2_moe_gemm_t8"
-                                    : "kernel_inkling2_moe_gemm_t32");
+                                    : g_rows == 32u ? "kernel_inkling2_moe_gemm_t32"
+                                                    : "kernel_inkling2_moe_gemm_t32r128");
                 if (!gpipe) return 0;
                 [enc setComputePipelineState:gpipe];
                 [enc setBytes:&dargs length:sizeof(dargs) atIndex:0];
@@ -23947,7 +23955,7 @@ int ds4_gpu_inkling2_moe_tensor(
                 [enc setBuffer:gsortedx offset:0 atIndex:5];
                 [enc setBuffer:part offset:0 atIndex:6];
                 [enc dispatchThreadgroups:
-                        MTLSizeMake((E + 31u) / 32u, gmax_tiles, 1)
+                        MTLSizeMake((E + g_rows - 1u) / g_rows, gmax_tiles, 1)
                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else if (gsq_down) {
                 id<MTLComputePipelineState> dn_gsq_pipe = gsq_pipe;
