@@ -54,6 +54,16 @@ static float *inkling2_load_steer(uint32_t *rank_out) {
 #define INK_MAX_CONTEXT 65536u
 
 static ds4_gpu_tensor *ink_gpu_alloc_rows(uint64_t rows, uint64_t width);
+static ds4_gpu_tensor *ink_gpu_alloc_rows_half(uint64_t rows, uint64_t width);
+
+/* Half KV pays off once the eight full-attention visits dominate the K/V
+ * traffic.  Explicit DS4_INK_KV_F16=1/0 overrides; the default switches at
+ * the 16K context tier (4K still wants f32, 8K and above prefer f16). */
+static int inkling2_kv_f16_choice(uint32_t cap) {
+    const char *e = getenv("DS4_INK_KV_F16");
+    if (e && e[0]) return e[0] != '0';
+    return cap >= 16384u;
+}
 
 /* Incremental decode state: one KV cache per visit and 4-row history rings
  * for the four short convolutions (raw K/V, attention output, MoE output). */
@@ -62,6 +72,8 @@ typedef struct ink_gpu_ctx ink_gpu_ctx;
 typedef struct {
     uint32_t        cap;
     uint32_t        pos;
+    int             kv_f16;
+    uint8_t         kv_f16_v[INK_N_VISIT];
     uint32_t        cap_v[INK_N_VISIT];
     ds4_gpu_tensor *kcache[INK_N_VISIT];
     ds4_gpu_tensor *vcache[INK_N_VISIT];
@@ -104,6 +116,7 @@ static ink_gpu_state *inkling2_gpu_state_new(const ds4_weights *w, uint32_t cap)
     }
     ink_gpu_state *st = xcalloc(1, sizeof(*st));
     st->cap = cap;
+    st->kv_f16 = inkling2_kv_f16_choice(cap);
     const uint32_t E = DS4_N_EMBD;
     const uint32_t kv_dim = DS4_N_HEAD_KV * DS4_N_HEAD_DIM;
     for (uint32_t v = 0; v < INK_N_VISIT; v++) {
@@ -112,8 +125,11 @@ static ink_gpu_state *inkling2_gpu_state_new(const ds4_weights *w, uint32_t cap)
         const uint32_t capv = full ? cap
                                   : (cap < DS4_N_SWA ? cap : DS4_N_SWA);
         st->cap_v[v] = capv;
-        st->kcache[v] = ink_gpu_alloc_rows(capv, kv_dim);
-        st->vcache[v] = ink_gpu_alloc_rows(capv, kv_dim);
+        st->kv_f16_v[v] = (uint8_t) (st->kv_f16 && full);
+        st->kcache[v] = st->kv_f16_v[v] ? ink_gpu_alloc_rows_half(capv, kv_dim)
+                                        : ink_gpu_alloc_rows(capv, kv_dim);
+        st->vcache[v] = st->kv_f16_v[v] ? ink_gpu_alloc_rows_half(capv, kv_dim)
+                                        : ink_gpu_alloc_rows(capv, kv_dim);
         st->khist[v] = ink_gpu_alloc_rows(8, kv_dim);
         st->vhist[v] = ink_gpu_alloc_rows(8, kv_dim);
         st->ahist[v] = ink_gpu_alloc_rows(8, E);
@@ -172,6 +188,15 @@ static ds4_gpu_tensor *ink_gpu_alloc_rows(uint64_t rows, uint64_t width) {
         return NULL;
     }
     return ds4_gpu_tensor_alloc(rows * width * sizeof(float));
+}
+
+static ds4_gpu_tensor *ink_gpu_alloc_rows_half(uint64_t rows, uint64_t width) {
+    if (rows == 0 || width == 0 ||
+        rows > UINT64_MAX / width ||
+        rows * width > UINT64_MAX / sizeof(uint16_t)) {
+        return NULL;
+    }
+    return ds4_gpu_tensor_alloc(rows * width * sizeof(uint16_t));
 }
 
 static void ink_gpu_ctx_free(ink_gpu_ctx *c) {
@@ -553,10 +578,10 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
             /* Full-attention visits keep every row: write before reading. */
             if (!ds4_gpu_inkling2_ring_store_tensor(
                     c->st->kcache[visit], c->kc, T, (uint32_t)kv_dim, capv,
-                    c->pos0, 0) ||
+                    c->pos0, 0, c->st->kv_f16_v[visit]) ||
                 !ds4_gpu_inkling2_ring_store_tensor(
                     c->st->vcache[visit], c->vc, T, (uint32_t)kv_dim, capv,
-                    c->pos0, 0)) {
+                    c->pos0, 0, c->st->kv_f16_v[visit])) {
                 return 0;
             }
             attn_k = c->st->kcache[visit];
@@ -599,7 +624,8 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
             l->ink.attn_rel_bias->abs_offset, T, H, KV, (uint32_t)c->hd,
             DS4_N_REL, DS4_N_REL_EXTENT, DS4_N_SWA, full ? 1u : 0u,
             full ? 1u : 0u, DS4_N_LOG_SCALE_FLOOR, a_pos0, a_nkv, a_cap,
-            a_base, a_linear, DS4_LOG_SCALE_ALPHA)) {
+            a_base, a_linear, DS4_LOG_SCALE_ALPHA,
+            (c->chunked && c->st && full) ? c->st->kv_f16_v[visit] : 0)) {
         return 0;
     }
     if (pprof) (void) ds4_gpu_stage_flush("ink", "attn", visit, c->pos0, T);
@@ -608,10 +634,10 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
     if (c->chunked && c->st && !full) {
         if (!ds4_gpu_inkling2_ring_store_tensor(
                 c->st->kcache[visit], c->kc, T, (uint32_t)kv_dim,
-                c->st->cap_v[visit], c->pos0, 0) ||
+                c->st->cap_v[visit], c->pos0, 0, 0) ||
             !ds4_gpu_inkling2_ring_store_tensor(
                 c->st->vcache[visit], c->vc, T, (uint32_t)kv_dim,
-                c->st->cap_v[visit], c->pos0, 0)) {
+                c->st->cap_v[visit], c->pos0, 0, 0)) {
             return 0;
         }
     }
@@ -721,14 +747,14 @@ static int ink_gpu_layer(ink_gpu_ctx *c, uint32_t phys, uint32_t visit,
         const uint32_t src0 = T - hist_rows;
         if (!ds4_gpu_inkling2_ring_store_tensor(
                 st->khist[visit], c->k, hist_rows, (uint32_t)kv_dim, 8,
-                hist0, src0) ||
+                hist0, src0, 0) ||
             !ds4_gpu_inkling2_ring_store_tensor(
                 st->vhist[visit], c->v, hist_rows, (uint32_t)kv_dim, 8,
-                hist0, src0) ||
+                hist0, src0, 0) ||
             !ds4_gpu_inkling2_ring_store_tensor(
-                st->ahist[visit], c->attnout, hist_rows, E, 8, hist0, src0) ||
+                st->ahist[visit], c->attnout, hist_rows, E, 8, hist0, src0, 0) ||
             !ds4_gpu_inkling2_ring_store_tensor(
-                st->fhist[visit], c->ffn_out, hist_rows, E, 8, hist0, src0)) {
+                st->fhist[visit], c->ffn_out, hist_rows, E, 8, hist0, src0, 0)) {
             return 0;
         }
     }
@@ -1440,7 +1466,7 @@ static int ink_gpu_layer_decode(ink_gpu_ctx *c, ink_gpu_state *st,
             1 * H, (uint32_t)rel, H,
             1 * KV, (uint32_t)c->hd,
             (uint32_t) kv_dim, pos % capv, pos & 7u,
-            DS4_QK_CLIP, DS4_REL_CLIP, eps)) {
+            DS4_QK_CLIP, DS4_REL_CLIP, eps, st->kv_f16_v[visit])) {
         return 0;
     }
 
@@ -1452,7 +1478,8 @@ static int ink_gpu_layer_decode(ink_gpu_ctx *c, ink_gpu_state *st,
             m->map, m->size, l->ink.attn_rel_bias->abs_offset, 1, H, KV,
             (uint32_t)c->hd, DS4_N_REL, DS4_N_REL_EXTENT, DS4_N_SWA,
             full ? 1u : 0u, full ? 1u : 0u, DS4_N_LOG_SCALE_FLOOR,
-            pos, pos + 1, capv, 0, 0, DS4_LOG_SCALE_ALPHA)) {
+            pos, pos + 1, capv, 0, 0, DS4_LOG_SCALE_ALPHA,
+            st->kv_f16_v[visit])) {
         return 0;
     }
     if (prof) (void) ds4_gpu_stage_flush("ink", "attn", visit, pos, 1);

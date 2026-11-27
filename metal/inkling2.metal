@@ -247,6 +247,7 @@ struct ds4_metal_args_inkling2_pre_attn {
     int32_t kv_dim;
     int32_t kv_slot;
     int32_t hist_slot;
+    int32_t kv_f16;
 };
 
 kernel void kernel_inkling2_pre_attn(
@@ -298,7 +299,8 @@ kernel void kernel_inkling2_pre_attn(
         for (int i = 0; i < args.k_n; ++i) {
             const float v = x[i] * f;
             x[i] = v;
-            kcache[kvb + i] = v;
+            if (args.kv_f16) ((device half *) kcache)[kvb + i] = (half) v;
+            else kcache[kvb + i] = v;
             khist[hb + i] = kraw[(uint64_t) row * args.k_n + i];
         }
         return;
@@ -340,10 +342,17 @@ kernel void kernel_inkling2_pre_attn(
         const uint64_t base = (uint64_t) row * args.v_n + (uint64_t) lane * 4u;
         const uint64_t kvb = (uint64_t) args.kv_slot * args.kv_dim + base;
         const uint64_t hb = (uint64_t) args.hist_slot * args.kv_dim + base;
-        vcache[kvb + 0] = v.x;
-        vcache[kvb + 1] = v.y;
-        vcache[kvb + 2] = v.z;
-        vcache[kvb + 3] = v.w;
+        if (args.kv_f16) {
+            ((device half *) vcache)[kvb + 0] = (half) v.x;
+            ((device half *) vcache)[kvb + 1] = (half) v.y;
+            ((device half *) vcache)[kvb + 2] = (half) v.z;
+            ((device half *) vcache)[kvb + 3] = (half) v.w;
+        } else {
+            vcache[kvb + 0] = v.x;
+            vcache[kvb + 1] = v.y;
+            vcache[kvb + 2] = v.z;
+            vcache[kvb + 3] = v.w;
+        }
         vhist[hb + 0] = vraw[base + 0];
         vhist[hb + 1] = vraw[base + 1];
         vhist[hb + 2] = vraw[base + 2];
@@ -375,8 +384,14 @@ struct ds4_metal_args_inkling2_attn {
     int32_t kv_base;
     int32_t kv_linear;
     int32_t split;
+    int32_t kv_f16;
     float   log_alpha;
 };
+
+static inline float inkling2_kv_get(device const char *p, uint64_t i, int f16) {
+    return f16 ? (float) ((device const half *) p)[i]
+               : ((device const float *) p)[i];
+}
 
 kernel void kernel_inkling2_attn(
         constant ds4_metal_args_inkling2_attn & args,
@@ -410,9 +425,9 @@ kernel void kernel_inkling2_attn(
     float mx = 0.0f; // the sink
     for (int j = first; j <= pos; ++j) {
         const int jj = args.kv_linear ? (j - args.kv_base) : (j % args.kv_cap);
-        device const float * kj = k + ((uint64_t) jj * args.KV + kvh) * args.hd;
+        device const char * kj = (device const char *) k + ((uint64_t) jj * args.KV + kvh) * args.hd * (args.kv_f16 ? 2 : 4);
         float dot = 0.0f;
-        for (int d = 0; d < args.hd; ++d) dot += qv[d] * kj[d];
+        for (int d = 0; d < args.hd; ++d) dot += qv[d] * inkling2_kv_get(kj, d, args.kv_f16);
         float score = dot * inv_sqrt;
         const int dist = pos - j;
         if (dist < args.extent) {
@@ -431,9 +446,9 @@ kernel void kernel_inkling2_attn(
     float denom = exp(-mx); // the zero-value sink
     for (int j = first; j <= pos; ++j) {
         const int jj = args.kv_linear ? (j - args.kv_base) : (j % args.kv_cap);
-        device const float * kj = k + ((uint64_t) jj * args.KV + kvh) * args.hd;
+        device const char * kj = (device const char *) k + ((uint64_t) jj * args.KV + kvh) * args.hd * (args.kv_f16 ? 2 : 4);
         float dot = 0.0f;
-        for (int d = 0; d < args.hd; ++d) dot += qv[d] * kj[d];
+        for (int d = 0; d < args.hd; ++d) dot += qv[d] * inkling2_kv_get(kj, d, args.kv_f16);
         float score = dot * inv_sqrt;
         const int dist = pos - j;
         if (dist < args.extent) {
@@ -446,8 +461,8 @@ kernel void kernel_inkling2_attn(
         score = score * tau - sk;
         const float e = exp(score - mx);
         denom += e;
-        device const float * vj = v + ((uint64_t) jj * args.KV + kvh) * args.hd;
-        for (int d = 0; d < args.hd; ++d) acc[d] += e * vj[d];
+        device const char * vj = (device const char *) v + ((uint64_t) jj * args.KV + kvh) * args.hd * (args.kv_f16 ? 2 : 4);
+        for (int d = 0; d < args.hd; ++d) acc[d] += e * inkling2_kv_get(vj, d, args.kv_f16);
     }
     const float inv = 1.0f / denom;
     device float * dst = out + ((uint64_t) t * args.H + h) * args.hd;
@@ -497,11 +512,11 @@ kernel void kernel_inkling2_attn_decode(
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (int j = first; j <= pos; ++j) {
         const int jj = args.kv_linear ? (j - args.kv_base) : (j % args.kv_cap);
-        device const float * kj = k + ((uint64_t) jj * args.KV + kvh) * 128u;
-        const float dot = q0 * kj[lane * 4u + 0u] +
-                          q1 * kj[lane * 4u + 1u] +
-                          q2 * kj[lane * 4u + 2u] +
-                          q3 * kj[lane * 4u + 3u];
+        device const char * kj = (device const char *) k + ((uint64_t) jj * args.KV + kvh) * 128u * (args.kv_f16 ? 2 : 4);
+        const float dot = q0 * inkling2_kv_get(kj, lane * 4u + 0u, args.kv_f16) +
+                          q1 * inkling2_kv_get(kj, lane * 4u + 1u, args.kv_f16) +
+                          q2 * inkling2_kv_get(kj, lane * 4u + 2u, args.kv_f16) +
+                          q3 * inkling2_kv_get(kj, lane * 4u + 3u, args.kv_f16);
         float score = simd_sum(dot) * inv_sqrt;
         const int dist = pos - j;
         if (dist < args.extent) {
@@ -524,11 +539,11 @@ kernel void kernel_inkling2_attn_decode(
         scale = simd_shuffle(scale, 0u);
         m = m_new;
         l = l * scale + e;
-        device const float * vj = v + ((uint64_t) jj * args.KV + kvh) * 128u;
-        a0 = a0 * scale + e * vj[lane * 4u + 0u];
-        a1 = a1 * scale + e * vj[lane * 4u + 1u];
-        a2 = a2 * scale + e * vj[lane * 4u + 2u];
-        a3 = a3 * scale + e * vj[lane * 4u + 3u];
+        device const char * vj = (device const char *) v + ((uint64_t) jj * args.KV + kvh) * 128u * (args.kv_f16 ? 2 : 4);
+        a0 = a0 * scale + e * inkling2_kv_get(vj, lane * 4u + 0u, args.kv_f16);
+        a1 = a1 * scale + e * inkling2_kv_get(vj, lane * 4u + 1u, args.kv_f16);
+        a2 = a2 * scale + e * inkling2_kv_get(vj, lane * 4u + 2u, args.kv_f16);
+        a3 = a3 * scale + e * inkling2_kv_get(vj, lane * 4u + 3u, args.kv_f16);
         (void) m_new;
         (void) e;
         (void) scale;
@@ -588,11 +603,11 @@ kernel void kernel_inkling2_attn_decode_split(
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (int j = first + (int) warp; j <= pos; j += (int) nwarps) {
         const int jj = args.kv_linear ? (j - args.kv_base) : (j % args.kv_cap);
-        device const float * kj = k + ((uint64_t) jj * args.KV + kvh) * 128u;
-        const float dot = q0 * kj[lane * 4u + 0u] +
-                          q1 * kj[lane * 4u + 1u] +
-                          q2 * kj[lane * 4u + 2u] +
-                          q3 * kj[lane * 4u + 3u];
+        device const char * kj = (device const char *) k + ((uint64_t) jj * args.KV + kvh) * 128u * (args.kv_f16 ? 2 : 4);
+        const float dot = q0 * inkling2_kv_get(kj, lane * 4u + 0u, args.kv_f16) +
+                          q1 * inkling2_kv_get(kj, lane * 4u + 1u, args.kv_f16) +
+                          q2 * inkling2_kv_get(kj, lane * 4u + 2u, args.kv_f16) +
+                          q3 * inkling2_kv_get(kj, lane * 4u + 3u, args.kv_f16);
         float score = simd_sum(dot) * inv_sqrt;
         const int dist = pos - j;
         if (dist < args.extent) {
@@ -615,11 +630,11 @@ kernel void kernel_inkling2_attn_decode_split(
         sc = simd_shuffle(sc, 0u);
         m = m_new;
         l = l * sc + e;
-        device const float * vj = v + ((uint64_t) jj * args.KV + kvh) * 128u;
-        a0 = a0 * sc + e * vj[lane * 4u + 0u];
-        a1 = a1 * sc + e * vj[lane * 4u + 1u];
-        a2 = a2 * sc + e * vj[lane * 4u + 2u];
-        a3 = a3 * sc + e * vj[lane * 4u + 3u];
+        device const char * vj = (device const char *) v + ((uint64_t) jj * args.KV + kvh) * 128u * (args.kv_f16 ? 2 : 4);
+        a0 = a0 * sc + e * inkling2_kv_get(vj, lane * 4u + 0u, args.kv_f16);
+        a1 = a1 * sc + e * inkling2_kv_get(vj, lane * 4u + 1u, args.kv_f16);
+        a2 = a2 * sc + e * inkling2_kv_get(vj, lane * 4u + 2u, args.kv_f16);
+        a3 = a3 * sc + e * inkling2_kv_get(vj, lane * 4u + 3u, args.kv_f16);
     }
 
     if (lane == 0u) { pm[warp] = m; pl[warp] = l; }
@@ -724,8 +739,10 @@ kernel void kernel_inkling2_attn_decode_part3(
     int j = begin + (int) warp;
     int jj = args.kv_linear ? (j - args.kv_base) : (j % args.kv_cap);
     for (; j < end; ) {
-        device const float * kj = k + ((uint64_t) jj * args.KV + g) * 128u;
-        const float4 k4 = ((device const float4 *) kj)[lane];
+        device const char * kj = (device const char *) k + ((uint64_t) jj * args.KV + g) * 128u * (args.kv_f16 ? 2 : 4);
+        float4 k4;
+        if (args.kv_f16) k4 = float4(((device const half4 *) kj)[lane]);
+        else k4 = ((device const float4 *) kj)[lane];
         /* The relative-bias contribution is linear, so it rides the same
          * warp reduction as the QK dot (score = (q.k)/sqrt(d) + bias.r). */
         const int dist = pos - j;
@@ -749,8 +766,10 @@ kernel void kernel_inkling2_attn_decode_part3(
         sc = simd_shuffle(sc, 0u);
         m0 = mn;
         l0 = l0 * sc + e;
-        device const float * vj = v + ((uint64_t) jj * args.KV + g) * 128u;
-        const float4 v4 = ((device const float4 *) vj)[lane];
+        device const char * vj = (device const char *) v + ((uint64_t) jj * args.KV + g) * 128u * (args.kv_f16 ? 2 : 4);
+        float4 v4;
+        if (args.kv_f16) v4 = float4(((device const half4 *) vj)[lane]);
+        else v4 = ((device const float4 *) vj)[lane];
         a00 = a00 * sc + e * v4.x;
         a01 = a01 * sc + e * v4.y;
         a02 = a02 * sc + e * v4.z;
@@ -892,8 +911,10 @@ kernel void kernel_inkling2_attn_prefill3(
     int j = first + (int) warp;
     int jj = args.kv_linear ? (j - args.kv_base) : (j % args.kv_cap);
     for (; j <= pos; ) {
-        device const float * kj = k + ((uint64_t) jj * args.KV + g) * 128u;
-        const float4 k4 = ((device const float4 *) kj)[lane];
+        device const char * kj = (device const char *) k + ((uint64_t) jj * args.KV + g) * 128u * (args.kv_f16 ? 2 : 4);
+        float4 k4;
+        if (args.kv_f16) k4 = float4(((device const half4 *) kj)[lane]);
+        else k4 = ((device const float4 *) kj)[lane];
         const int dist = pos - j;
         const float b = (dist < args.extent && lane < 16u)
                             ? bias[(uint64_t) dist * args.n_rel + lane]
@@ -912,8 +933,10 @@ kernel void kernel_inkling2_attn_prefill3(
         sc = simd_shuffle(sc, 0u);
         m0 = mn;
         l0 = l0 * sc + e;
-        device const float * vj = v + ((uint64_t) jj * args.KV + g) * 128u;
-        const float4 v4 = ((device const float4 *) vj)[lane];
+        device const char * vj = (device const char *) v + ((uint64_t) jj * args.KV + g) * 128u * (args.kv_f16 ? 2 : 4);
+        float4 v4;
+        if (args.kv_f16) v4 = float4(((device const half4 *) vj)[lane]);
+        else v4 = ((device const float4 *) vj)[lane];
         a00 = a00 * sc + e * v4.x;
         a01 = a01 * sc + e * v4.y;
         a02 = a02 * sc + e * v4.z;
@@ -1039,11 +1062,11 @@ kernel void kernel_inkling2_attn_decode_part(
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (int j = begin + (int) warp; j < end; j += (int) nwarps) {
         const int jj = args.kv_linear ? (j - args.kv_base) : (j % args.kv_cap);
-        device const float * kj = k + ((uint64_t) jj * args.KV + kvh) * 128u;
-        const float dot = q0 * kj[lane * 4u + 0u] +
-                          q1 * kj[lane * 4u + 1u] +
-                          q2 * kj[lane * 4u + 2u] +
-                          q3 * kj[lane * 4u + 3u];
+        device const char * kj = (device const char *) k + ((uint64_t) jj * args.KV + kvh) * 128u * (args.kv_f16 ? 2 : 4);
+        const float dot = q0 * inkling2_kv_get(kj, lane * 4u + 0u, args.kv_f16) +
+                          q1 * inkling2_kv_get(kj, lane * 4u + 1u, args.kv_f16) +
+                          q2 * inkling2_kv_get(kj, lane * 4u + 2u, args.kv_f16) +
+                          q3 * inkling2_kv_get(kj, lane * 4u + 3u, args.kv_f16);
         float score = simd_sum(dot) * inv_sqrt;
         const int dist = pos - j;
         if (dist < args.extent) {
@@ -1065,11 +1088,11 @@ kernel void kernel_inkling2_attn_decode_part(
         sc = simd_shuffle(sc, 0u);
         m = m_new;
         l = l * sc + e;
-        device const float * vj = v + ((uint64_t) jj * args.KV + kvh) * 128u;
-        a0 = a0 * sc + e * vj[lane * 4u + 0u];
-        a1 = a1 * sc + e * vj[lane * 4u + 1u];
-        a2 = a2 * sc + e * vj[lane * 4u + 2u];
-        a3 = a3 * sc + e * vj[lane * 4u + 3u];
+        device const char * vj = (device const char *) v + ((uint64_t) jj * args.KV + kvh) * 128u * (args.kv_f16 ? 2 : 4);
+        a0 = a0 * sc + e * inkling2_kv_get(vj, lane * 4u + 0u, args.kv_f16);
+        a1 = a1 * sc + e * inkling2_kv_get(vj, lane * 4u + 1u, args.kv_f16);
+        a2 = a2 * sc + e * inkling2_kv_get(vj, lane * 4u + 2u, args.kv_f16);
+        a3 = a3 * sc + e * inkling2_kv_get(vj, lane * 4u + 3u, args.kv_f16);
     }
 
     if (lane == 0u) { pm[warp] = m; pl[warp] = l; }
@@ -2536,6 +2559,7 @@ struct ds4_metal_args_inkling2_ring_store {
     int32_t cap;
     int32_t pos0;
     int32_t src0;
+    int32_t dst_f16;
 };
 
 kernel void kernel_inkling2_ring_store(
@@ -2547,6 +2571,8 @@ kernel void kernel_inkling2_ring_store(
     const int r = (int) gid.y;
     if (r >= args.rows || c >= args.width) return;
     const int slot = (args.pos0 + r) % args.cap;
-    dst[((uint64_t) slot * args.width) + c] =
-        src[(uint64_t) (args.src0 + r) * args.width + c];
+    const float v = src[(uint64_t) (args.src0 + r) * args.width + c];
+    const uint64_t di = (uint64_t) slot * args.width + c;
+    if (args.dst_f16) ((device half *) dst)[di] = (half) v;
+    else dst[di] = v;
 }

@@ -1382,6 +1382,7 @@ typedef struct {
     int32_t kv_base;
     int32_t kv_linear;
     int32_t split;
+    int32_t kv_f16;
     float   log_alpha;
 } ds4_gpu_inkling2_attn_args;
 
@@ -1413,7 +1414,8 @@ int ds4_gpu_inkling2_attn_tensor(
         uint32_t                kv_cap,
         uint32_t                kv_base,
         uint32_t                kv_linear,
-        float                   log_alpha);
+        float                   log_alpha,
+        uint32_t                kv_f16);
 
 typedef struct {
     int32_t n;
@@ -1482,6 +1484,7 @@ typedef struct {
     int32_t kv_dim;
     int32_t kv_slot;
     int32_t hist_slot;
+    int32_t kv_f16;
 } ds4_gpu_inkling2_pre_attn_args;
 
 /* Fused decode pre-attention: Q/kc/r clips plus the V per-head RMS norm. */
@@ -1515,7 +1518,8 @@ int ds4_gpu_inkling2_pre_attn_tensor(
         uint32_t                hist_slot,
         float                   q_threshold,
         float                   r_threshold,
-        float                   eps);
+        float                   eps,
+        uint32_t                kv_f16);
 
 typedef struct {
     int32_t rows;
@@ -1543,6 +1547,7 @@ typedef struct {
     int32_t cap;
     int32_t pos0;
     int32_t src0;
+    int32_t dst_f16;
 } ds4_gpu_inkling2_ring_store_args;
 
 typedef struct {
@@ -1582,7 +1587,8 @@ int ds4_gpu_inkling2_ring_store_tensor(
         uint32_t                width,
         uint32_t                cap,
         uint32_t                pos0,
-        uint32_t                src0);
+        uint32_t                src0,
+        uint32_t                dst_f16);
 
 typedef struct {
     int32_t T;

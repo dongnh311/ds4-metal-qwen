@@ -806,17 +806,31 @@ expert-major tensor-core tile would be needed, and the padded 8-token
 tensor tile measured 2x slower at T=1.  DSpark stays a loss until such a
 verify kernel exists.
 
-### F16 KV cache attempt (2026-11-27)
+### F16 KV cache for long context (2026-11-27)
 
-A half-precision KV cache was prototyped behind `DS4_INK_KV_F16`: half
-state allocation, half ring stores, a half gather for the sliding-window
-view, and a `kv_f16` load path in the attention kernels.  The gather and
-store paths round-trip correctly (per-row maxdiff 0.001-0.003 against
-the f32 chunk), and the **decode** attention kernel passes the reference
-at T=1 (maxdiff 0.0068).  The **prefill** `kernel_inkling2_attn` f16
-path failed the reference at T=5 (maxdiff 8.4e5): its K/V row addressing
-is still wrong despite the same byte-offset form the decode kernel uses.
-The prototype was reverted rather than leave a broken path in the tree;
-the transient 43 tok/s seen with it was on wrong logits and is not a
-measurement.  Fixing the prefill kernel is the prerequisite for retrying
-the long-context lever.  Short-context decode remains at 39.9 tok/s.
+The KV caches now store the eight full-attention visits in half precision
+when the context is large; the forty sliding-window visits stay f32.  The
+ring store, the decode pre-attention cache write, and the scalar/vector
+attention loads all take a `kv_f16` path, and the paged payload records
+the format in header slot 6 (old snapshots are rejected rather than read
+with the wrong element size).
+
+The first attempt failed because `kernel_inkling2_ring_store` still wrote
+f32 rows into the half cache and the fast `prefill3`/`part3` kernels read
+half K/V through `float4`; the scalar `attn` fallback masked the store bug
+only until the first full layer.  After patching both, the path is exact
+enough for greedy decode:
+
+| context (ctx) | f32 KV | f16 full KV |
+| --- | ---: | ---: |
+| 256 | 39.5-39.9 tok/s | same (threshold keeps f32) |
+| 4K prompt (ctx 8192) | **35.5 tok/s** | 34.7 (2.5% loss) |
+| 8K prompt (ctx 16384) | 33.8 tok/s | **34.3-34.9** |
+| 29.4K prompt (ctx 32768) | 25.1 tok/s | **32.1 tok/s** |
+| 29.4K prefill | 216 s | **164 s** |
+
+Six-row verify with f16 is 83.5 ms with zero argmax mismatches
+(maxdiff 2.7e-5).  The default switches at `cap >= 16384`; `DS4_INK_KV_F16=1`
+forces half at any context and `=0` forces f32.  The reported KV GiB still
+counts f32 (the allocator is conservative), so the half full-visit caches
+use less than the plan prints.

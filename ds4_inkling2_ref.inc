@@ -769,7 +769,7 @@ static void ink_ref_layer(ink_ref_ctx *c, uint32_t visit, uint32_t phys,
                     go, gq, gk, gv, gr, gs, m->map, m->size,
                     l->ink.attn_rel_bias->abs_offset, T, H, KV, hd,
                     DS4_N_REL, DS4_N_REL_EXTENT, DS4_N_SWA, full ? 1u : 0u,
-                    0, 1, 0, T, T, 0, 0, 0.0f);
+                    0, 1, 0, T, T, 0, 0, 0.0f, 0);
             float *out = xmalloc((size_t)qbytes);
             double maxdiff = 0.0;
             if (ok && ds4_gpu_tensor_read(go, 0, out, qbytes) != 0) {

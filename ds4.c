@@ -66522,7 +66522,8 @@ static uint64_t inkling2_payload_body_bytes(const ds4_session *s) {
     const ink_gpu_state *st = s->ink_state;
     for (uint32_t v = 0; v < INK_N_VISIT; v++) {
         const uint32_t live = st->pos < st->cap_v[v] ? st->pos : st->cap_v[v];
-        bytes += (uint64_t)live * kv_dim * sizeof(float) * 2u;
+        bytes += (uint64_t)live * kv_dim *
+                 (st->kv_f16_v[v] ? sizeof(uint16_t) : sizeof(float)) * 2u;
         bytes += (uint64_t)4u * kv_dim * sizeof(float) * 2u;
         bytes += (uint64_t)4u * DS4_N_EMBD * sizeof(float) * 2u;
     }
@@ -66546,7 +66547,8 @@ static int inkling2_session_save_payload(ds4_session *s, FILE *fp,
     const uint32_t cap = metal ? s->ink_state->cap : 0;
     const uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS] = {
         DS4_SESSION_PAYLOAD_MAGIC, DS4_SESSION_PAYLOAD_VERSION,
-        (uint32_t)s->ctx_size, s->prefill_cap, cap, cap, 0,
+        (uint32_t)s->ctx_size, s->prefill_cap, cap, cap,
+        metal ? (uint32_t) s->ink_state->kv_f16 : 0u,
         (uint32_t)s->checkpoint.len, INK_N_VISIT,
         DS4_N_HEAD_KV * DS4_N_HEAD_DIM, DS4_N_EMBD, DS4_N_VOCAB,
         INKLING2_PAYLOAD_TAG,
@@ -66569,7 +66571,8 @@ static int inkling2_session_save_payload(ds4_session *s, FILE *fp,
     int rc = 0;
     for (uint32_t v = 0; v < INK_N_VISIT && !rc; v++) {
         const uint32_t live = st->pos < st->cap_v[v] ? st->pos : st->cap_v[v];
-        const uint64_t kv_bytes = (uint64_t)live * kv_dim * sizeof(float);
+        const uint64_t kv_bytes = (uint64_t)live * kv_dim *
+                                  (st->kv_f16_v[v] ? sizeof(uint16_t) : sizeof(float));
         rc = payload_write_tensor_span(fp, st->kcache[v], 0, kv_bytes, buf,
                                        DS4_SESSION_IO_CHUNK, err, errlen);
         if (!rc) {
@@ -66620,6 +66623,11 @@ static int inkling2_session_load_payload(ds4_session *s, FILE *fp,
         payload_set_err(err, errlen, "Inkling snapshot state kind does not match the session backend");
         return 1;
     }
+    if (saved_state &&
+        h[6] != (uint32_t) inkling2_kv_f16_choice((uint32_t) s->ctx_size)) {
+        payload_set_err(err, errlen, "Inkling snapshot KV format does not match this build");
+        return 1;
+    }
     uint64_t expected = (uint64_t)pos * sizeof(uint32_t) +
                         (uint64_t)DS4_N_VOCAB * sizeof(float);
     if (saved_state) {
@@ -66634,7 +66642,8 @@ static int inkling2_session_load_payload(ds4_session *s, FILE *fp,
         for (uint32_t v = 0; v < INK_N_VISIT; v++) {
             const uint32_t live = pos < s->ink_state->cap_v[v]
                                       ? pos : s->ink_state->cap_v[v];
-            expected += (uint64_t)live * kv_dim * sizeof(float) * 2u;
+            expected += (uint64_t)live * kv_dim *
+                        (s->ink_state->kv_f16_v[v] ? sizeof(uint16_t) : sizeof(float)) * 2u;
             expected += (uint64_t)4u * kv_dim * sizeof(float) * 2u;
             expected += (uint64_t)4u * DS4_N_EMBD * sizeof(float) * 2u;
         }
@@ -66666,7 +66675,8 @@ static int inkling2_session_load_payload(ds4_session *s, FILE *fp,
         for (uint32_t v = 0; v < INK_N_VISIT && !rc; v++) {
             ink_gpu_state *st = s->ink_state;
             const uint32_t live = pos < st->cap_v[v] ? pos : st->cap_v[v];
-            const uint64_t kv_bytes = (uint64_t)live * kv_dim * sizeof(float);
+            const uint64_t kv_bytes = (uint64_t)live * kv_dim *
+                                      (st->kv_f16_v[v] ? sizeof(uint16_t) : sizeof(float));
             rc = payload_read_tensor_span(fp, st->kcache[v], 0, kv_bytes, buf,
                                           DS4_SESSION_IO_CHUNK, remaining,
                                           err, errlen);

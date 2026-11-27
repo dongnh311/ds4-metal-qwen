@@ -24489,7 +24489,8 @@ int ds4_gpu_inkling2_attn_tensor(
         uint32_t                kv_cap,
         uint32_t                kv_base,
         uint32_t                kv_linear,
-        float                   log_alpha) {
+        float                   log_alpha,
+        uint32_t                kv_f16) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!out || !q || !k || !v || !r || !sink || T == 0 || n_head == 0 ||
         n_head_kv == 0 || n_head % n_head_kv != 0 || head_dim == 0 ||
@@ -24500,7 +24501,8 @@ int ds4_gpu_inkling2_attn_tensor(
     @autoreleasepool {
         const uint64_t qbytes = (uint64_t)T * n_head * head_dim * sizeof(float);
         const uint64_t kv_rows = kv_cap ? kv_cap : (n_kv ? n_kv : T);
-        const uint64_t kvbytes = kv_rows * n_head_kv * head_dim * sizeof(float);
+        const uint64_t kvbytes = kv_rows * n_head_kv * head_dim *
+                                 (kv_f16 ? sizeof(uint16_t) : sizeof(float));
         const uint64_t rbytes = (uint64_t)T * n_head * n_rel * sizeof(float);
         const uint64_t sbytes = (uint64_t)T * n_head * sizeof(float);
         id<MTLBuffer> qb = ds4_gpu_tensor_buffer(q);
@@ -24546,6 +24548,7 @@ int ds4_gpu_inkling2_attn_tensor(
             .kv_base = (int32_t)kv_base,
             .kv_linear = (int32_t)(kv_linear != 0),
             .split = 1,
+            .kv_f16 = (int32_t) kv_f16,
             .log_alpha = log_alpha,
         };
         int owned = 0;
@@ -24790,7 +24793,8 @@ int ds4_gpu_inkling2_pre_attn_tensor(
         uint32_t                hist_slot,
         float                   q_threshold,
         float                   r_threshold,
-        float                   eps) {
+        float                   eps,
+        uint32_t                kv_f16) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!q || !kc || !r || !vc || !kraw || !vraw ||
         !kcache || !vcache || !khist || !vhist || !model_map ||
@@ -24816,7 +24820,8 @@ int ds4_gpu_inkling2_pre_attn_tensor(
         id<MTLBuffer> vcbuf = ds4_gpu_tensor_buffer(vcache);
         id<MTLBuffer> khbuf = ds4_gpu_tensor_buffer(khist);
         id<MTLBuffer> vhbuf = ds4_gpu_tensor_buffer(vhist);
-        const uint64_t kv_bytes = (uint64_t) kv_dim * sizeof(float);
+        const uint64_t kv_bytes = (uint64_t) kv_dim *
+                                  (kv_f16 ? sizeof(uint16_t) : sizeof(float));
         const uint64_t kv_row = (uint64_t) kv_slot * kv_bytes;
         const uint64_t hist_bytes = 8u * kv_bytes;
         if (!qbuf || !kbuf || !rbuf || !vbuf || !khraw || !vhraw ||
@@ -24871,6 +24876,7 @@ int ds4_gpu_inkling2_pre_attn_tensor(
             .kv_dim = (int32_t) kv_dim,
             .kv_slot = (int32_t) kv_slot,
             .hist_slot = (int32_t) hist_slot,
+            .kv_f16 = (int32_t) kv_f16,
         };
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
@@ -25117,7 +25123,8 @@ int ds4_gpu_inkling2_ring_store_tensor(
         uint32_t                width,
         uint32_t                cap,
         uint32_t                pos0,
-        uint32_t                src0) {
+        uint32_t                src0,
+        uint32_t                dst_f16) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
     if (!dst || !src || rows == 0 || width == 0 || cap == 0) return 0;
     /* A chunk wider than the ring can only leave its newest cap rows.  Keep
@@ -25130,7 +25137,8 @@ int ds4_gpu_inkling2_ring_store_tensor(
     }
     @autoreleasepool {
         const uint64_t src_bytes = (uint64_t) (src0 + rows) * width * sizeof(float);
-        const uint64_t dst_bytes = (uint64_t) cap * width * sizeof(float);
+        const uint64_t dst_bytes = (uint64_t) cap * width *
+                                   (dst_f16 ? sizeof(uint16_t) : sizeof(float));
         id<MTLBuffer> sb = ds4_gpu_tensor_buffer(src);
         id<MTLBuffer> db = ds4_gpu_tensor_buffer(dst);
         if (!sb || !db || ds4_gpu_tensor_bytes(src) < src_bytes ||
@@ -25144,6 +25152,7 @@ int ds4_gpu_inkling2_ring_store_tensor(
             .cap = (int32_t) cap,
             .pos0 = (int32_t) pos0,
             .src0 = (int32_t) src0,
+            .dst_f16 = (int32_t) dst_f16,
         };
         int owned = 0;
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
