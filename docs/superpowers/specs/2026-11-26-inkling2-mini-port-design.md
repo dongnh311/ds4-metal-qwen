@@ -1152,3 +1152,53 @@ cache is written and read inside the same visit for a single chunk, and
 across visits for a chunked run), and it needs a quality investigation
 before the default moves.  So the default stays at 2048 and the knob is
 documented as a behavior change, not a speed option.
+
+### Why the prefill chunk size moves the logits (2026-11-28)
+
+Investigated after measuring chunk 8192 at 7% less prefill but 2.6% shifted
+prompt logits.  Three control experiments locate the chain; there is no
+bug, but the model is far more sensitive to prefill arithmetic than
+expected.
+
+1. **The grouped expert GEMM's per-token result depends on the batch.**
+   With `DS4_INK_MOE_GEMM=0` (pair GEMV) the two chunkings give *identical*
+   hidden states at layer 0 (`ffnout` norm 44.1485 both); with the grouped
+   GEMM they differ at 1e-4 (44.1496 vs 44.1497), and layer 0's
+   `qin`/`attn`/`attnout` are otherwise identical.  Both are deterministic
+   (three runs each reproduce exactly), so this is an accumulation-order
+   effect inside the tile, not uninitialised memory.
+2. **The f16 full-attention cache snaps those differences onto other grid
+   points.**  Drift between chunk 2048 and 8192, by KV format:
+
+   | full KV | SWA KV | max logit 2048 | 8192 | drift |
+   | --- | --- | ---: | ---: | ---: |
+   | f16 | f16 | 38.4713 | 37.4599 | 2.6% |
+   | f16 | f32 | 36.1185 | 41.0571 | 14% |
+   | f32 | f16 | 38.4243 | 38.1779 | 0.6% |
+   | f32 | f32 | 38.4243 | 38.1779 | 0.6% |
+
+   A 1e-4 upstream difference is harmless in f32 and becomes a 1-ULP
+   (5e-4) jump in f16, so the half cache amplifies it instead of carrying
+   it.
+3. **The three loop passes amplify it again.**  At the prelude the two
+   chunkings differ by 2e-6 in norm; after pass 0 it is 0.45%, after
+   pass 1 2%, after pass 2 6.3% (from 366.5156 -> 276.0078 -> 294.6921 ->
+   177.4415 against 366.5149 -> 277.2555 -> 288.7168 -> 166.3084).  That
+   is ~1.25x per visit over 36 visits, i.e. the residual/control loop is
+   numerically chaotic.  The same control shows a kernel swap (grouped
+   GEMM -> pair GEMV at a *fixed* chunk) moves pass 2 by 2.3%, so this is
+   not specific to chunking.
+
+Consequences, and why the default stays:
+
+* Any change to prefill arithmetic changes the greedy text; there is no
+  canonical output to match, so the discipline that matters is preserving
+  each row's accumulation order (which is why all the kernel work in this
+  document kept the logits bit identical).
+* A 7% prefill win exists at 4K (16.20 -> 15.06 s) and 8K (36.19 ->
+  33.39 s) from `DS4_INK_PREFILL_CHUNK=8192`, and *nothing* at 29K
+  (107.3 / 108.7 / 108.8 s for 2048 / 8192 / 32768, because attention
+  dominates there).  It is documented as an opt-in: it buys 7% on short
+  prompts at the cost of a new output baseline.
+* If exactness across batch shapes is ever needed, the grouped expert GEMM
+  is the piece to fix: the pair GEMV already has the property.
