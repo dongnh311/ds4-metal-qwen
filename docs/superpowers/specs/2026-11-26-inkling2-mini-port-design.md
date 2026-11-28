@@ -1243,3 +1243,12 @@ for MMLU-Pro):
     ./ds4-eval --plain --metal -m MODEL -c 65536 \
       --suite core --source "GPQA Diamond" --questions 8 \
       --tokens 32768 --trace /tmp/gpqa.trace
+
+A `--nothink` diagnostic on the same 44 cases with a 4,096-token cap scored
+20/44 as well (3 wrong, 21 incomplete; 132,134 tokens), but it is not directly
+comparable to the 32K thinking run because the cap is eight times smaller.
+What it does show is that disabling thinking does not remove the looping:
+21 cases still hit the cap, and the cases that loop change.  MMLU-Pro/2826
+passes without thinking in 3,089 tokens, while AIME 2025/01 (which passes with
+thinking in 803) hits the 4K cap without it.  The failure mode is long-form
+degeneration, not the thinking block alone.
