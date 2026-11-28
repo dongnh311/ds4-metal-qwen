@@ -1202,3 +1202,44 @@ Consequences, and why the default stays:
   prompts at the cost of a new output baseline.
 * If exactness across batch shapes is ever needed, the grouped expert GEMM
   is the piece to fix: the pair GEMV already has the property.
+
+### Qwen3.8 next-gen reason suite (2026-11-29)
+
+Ran the exact `reason` arm of the Qwen3.8 next-gen evaluation harness
+(`speed-bench/nextgen-eval/ds4eval.py`; baseline in
+`results/2026-09-28-prod-baseline.md`) on the GSQ IQ3_S pack.  The arm is four
+`ds4-eval` runs with the same cases, context and budget as the Qwen3.8
+baseline: `-c 65536 --tokens 32768`, greedy, thinking default (high).
+
+| source | cases | Inkling 2 Mini | Qwen3.8-Flash-Next |
+| --- | ---: | ---: | ---: |
+| GPQA Diamond | 8 | 2 (6 incomplete) | 8 |
+| SuperGPQA | 8 | 4 (4 incomplete) | 7 |
+| AIME 2025 | 8 | 4 (2 wrong, 2 incomplete) | 8 |
+| MMLU-Pro | 20 | 10 (10 incomplete) | 19 |
+| **total** | **44** | **20** | **42** |
+
+The run took 7.6 h and generated 837,942 tokens.  Twenty-two of the 44 cases
+reached the 32,768-token cap without a final answer; two AIME cases gave a
+wrong integer.  The failures are deterministic model behavior, not a runtime
+or template bug: MMLU-Pro/2826 derives `1-p_t = (1-p_0)(1-mu)^t` correctly,
+then spends the rest of the budget expanding `1/98` digit by digit, and
+several GPQA cases do the same; meanwhile AIME 2025/01 passes in 803 tokens
+and five MMLU-Pro cases pass in under 1,000.  Greedy repeats exactly.
+
+The full budget matters: three passing cases generated more than 8,192 tokens
+(SuperGPQA 32,357; MMLU-Pro 32,276; AIME 10,615), so an 8K cap would report
+17/44 instead of 20/44.
+
+This is a same-harness comparison, not a size-matched one: Qwen3.8-Flash-Next
+is a much larger model.  The number to carry forward is the Inkling baseline
+(20/44), not the gap.  The run also shows that thinking mode is the dominant
+quality/UX problem here: the model is verbose enough to exhaust a 32K budget
+on cases it reasons about correctly.
+
+Commands (repeat per source; `--suite core` for the first three, `--suite hard`
+for MMLU-Pro):
+
+    ./ds4-eval --plain --metal -m MODEL -c 65536 \
+      --suite core --source "GPQA Diamond" --questions 8 \
+      --tokens 32768 --trace /tmp/gpqa.trace
