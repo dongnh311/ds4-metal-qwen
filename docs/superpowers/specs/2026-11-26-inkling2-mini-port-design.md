@@ -1122,3 +1122,33 @@ The decode split attention now loads one key ahead (K and V for j+nwarps
 before computing j).  It is bit identical and strictly better scheduling,
 but at 29K the stage reads 5.7-6.0 ms either way, so it is not claimed as
 a measured win.
+
+### Prefill chunk size: 7% faster, but it changes the model (2026-11-28)
+
+The Inkling prefill chunk defaults to 2048 and is then *balanced* (a 5889
+token prompt becomes 3 x 1963), which leaves each routed expert only ~123
+tokens of reuse in the grouped GEMM.  A larger chunk raises that reuse:
+
+| chunk | chunks for 5889 tok | prefill | moe (total) |
+| --- | --- | ---: | ---: |
+| 2048 | 3 x 1963 | 16.20 s | 9984 ms |
+| 4096 | 2 x 2945 | 15.42 s | - |
+| 8192 | 1 x 5889 | **15.06 s** | **9335 ms** |
+
+But it is not a free knob.  The prompt logits move with the chunk size:
+
+| chunk | max logit, f32 KV | max logit, f16 KV |
+| --- | ---: | ---: |
+| 2048 | 38.4243 | 38.4713 |
+| 4096 | 38.4580 | - |
+| 8192 | 38.1779 | 37.4599 |
+
+With f32 KV the spread is 0.6%; with the f16 full-visit cache it is 2.6%,
+and 64 greedy tokens of the 4K prompt diverge around token 55 (both
+readings stay coherent).  The scratch is not the cause: the prefill
+context allocates every buffer from the actual chunk length, so a large
+chunk is memory safe.  The mechanism is order dependent state (the f16
+cache is written and read inside the same visit for a single chunk, and
+across visits for a chunked run), and it needs a quality investigation
+before the default moves.  So the default stays at 2048 and the knob is
+documented as a behavior change, not a speed option.
