@@ -1264,7 +1264,7 @@ typedef struct {
     byte_buf stream;
     style_buf styles;
     bool in_think;
-    char pending_tag[16];
+    char pending_tag[32];
     size_t pending_tag_len;
 } eval_ui;
 
@@ -2274,8 +2274,9 @@ static void stream_append_visible(eval_ui *ui, const char *p, size_t n) {
 }
 
 static void stream_append_token_text(eval_ui *ui, const char *text, size_t len, bool finish) {
-    const char *open = "<think>";
-    const char *close = "</think>";
+    static const char *const open_tags[] = {"<think>", "<|content_thinking|>"};
+    static const char *const close_tags[] = {"</think>", "<|content_text|>"};
+    static const char *const skip_tags[] = {"<|end_message|>", "<|message_model|>"};
     size_t total = ui->pending_tag_len + len;
     char *tmp = malloc(total ? total : 1);
     if (!tmp) {
@@ -2290,26 +2291,49 @@ static void stream_append_token_text(eval_ui *ui, const char *text, size_t len, 
     while (i < total) {
         const char *cur = tmp + i;
         size_t rem = total - i;
-        if (bytes_has_prefix(cur, rem, open)) {
-            ui->in_think = true;
-            i += strlen(open);
-            continue;
-        }
-        if (bytes_has_prefix(cur, rem, close)) {
-            ui->in_think = false;
-            stream_append_visible(ui, "\n", 1);
-            i += strlen(close);
-            continue;
-        }
-        if (!finish && cur[0] == '<' &&
-            (bytes_is_partial_prefix(cur, rem, open) ||
-             bytes_is_partial_prefix(cur, rem, close)))
-        {
-            if (rem < sizeof(ui->pending_tag)) {
-                memcpy(ui->pending_tag, cur, rem);
-                ui->pending_tag_len = rem;
+        bool matched = false;
+        for (size_t t = 0; t < sizeof(open_tags) / sizeof(open_tags[0]); t++) {
+            if (bytes_has_prefix(cur, rem, open_tags[t])) {
+                ui->in_think = true;
+                i += strlen(open_tags[t]);
+                matched = true;
+                break;
             }
-            break;
+        }
+        if (matched) continue;
+        for (size_t t = 0; t < sizeof(close_tags) / sizeof(close_tags[0]); t++) {
+            if (bytes_has_prefix(cur, rem, close_tags[t])) {
+                if (ui->in_think || t == 0) stream_append_visible(ui, "\n", 1);
+                ui->in_think = false;
+                i += strlen(close_tags[t]);
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
+        for (size_t t = 0; t < sizeof(skip_tags) / sizeof(skip_tags[0]); t++) {
+            if (bytes_has_prefix(cur, rem, skip_tags[t])) {
+                i += strlen(skip_tags[t]);
+                matched = true;
+                break;
+            }
+        }
+        if (matched) continue;
+        if (!finish && cur[0] == '<') {
+            bool partial = false;
+            for (size_t t = 0; t < sizeof(open_tags) / sizeof(open_tags[0]) && !partial; t++)
+                partial = bytes_is_partial_prefix(cur, rem, open_tags[t]);
+            for (size_t t = 0; t < sizeof(close_tags) / sizeof(close_tags[0]) && !partial; t++)
+                partial = bytes_is_partial_prefix(cur, rem, close_tags[t]);
+            for (size_t t = 0; t < sizeof(skip_tags) / sizeof(skip_tags[0]) && !partial; t++)
+                partial = bytes_is_partial_prefix(cur, rem, skip_tags[t]);
+            if (partial) {
+                if (rem < sizeof(ui->pending_tag)) {
+                    memcpy(ui->pending_tag, cur, rem);
+                    ui->pending_tag_len = rem;
+                }
+                break;
+            }
         }
         stream_append_visible(ui, cur, 1);
         i++;
@@ -2985,10 +3009,28 @@ static bool mc_letter_is_negated(const char *start, const char *letter) {
     return false;
 }
 
+static const char *eval_visible_output(const char *generated) {
+    const char *p = strstr(generated, "</think>");
+    if (p) return p + 8;
+
+    static const char *const ink_markers[] = {
+        "<|content_text|>",
+        "<|end_message|><|message_model|>",
+    };
+    for (size_t i = 0; i < sizeof(ink_markers) / sizeof(ink_markers[0]); i++) {
+        const size_t mlen = strlen(ink_markers[i]);
+        const char *last = NULL;
+        for (const char *q = generated; (q = strstr(q, ink_markers[i])) != NULL; q += mlen) {
+            last = q + mlen;
+        }
+        if (last) return last;
+    }
+    return generated;
+}
+
 static char find_answer_letter(const char *generated, int nchoices) {
     if (nchoices <= 0) return '?';
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
+    const char *visible = eval_visible_output(generated);
     char max_answer = (char)('A' + nchoices - 1);
 
     char *answer = find_last_answer_marker(visible);
@@ -3061,8 +3103,7 @@ static bool scan_first_integer(const char *start, const char *end,
 static void find_integer_answer(const char *generated, char *dst, size_t dstlen) {
     if (dstlen == 0) return;
     snprintf(dst, dstlen, "?");
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
+    const char *visible = eval_visible_output(generated);
 
     char *answer = find_last_answer_marker(visible);
     if (answer) {
@@ -3141,8 +3182,7 @@ static void normalize_compsec_line_spec(const char *p, const char *end,
 static void find_compsec_answer(const char *generated, char *dst, size_t dstlen) {
     if (dstlen == 0) return;
     snprintf(dst, dstlen, "?");
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
+    const char *visible = eval_visible_output(generated);
 
     char *answer = find_last_answer_marker(visible);
     if (answer) {
@@ -3291,8 +3331,7 @@ static void find_payload_answer(const eval_case *tc, const char *generated,
                                 char *dst, size_t dstlen) {
     if (dstlen == 0) return;
     snprintf(dst, dstlen, "?");
-    const char *visible = strstr(generated, "</think>");
-    visible = visible ? visible + 8 : generated;
+    const char *visible = eval_visible_output(generated);
     const char *payload = answer_payload(visible);
     if (!payload) return;
 
@@ -3338,13 +3377,35 @@ static void find_case_answer(const eval_case *tc, const char *generated,
     }
 }
 
+static const char *strip_trailing_eval_markers(const char *generated, const char *end) {
+    static const char *const suffixes[] = {
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+        "<|endoftext|>",
+    };
+    for (;;) {
+        while (end > generated && isspace((unsigned char)end[-1])) end--;
+        bool trimmed = false;
+        for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+            size_t slen = strlen(suffixes[i]);
+            if ((size_t)(end - generated) >= slen &&
+                memcmp(end - slen, suffixes[i], slen) == 0) {
+                end -= slen;
+                trimmed = true;
+                break;
+            }
+        }
+        if (!trimmed) break;
+    }
+    return end;
+}
+
 static bool find_case_answer_strict(const eval_case *tc, const char *generated,
                                     char *dst, size_t dstlen) {
     if (dstlen == 0) return false;
     snprintf(dst, dstlen, "?");
 
-    const char *end = generated + strlen(generated);
-    while (end > generated && isspace((unsigned char)end[-1])) end--;
+    const char *end = strip_trailing_eval_markers(generated, generated + strlen(generated));
     if (end == generated) return false;
     const char *start = end;
     while (start > generated && start[-1] != '\n' && start[-1] != '\r') start--;
@@ -4055,6 +4116,19 @@ static int run_extractor_self_tests(void) {
     failed += extractor_self_test_case(
         "integer: digits on a later line do not override the answer line",
         &int_82, "</think>Answer: 82\nThe value 2025 is just the year.", "82");
+    failed += extractor_strict_self_test_case(
+        "Inkling: strict answer ignores trailing end_message delimiter",
+        &int_82, "<|content_thinking|>Answer: 99<|end_message|><|message_model|><|content_text|>Answer: 82<|end_message|>",
+        true, "82");
+    const eval_case exact_half = {
+        .source = "SuperGPQA",
+        .answer_kind = EVAL_ANSWER_EXACT_TEXT,
+        .answer = "1/2",
+    };
+    failed += extractor_strict_self_test_case(
+        "Inkling: exact text strips trailing end_message delimiter",
+        &exact_half, "<|content_thinking|>work<|end_message|><|message_model|><|content_text|>Answer: 1/2<|end_message|>",
+        true, "1/2");
 
     failed += validate_eval_cases(false);
     if (failed) return 1;
@@ -4108,6 +4182,21 @@ static void eval_prefill_progress(void *ud, const char *event, int current, int 
     tui_refresh(ui, "prefill");
     double paused_sec = tui_wait_if_paused(ui, "prefill");
     if (paused_sec > 0.0) ui->phase_start_sec += paused_sec;
+}
+
+static int lookup_single_rendered_token(ds4_engine *engine, const char *marker) {
+    ds4_tokens toks = {0};
+    ds4_tokenize_rendered_chat(engine, marker, &toks);
+    int id = toks.len == 1 ? toks.v[0] : -1;
+    ds4_tokens_free(&toks);
+    return id;
+}
+
+static bool text_has_nonspace(const char *text, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (!isspace((unsigned char)text[i])) return true;
+    }
+    return false;
 }
 
 static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
@@ -4244,11 +4333,26 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
     ui->phase_start_sec = now_sec();
     ui->speed_tps = 0.0;
     byte_buf raw = {0};
+    const bool is_inkling = ds4_engine_is_inkling2(engine);
     bool plain_in_think = ds4_think_mode_enabled(think_mode);
     bool generation_in_think = ds4_think_mode_enabled(think_mode);
+    const int ink_end_id = is_inkling ? lookup_single_rendered_token(engine, "<|end_message|>") : -1;
+    const int ink_model_id = is_inkling ? lookup_single_rendered_token(engine, "<|message_model|>") : -1;
+    const int ink_text_id = is_inkling ? lookup_single_rendered_token(engine, "<|content_text|>") : -1;
+    const int ink_think_id = is_inkling ? lookup_single_rendered_token(engine, "<|content_thinking|>") : -1;
+    bool ink_in_text = false;
+    bool ink_text_has_nonspace = false;
+    int last_token = -1;
     eval_think_close_info think_close = {0};
     ds4_tokens think_close_tokens = {0};
-    if (generation_in_think) ds4_tokenize_text(engine, "</think>", &think_close_tokens);
+    if (generation_in_think) {
+        if (is_inkling) {
+            ds4_tokenize_rendered_chat(engine, "<|end_message|><|message_model|><|content_text|>",
+                                       &think_close_tokens);
+        } else {
+            ds4_tokenize_text(engine, "</think>", &think_close_tokens);
+        }
+    }
     if (!tty && plain_in_think) plain_set_thinking_color(use_plain_color);
     tui_refresh(ui, "thinking");
 
@@ -4342,15 +4446,24 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
                 if (forced_close_pos >= think_close_tokens.len) forced_close_pos = -1;
             } else if (remaining_budget <= cfg->hard_limit_reply_budget) {
                 close_kind = EVAL_THINK_CLOSE_HARD;
-                token = think_close_tokens.v[0];
-                forced_close_pos = think_close_tokens.len > 1 ? 1 : -1;
+                int start_pos = 0;
+                if (is_inkling && think_close_tokens.len >= 3) {
+                    if (last_token == think_close_tokens.v[0]) start_pos = 1;
+                    else if (last_token == think_close_tokens.v[1]) start_pos = 2;
+                }
+                token = think_close_tokens.v[start_pos];
+                forced_close_pos = (start_pos + 1 < think_close_tokens.len) ? start_pos + 1 : -1;
             } else if (remaining_budget <= cfg->soft_limit_reply_budget &&
-                       think_close_tokens.len == 1) {
+                       (think_close_tokens.len == 1 ||
+                        (is_inkling && think_close_tokens.len >= 3 &&
+                         last_token != think_close_tokens.v[0] &&
+                         last_token != think_close_tokens.v[1]))) {
                 close_rank = token_rank_in_top(session, think_close_tokens.v[0],
                                                cfg->soft_limit_think_close_rank);
                 if (close_rank > 0) {
                     close_kind = EVAL_THINK_CLOSE_SOFT;
                     token = think_close_tokens.v[0];
+                    forced_close_pos = think_close_tokens.len > 1 ? 1 : -1;
                 }
             }
         }
@@ -4358,6 +4471,10 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
             token = ds4_session_sample(session, cfg->temperature, 0,
                                        cfg->top_p, cfg->min_p, rng);
         if (ds4_token_is_stop(engine, token)) break;
+        if (is_inkling && ink_in_text && ink_text_has_nonspace &&
+            ink_end_id >= 0 && token == ink_end_id) {
+            break;
+        }
         if (close_kind != EVAL_THINK_CLOSE_NONE &&
             think_close.kind == EVAL_THINK_CLOSE_NONE) {
             think_close.kind = close_kind;
@@ -4384,10 +4501,36 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
         size_t len = 0;
         char *text = ds4_token_text(engine, token, &len);
         buf_append(&raw, text, len);
+        last_token = token;
         ui->generated++;
         ui->generated_tokens[idx] = ui->generated;
         tui_run_clock_tick(ui);
-        if (generation_in_think && raw.v && strstr(raw.v, "</think>")) {
+        if (is_inkling) {
+            if (ink_text_id >= 0 && token == ink_text_id) {
+                ink_in_text = true;
+                ink_text_has_nonspace = false;
+                if (generation_in_think) {
+                    generation_in_think = false;
+                    if (think_close.kind == EVAL_THINK_CLOSE_NONE) {
+                        think_close.kind = EVAL_THINK_CLOSE_NATURAL;
+                        think_close.token_index = ui->generated;
+                        think_close.remaining_budget = remaining_budget;
+                        think_close.rank = 0;
+                    }
+                }
+                if (plain_in_think) {
+                    plain_in_think = false;
+                    plain_reset_color(use_plain_color);
+                }
+            } else if (ink_think_id >= 0 && token == ink_think_id) {
+                ink_in_text = false;
+                ink_text_has_nonspace = false;
+            } else if (ink_in_text && !ink_text_has_nonspace &&
+                       token != ink_end_id && token != ink_model_id &&
+                       text_has_nonspace(text, len)) {
+                ink_text_has_nonspace = true;
+            }
+        } else if (generation_in_think && raw.v && strstr(raw.v, "</think>")) {
             generation_in_think = false;
             if (think_close.kind == EVAL_THINK_CLOSE_NONE) {
                 think_close.kind = EVAL_THINK_CLOSE_NATURAL;
@@ -4403,7 +4546,7 @@ static eval_run_result run_one_case(ds4_engine *engine, ds4_session *session,
             stream_append_token_text(ui, text, len, false);
             tui_refresh(ui, ui->in_think ? "thinking" : "answer");
         } else {
-            if (plain_in_think && strstr(raw.v ? raw.v : "", "</think>")) {
+            if (!is_inkling && plain_in_think && strstr(raw.v ? raw.v : "", "</think>")) {
                 plain_in_think = false;
                 plain_reset_color(use_plain_color);
             }
