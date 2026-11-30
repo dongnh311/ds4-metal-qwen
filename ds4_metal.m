@@ -56926,11 +56926,19 @@ static uint32_t qwen4_moe_mm_nt(uint32_t n_tokens, uint32_t type, const char *en
  * for every other type. */
 static uint32_t qwen4_mm_gsq_block(uint32_t type) {
     switch (type) {
-    case 12u: case 11u: case 13u: case 14u: case 17u: case 18u: case 21u: case 22u: case 23u: return 256u;
+    case 11u: case 13u: case 14u: case 17u: case 18u: case 21u: case 22u: case 23u: return 256u;
     case 6u: case 20u: return 32u;
     case 42u: return 64u;
     default: return 0u;
     }
+}
+
+/* Dense projections and the few-row GEMV also stage Q4_K (Inkling's attention
+ * weights).  The routed-expert GEMMs must not: they accept Q4_K natively with a
+ * trimmed F that is not a multiple of 256, which a 256-wide block check would
+ * reject. */
+static uint32_t qwen4_dense_gsq_block(uint32_t type) {
+    return type == 12u ? 256u : qwen4_mm_gsq_block(type);
 }
 
 /* Routed tiles on the Metal 4 tensor ops (drift class: the cooperative
@@ -57483,7 +57491,7 @@ int ds4_gpu_qwen4_gdn_front_tensor(
 static bool qwen4_gsq_mv_ok(uint32_t n_tokens, uint32_t in_dim, uint32_t n_out, const uint32_t *types) {
     if (n_tokens == 0 || n_tokens > 8u || (in_dim % 16u) != 0 || getenv("DS4_QWEN4_GSQ_MV_LEGACY")) return false;
     for (uint32_t i = 0; i < n_out; i++)
-        if (!qwen4_mm_gsq_block(types[i]) && types[i] != 30u) return false;
+        if (!qwen4_dense_gsq_block(types[i]) && types[i] != 30u) return false;
     return true;
 }
 
@@ -57597,7 +57605,7 @@ static int qwen4_dense_nax_kernel(uint32_t weight_type, uint32_t n_tokens) {
 }
 
 static bool qwen4_dense_nax_ok(uint32_t weight_type, uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
-    const uint32_t block = (weight_type == 30u || weight_type == 1u || weight_type == 0u) ? 32u : qwen4_mm_gsq_block(weight_type);
+    const uint32_t block = (weight_type == 30u || weight_type == 1u || weight_type == 0u) ? 32u : qwen4_dense_gsq_block(weight_type);
     if (weight_type == 1u && ds4_gpu_env_u64("DS4_QWEN4_DENSE_NAX_F16", 0u, 0u, 1u) == 0) return false;
     if (weight_type == 0u && ds4_gpu_env_u64("DS4_QWEN4_DENSE_NAX_F32", 1u, 0u, 1u) == 0) return false;
     return block && qwen4_dense_nax_kernel(weight_type, n_tokens) >= 0 && ds4_gpu_mpp_available() &&
@@ -57613,7 +57621,7 @@ int ds4_gpu_qwen4_dense_mm_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t weight_offset, uint32_t weight_type,
         uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
-    const uint32_t gsq = qwen4_mm_gsq_block(weight_type);
+    const uint32_t gsq = qwen4_dense_gsq_block(weight_type);
     const uint32_t row_bytes = weight_type == 0u ? in_dim * 4u :
                                (weight_type == 1u || weight_type == 30u) ? in_dim * 2u :
                                qwen4_expert_row_bytes(weight_type, in_dim);
