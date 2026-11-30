@@ -1252,3 +1252,66 @@ What it does show is that disabling thinking does not remove the looping:
 passes without thinking in 3,089 tokens, while AIME 2025/01 (which passes with
 thinking in 803) hits the 4K cap without it.  The failure mode is long-form
 degeneration, not the thinking block alone.
+
+### Inkling thinking close and turn-stop in ds4-eval (2026-11-30)
+
+Re-examined the 22 `INCOMPLETE` cases from the 32K baseline in `ds4_eval.c` and
+found three harness gaps on Inkling (all non-Inkling paths left untouched):
+
+1. `run_one_case()` hardcoded `</think>` as the thinking-close sequence, which
+   tokenizes as multi-token BPE on Inkling (`think_close_tokens.len > 1`). As a
+   result, soft-close never fired and hard-close at 512 remaining tokens
+   injected literal `</think>` inside `<|content_thinking|>`, where Inkling
+   ignored it and kept looping.
+2. Generation only stopped on `ds4_token_is_stop()`
+   (`<|content_model_end_sampling|>` / `<|endoftext|>`), not `<|end_message|>`
+   after a `<|content_text|>` reply, allowing finished cases such as
+   `AIME 2025/03` to reopen `<|content_thinking|>` and burn to the 32,768-token
+   cap.
+3. Answer extraction and the streaming TUI did not recognize
+   `<|content_thinking|>`, `<|content_text|>`, `<|end_message|>`, or
+   `<|message_model|>`.
+
+Fix in `ds4_eval.c` (gated on `ds4_engine_is_inkling2(engine)`):
+
+- Tokenize Inkling's close sequence
+  `<|end_message|><|message_model|><|content_text|>` via
+  `ds4_tokenize_rendered_chat()`.
+- Enable soft-close within the last 1,024 tokens when `<|end_message|>` ranks
+  in the top 3 (queuing `<|message_model|><|content_text|>`), and prefix-aware
+  hard-close at 512 remaining tokens.
+- Track `<|content_text|>` entry and non-whitespace emission by token ID,
+  record natural thinking closes, and stop cleanly on `<|end_message|>` once
+  visible answer text has been emitted.
+- Add Inkling visible-output and trailing-marker handling
+  (`eval_visible_output()`, `strip_trailing_eval_markers()`,
+  `stream_append_token_text()`) plus two Inkling regression tests in
+  `--self-test-extractors`.
+
+Full 44-case Qwen3.8 `reason` rerun (`-c 65536 --tokens 32768`, greedy, thinking
+high, GSQ IQ3_S, traces in `/tmp/ink_reason_qwen38_v2/`):
+
+| source | cases | Inkling before | Inkling after | Qwen3.8-Flash-Next |
+| --- | ---: | ---: | ---: | ---: |
+| GPQA Diamond | 8 | 2 (6 incomplete) | **7** (1 wrong, 0 incomplete) | 8 |
+| SuperGPQA | 8 | 4 (4 incomplete) | **7** (1 wrong, 0 incomplete) | 7 |
+| AIME 2025 | 8 | 4 (2 wrong, 2 incomplete) | **6** (2 wrong, 0 incomplete) | 8 |
+| MMLU-Pro | 20 | 10 (10 incomplete) | **16** (3 wrong, 1 incomplete) | 19 |
+| **total** | **44** | **20** (2 wrong, 22 incomplete) | **36** (7 wrong, 1 incomplete) | **42** |
+
+Measured breakdown:
+
+- Total runtime: 6.12 h across cases (367.2 min: 26m AIME, 1h31m GPQA, 1h15m
+  SuperGPQA, 2h54m MMLU-Pro), generating 788,176 tokens (down from 837,942).
+- Zero regressions: all 20 previously passing cases still pass, and 21 of 22
+  previously incomplete cases now produce a final answer (16 rescued to
+  `PASSED`, 5 `FAILED`).
+- `think_close` across the 44 cases: 19 `natural` (18 pass, 1 fail — `AIME
+  2025/03` drops from 32,768 `INCOMPLETE` to 1,345 `PASSED`), 11 `soft_forced`
+  (9 pass, 2 fail), 12 `hard_forced` (8 pass, 3 fail, 1 incomplete), and 2
+  `none` (1 pass `AIME 2025/01`, 1 fail `AIME 2025/04`).
+- Sole remaining incomplete case (`MMLU-Pro/3696`): `hard_forced` cleanly
+  injects `<|content_text|>` at token 32,257, but the model re-enters an
+  arithmetic repetition loop (`=0.000187?`) inside the 512-token reply window.
+- `--regrade-trace` on all 4 v2 traces reports `parse_errors=0`, `unknown=0`,
+  and identical pass/fail totals (`passed=36`, `failed=7`, `not_graded=1`).
