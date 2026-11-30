@@ -1315,3 +1315,26 @@ Measured breakdown:
   arithmetic repetition loop (`=0.000187?`) inside the 512-token reply window.
 - `--regrade-trace` on all 4 v2 traces reports `parse_errors=0`, `unknown=0`,
   and identical pass/fail totals (`passed=36`, `failed=7`, `not_graded=1`).
+
+### Merge to develop and open items (2026-11-30)
+
+The branch is a fast-forward of `develop` (90 commits, no divergence).  It
+touches a few shared Qwen3.8 paths (`qwen4.metal` GSQ type 12/19 cases,
+`ds4_gpu_qwen4_multi_gemv_tensor` row cap 4 -> 8, the dense tensor GEMM tail
+split no longer gated on F32 weights), so a parity check against `develop` was
+run on the production Qwen3.8 IQ2 pack (`--ple`, `-c 8192 --prefill-chunk 8192`,
+495-token prompt, greedy): the full-vocabulary next-token logits are
+byte-identical in plain and `--mtp` mode, 200-token greedy text is identical
+(plain and `--mtp`), MTP acceptance matches (37 verify cycles, 28 drafts,
+75.7%), and prefill/decode speed is within noise (529 vs 529 t/s prefill,
+44.9-46.1 t/s MTP decode, 35.2 t/s plain).  The deployed gateway binary lives in
+a separate checkout (`~/.local/share/ai-gateway/ds4-metal`) and is untouched.
+
+Open items, not done:
+
+- Qwen3.8 `code` and `ifeval` suites on Inkling.
+- The grouped expert GEMM result depends on the batch shape (see the chunk-size
+  section); fixing it would make prefill chunking exact.
+- `MMLU-Pro/3696` still ends `INCOMPLETE`: the forced close fires at 32,257 but
+  the model loops again inside the 512-token reply window.
+- The CPU-only `make test` was already failing before this branch.
