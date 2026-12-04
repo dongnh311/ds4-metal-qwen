@@ -235,3 +235,19 @@ static void dq_q6_k(const uint8_t *p, uint64_t n, float *y) {
         }
     }
 }
+
+/* Q5_1: 24-byte blocks of 32 (f16 d, f16 m, u32 qh, 16-byte qs). */
+static void dq_q5_1(const uint8_t *p, uint64_t n, float *y) {
+    for (uint64_t b = 0; b < n / 32u; b++, p += 24u, y += 32) {
+        const float d = dq_half(p), m = dq_half(p + 2u);
+        uint32_t qh;
+        memcpy(&qh, p + 4u, 4);
+        const uint8_t *qs = p + 8u;
+        for (uint32_t j = 0; j < 16u; j++) {
+            const uint32_t xh_0 = ((qh >> j) & 1u) << 4;
+            const uint32_t xh_1 = ((qh >> (j + 16u)) & 1u) << 4;
+            y[j]       = (float)((qs[j] & 0xfu) | xh_0) * d + m;
+            y[j + 16u] = (float)((qs[j] >> 4)   | xh_1) * d + m;
+        }
+    }
+}

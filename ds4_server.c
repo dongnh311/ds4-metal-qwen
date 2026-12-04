@@ -3962,6 +3962,11 @@ static void append_qwen_assistant_message(buf *out, const chat_msg *m,
 }
 
 static void append_qwen_generation_prompt(buf *out, bool think) {
+    if (ds4_qwen4_reasoning_effort_text(DS4_THINK_NONE) != NULL) {
+        buf_puts(out, think ? "<|im_start|>assistant\n<think>"
+                            : "<|im_start|>assistant\n<think></think>");
+        return;
+    }
     buf_puts(out, think ? "<|im_start|>assistant\n<think>\n"
                         : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
 }
@@ -4003,7 +4008,7 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
                                           const tool_schema_orders *tool_orders,
                                           ds4_think_mode think_mode) {
     const bool think = ds4_think_mode_enabled(think_mode);
-    const char *effort = think ? ds4_qwen4_reasoning_effort_text(think_mode) : NULL;
+    const char *effort = ds4_qwen4_reasoning_effort_text(think_mode);
     const bool have_tools = tool_schemas && tool_schemas[0];
     buf system = {0};
     for (int i = 0; msgs && i < msgs->len; i++) {
@@ -4339,7 +4344,7 @@ static char *render_ornith_chat_prompt_text(const chat_msgs *msgs, const char *t
                                             const tool_schema_orders *tool_orders,
                                             ds4_think_mode think_mode, const chat_template_opts *opts) {
     const bool think = ds4_think_mode_enabled(think_mode);
-    const char *effort = think ? ds4_qwen4_reasoning_effort_text(think_mode) : NULL;
+    const char *effort = ds4_qwen4_reasoning_effort_text(think_mode);
     const bool have_tools = tool_schemas && tool_schemas[0];
     int head = 0;
     buf sc = {0};

@@ -253,6 +253,18 @@ test-qwen4-prefill-reuse: tests/test_qwen4_conv_parallel tests/test_qwen4_moe_mm
 	./tests/test_qwen4_conv_parallel
 	./tests/test_qwen4_moe_mm_specialize
 
+tests/test_qwen4_35b.o: tests/test_qwen4_35b.c ds4.h ds4_gpu.h
+	$(CC) $(CFLAGS) -fno-fast-math -I. -c -o $@ $<
+
+tests/test_qwen4_35b: tests/test_qwen4_35b.o $(CORE_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+.PHONY: test-qwen4-35b
+test-qwen4-35b: tests/test_qwen4_35b
+	DS4_LOCK_FILE=/tmp/ds4-test-qwen4-35b.lock ./tests/test_qwen4_35b
+	DS4_LOCK_FILE=/tmp/ds4-test-qwen4-35b.lock DS4_QWEN4_PLE_PREAD=1 ./tests/test_qwen4_35b
+	rm -f /tmp/ds4-test-qwen4-35b.lock
+
 tests/test_q8_prefill_variants.o: tests/test_q8_prefill_variants.c ds4_gpu.h
 	$(CC) $(CFLAGS) -fno-fast-math -I. -c -o $@ $<
 

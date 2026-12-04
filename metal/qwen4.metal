@@ -149,7 +149,85 @@ kernel void kernel_qwen4_hc_norm<W>(constant ds4_metal_args_qwen4_hc_norm &, dev
         device const float *, device const char *, device float *, device float *, uint3, ushort, ushort3, ushort, ushort);
 QWEN4_HC_NORM_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_NORM_INSTANCE(f32, qwen4_w_f32)
-QWEN4_HC_NORM_INSTANCE(q8, qwen4_w_q8)
+
+/* Block-vectorized Q8_0 hc_norm: when E is a multiple of 256 (per = E/8 is a
+ * multiple of 32, e.g. Qwen4-35B E=2048 and Qwen3.8 E=2560), each 32-lane
+ * simdgroup maps 1-to-1 onto one Q8_0 block so the half scale is read once per
+ * block and int8 weights load as one coalesced 32-byte transaction. */
+kernel void kernel_qwen4_hc_norm_q8(
+        constant ds4_metal_args_qwen4_hc_norm & args,
+        device const float *R,
+        device const float *gamma,
+        device const char  *w_inject,
+        device float       *xn,
+        device float       *inj_part,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint s = tgpig.x / QWEN4_HC_CHUNKS;
+    const uint chunk = tgpig.x % QWEN4_HC_CHUNKS;
+    const uint tok = tgpig.y;
+    if (s >= args.n_hc || tok >= args.n_tokens) return;
+    const uint E = args.n_embd, dim = E * args.n_hc;
+    const uint nth = ntg.x, nsg = nth / 32;
+    threadgroup float red[5][32];
+    device const float *r = R + ((uint64_t)tok * args.n_hc + s) * E;
+    device const float *g = gamma + s * E;
+    device float *o = xn + ((uint64_t)tok * args.n_hc + s) * E;
+    float ss = 0.0f;
+    for (uint i = tid; i < E; i += nth) ss += r[i] * r[i];
+    ss = simd_sum(ss);
+    if (tiisg == 0) red[0][sgitg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint q = 0; q < nsg; q++) tot += red[0][q];
+    const float inv = rsqrt(tot / (float)E + args.eps);
+    const uint per = (E + QWEN4_HC_CHUNKS - 1) / QWEN4_HC_CHUNKS;
+    const uint i0 = chunk * per, i1 = min(E, i0 + per);
+    if ((E & 255u) == 0u && (nth & 31u) == 0u) {
+        const uint nb_dim = dim >> 5;
+        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint base_i = i0 + (uint)sgitg * 32u; base_i < i1; base_i += nth) {
+            const uint i = base_i + tiisg;
+            const float v = r[i] * inv * g[i];
+            o[i] = v;
+            const uint b = (s * E + base_i) >> 5;
+            for (uint j = 0; j < 4; j++) {
+                if (j >= args.n_inject) break;
+                device const char *blk = w_inject + ((uint64_t)j * nb_dim + b) * 34u;
+                const float sc = (float)(*(device const half *)blk);
+                acc[j] += sc * simd_sum((float)blk[2u + tiisg] * v);
+            }
+        }
+        for (uint j = 0; j < 4; j++) {
+            if (j >= args.n_inject) break;
+            if (tiisg == 0) red[1 + j][sgitg] = acc[j];
+        }
+    } else {
+        const qwen4_w_q8 w(w_inject);
+        float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (uint i = i0 + tid; i < i1; i += nth) {
+            const float v = r[i] * inv * g[i];
+            o[i] = v;
+            for (uint j = 0; j < 4; j++) {
+                if (j < args.n_inject) acc[j] += w.at((uint64_t)j * dim + s * E + i) * v;
+            }
+        }
+        for (uint j = 0; j < 4; j++) {
+            if (j >= args.n_inject) break;
+            const float a = simd_sum(acc[j]);
+            if (tiisg == 0) red[1 + j][sgitg] = a;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < args.n_inject) {
+        float a = 0.0f;
+        for (uint q = 0; q < nsg; q++) a += red[1 + tid][q];
+        inj_part[((uint64_t)tok * args.n_hc * QWEN4_HC_CHUNKS + s * QWEN4_HC_CHUNKS + chunk) * args.n_inject + tid] = a;
+    }
+}
 
 /* Large batches have enough (token, stream) groups to compute the stream RMS
  * once and reuse it for all eight chunks.  Keep the 128-thread RMS reduction,
@@ -279,7 +357,55 @@ kernel void kernel_qwen4_hc_gate_mix<W>(constant ds4_metal_args_qwen4_hc_gate_mi
         device const float *, device const char *, device float *, uint3, ushort3, ushort, ushort);
 QWEN4_HC_MIX_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_MIX_INSTANCE(f32, qwen4_w_f32)
-QWEN4_HC_MIX_INSTANCE(q8, qwen4_w_q8)
+
+/* Block-vectorized Q8_0 gate/mix: precomputes silu(lo/hc) once per threadgroup
+ * and streams each 32-weight Q8_0 block with 1 half scale + 4 contiguous int8
+ * weights per lane (8 lanes cover all 32 weights of the block). */
+kernel void kernel_qwen4_hc_gate_mix_q8(
+        constant ds4_metal_args_qwen4_hc_gate_mix & args,
+        device const float *xn,
+        device const float *lo,
+        device const char  *w_up,
+        device float       *mixed,
+        threadgroup float  *activated [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint tok = tgpig.y;
+    if (tok >= args.n_tokens) return;
+    const uint hc = args.n_hc, E = args.n_embd, rank = args.n_rank;
+    device const float *l = lo + (uint64_t)tok * rank;
+    const float inv_hc = 1.0f / (float)hc;
+    for (uint r = tid; r < rank; r += ntg.x) activated[r] = qwen4_silu(l[r] * inv_hc);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint nsg = ntg.x / 32;
+    const uint d = tgpig.x * nsg + sgitg;
+    if (d >= E) return;
+    const uint s = tiisg / 8, lane = tiisg % 8;
+    const uint nb = rank >> 5;
+    device const char *row_p = w_up + (uint64_t)(s * E + d) * nb * 34u;
+    float acc = 0.0f;
+    for (uint b = 0; b < nb; b++) {
+        device const char *blk = row_p + (uint64_t)b * 34u;
+        const float sc = (float)(*(device const half *)blk);
+        device const char *q = blk + 2u + lane * 4u;
+        const uint r0 = b * 32u + lane * 4u;
+        const float sum = (float)q[0] * activated[r0 + 0u] +
+                          (float)q[1] * activated[r0 + 1u] +
+                          (float)q[2] * activated[r0 + 2u] +
+                          (float)q[3] * activated[r0 + 3u];
+        acc += sc * sum;
+    }
+    acc += simd_shuffle_xor(acc, 1);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 4);
+    float g = qwen4_sigmoid(acc) * xn[(uint64_t)tok * E * hc + s * E + d];
+    g += simd_shuffle_xor(g, 8);
+    g += simd_shuffle_xor(g, 16);
+    if (tiisg == 0) mixed[(uint64_t)tok * E + d] = g * inv_hc;
+}
 
 /* F16 gate/mix with eight terms loaded ahead per lane round.  Under the
  * library's fast math the shipped loop compiles to x = l*(1/hc);
@@ -446,7 +572,56 @@ kernel void kernel_qwen4_hc_gate_mix_pair<W>(constant ds4_metal_args_qwen4_hc_ga
         device const float *, device const char *, device float *, threadgroup float2 *, uint3, ushort, ushort3, ushort, ushort);
 QWEN4_HC_MIX_PAIR_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_MIX_PAIR_INSTANCE(f32, qwen4_w_f32)
-QWEN4_HC_MIX_PAIR_INSTANCE(q8, qwen4_w_q8)
+
+/* Block-vectorized two-token Q8_0 gate/mix for MTP verification. */
+kernel void kernel_qwen4_hc_gate_mix_pair_q8(
+        constant ds4_metal_args_qwen4_hc_gate_mix & args,
+        device const float *xn,
+        device const float *lo,
+        device const char *w_up,
+        device float *mixed,
+        threadgroup float2 *activated [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint E = args.n_embd, hc = args.n_hc, rank = args.n_rank;
+    const float inv_hc = 1.0f / (float)hc;
+    for (uint r = tid; r < rank; r += ntg.x) {
+        activated[r] = float2(qwen4_silu(lo[r] * inv_hc),
+                              qwen4_silu(lo[rank + r] * inv_hc));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint d = tgpig.x * (ntg.x / 32) + sgitg;
+    if (d >= E) return;
+    const uint s = tiisg / 8, lane = tiisg % 8;
+    const uint nb = rank >> 5;
+    device const char *row_p = w_up + (uint64_t)(s * E + d) * nb * 34u;
+    float2 acc = 0.0f;
+    for (uint b = 0; b < nb; b++) {
+        device const char *blk = row_p + (uint64_t)b * 34u;
+        const float sc = (float)(*(device const half *)blk);
+        device const char *q = blk + 2u + lane * 4u;
+        const uint r0 = b * 32u + lane * 4u;
+        const float2 sum = (float)q[0] * activated[r0 + 0u] +
+                           (float)q[1] * activated[r0 + 1u] +
+                           (float)q[2] * activated[r0 + 2u] +
+                           (float)q[3] * activated[r0 + 3u];
+        acc += sc * sum;
+    }
+    acc += simd_shuffle_xor(acc, 1);
+    acc += simd_shuffle_xor(acc, 2);
+    acc += simd_shuffle_xor(acc, 4);
+    float2 v = float2(qwen4_sigmoid(acc.x) * xn[s * E + d],
+                      qwen4_sigmoid(acc.y) * xn[E * hc + s * E + d]);
+    v += simd_shuffle_xor(v, 8);
+    v += simd_shuffle_xor(v, 16);
+    if (tiisg == 0) {
+        mixed[d] = v.x * inv_hc;
+        mixed[E + d] = v.y * inv_hc;
+    }
+}
 
 struct ds4_metal_args_qwen4_hc_combine {
     uint32_t n_tokens;
@@ -6535,6 +6710,27 @@ kernel void kernel_qwen4_hc_mix_rows(
     float acc = 0.0f;
     for (uint s = 0; s < args.n_hc; s++) acc += qwen4_sigmoid(u[base + s * args.n_embd + d]) * xn[base + s * args.n_embd + d];
     mixed[(uint64_t)t * args.n_embd + d] = acc / (float)args.n_hc;
+}
+
+/* Pack dense-GEMV inject dots [T][hc] into the [T][hc*QWEN4_HC_CHUNKS][hc]
+ * partial layout read by qwen4_hc_inject_weight (slot 0 holds the dot,
+ * remaining slots are zero). Used when hc_*_inject is quantized beyond
+ * F16/F32/Q8_0 (e.g. Q5_K in Unsloth Qwen4-35B GGUFs). */
+kernel void kernel_qwen4_hc_inj_pack(
+        constant ds4_metal_args_qwen4_hc_mix_rows & args,
+        device const float *dot,        /* [T][hc] */
+        device float       *inj_part,   /* [T][hc*chunks][hc] */
+        uint gid [[thread_position_in_grid]]) {
+    const uint hc = args.n_hc;
+    const uint slots = hc * QWEN4_HC_CHUNKS;
+    const uint per_tok = slots * hc;
+    const uint total = args.n_tokens * per_tok;
+    if (gid >= total) return;
+    const uint tok = gid / per_tok;
+    const uint rem = gid % per_tok;
+    const uint src = rem / hc;
+    const uint j = rem % hc;
+    inj_part[gid] = (src == 0u) ? dot[(uint64_t)tok * hc + j] : 0.0f;
 }
 
 /* --- multi-token prediction input --------------------------------------- */

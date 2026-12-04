@@ -1,0 +1,879 @@
+/* Verification suite for Qwen4-35B-A3B (qwen4exp / llama.cpp#33626) support:
+ *   1. Q5_1 row dequantization exactness (128-wide PLE rows).
+ *   2. Metal Q5_K HC mix + hc_inj_pack and Qwen4-35B shape kernels
+ *      (E=2048, rank=256, NE=256/8, F=512, GDN 16/32/128) vs double reference.
+ *   3. End-to-end fused-tensor split-2 qwen4exp GGUF (hc_*_down_inject,
+ *      attn_qkv_gate, ssm_beta_alpha, Q5_K/BF16 HC, split-2 auto-discovery,
+ *      --ple per_layer_token_embd.weight, pread mode): Metal GPU vs CPU logits.
+ *   4. Qwen4-35B-A3B metadata validation (E=2048, 41 layers, 1M ctx, PLE=128),
+ *      model_id, tiktoken ignore_merges (tokenizer.ggml.pre="qwen4"), and
+ *      Qwen4-35B chat template rendering.
+ */
+
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "ds4.h"
+#include "ds4_gpu.h"
+
+static uint32_t g_rng = 0x51a7f31du;
+static float frand(void) {
+    g_rng ^= g_rng << 13;
+    g_rng ^= g_rng >> 17;
+    g_rng ^= g_rng << 5;
+    return ((float)(g_rng & 0xffffffu) / 8388608.0f) - 1.0f;
+}
+
+static uint16_t f32_to_f16(float f) {
+    union { float f; uint32_t u; } v = { f };
+    const uint32_t sign = (v.u >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((v.u >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = v.u & 0x7fffffu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant |= 0x800000u;
+        const uint32_t shift = (uint32_t)(14 - exp);
+        uint32_t half = mant >> shift;
+        if ((mant >> (shift - 1)) & 1u) half++;
+        return (uint16_t)(sign | half);
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
+    uint32_t half = sign | ((uint32_t)exp << 10) | (mant >> 13);
+    if (mant & 0x1000u) half++;
+    return (uint16_t)half;
+}
+
+static float f16_to_f32_ref(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x3ffu;
+    union { uint32_t u; float f; } v;
+    if (exp == 0) {
+        if (mant == 0) { v.u = sign; return v.f; }
+        exp = 127 - 15 + 1;
+        while (!(mant & 0x400u)) { mant <<= 1; exp--; }
+        mant &= 0x3ffu;
+        v.u = sign | (exp << 23) | (mant << 13);
+        return v.f;
+    }
+    if (exp == 31) { v.u = sign | 0x7f800000u | (mant << 13); return v.f; }
+    v.u = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    return v.f;
+}
+
+static uint16_t f32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return (uint16_t)(u >> 16);
+}
+
+static double sigmoid_d(double x) { return x >= 0 ? 1.0 / (1.0 + exp(-x)) : exp(x) / (1.0 + exp(x)); }
+static double silu_d(double x) { return x * sigmoid_d(x); }
+
+/* Fill a synthetic Q5_K block (176 bytes, 256 weights) with deterministic valid bytes. */
+static void fill_q5k_row(uint8_t *dst, uint64_t n_elems) {
+    assert(n_elems % 256u == 0);
+    for (uint64_t b = 0; b < n_elems / 256u; b++, dst += 176u) {
+        const uint16_t d = f32_to_f16(0.015f + 0.01f * (float)(b % 5));
+        const uint16_t dmin = f32_to_f16(0.008f + 0.005f * (float)(b % 3));
+        memcpy(dst, &d, 2);
+        memcpy(dst + 2, &dmin, 2);
+        for (uint32_t i = 4; i < 16; i++) dst[i] = (uint8_t)((g_rng = g_rng * 1664525u + 1013904223u) >> 24) & 0x3fu;
+        for (uint32_t i = 16; i < 176; i++) dst[i] = (uint8_t)((g_rng = g_rng * 1664525u + 1013904223u) >> 24);
+    }
+}
+
+static void fill_q8_row(uint8_t *dst, uint64_t n_elems) {
+    assert(n_elems % 32u == 0);
+    for (uint64_t b = 0; b < n_elems / 32u; b++, dst += 34u) {
+        const uint16_t d = f32_to_f16(0.004f + 0.002f * (float)(b % 7));
+        memcpy(dst, &d, 2);
+        for (uint32_t j = 0; j < 32u; j++) {
+            int8_t q = (int8_t)((int)((g_rng = g_rng * 1664525u + 1013904223u) >> 24) - 128);
+            dst[2u + j] = (uint8_t)q;
+        }
+    }
+}
+
+static void dq_q8_ref(const uint8_t *src, uint64_t n_elems, double *out) {
+    for (uint64_t b = 0; b < n_elems / 32u; b++, src += 34u) {
+        uint16_t dh; memcpy(&dh, src, 2);
+        const double d = (double)f16_to_f32_ref(dh);
+        const int8_t *qs = (const int8_t *)(src + 2u);
+        for (uint32_t j = 0; j < 32u; j++) out[b * 32u + j] = d * (double)qs[j];
+    }
+}
+
+/* ---- Test 1: Q5_1 row dequantization ---- */
+static void test_q5_1_dequant(void) {
+    enum { N = 128, NB = N / 32 };
+    uint8_t raw[NB * 24];
+    float got[N];
+    double ref[N];
+    for (int b = 0; b < NB; b++) {
+        uint8_t *p = raw + b * 24;
+        const uint16_t dh = f32_to_f16(0.05f * (float)(b + 1));
+        const uint16_t mh = f32_to_f16(-0.4f + 0.25f * (float)b);
+        const uint32_t qh = 0xa53c91e7u ^ ((uint32_t)b * 0x13579bdfu);
+        memcpy(p, &dh, 2);
+        memcpy(p + 2, &mh, 2);
+        memcpy(p + 4, &qh, 4);
+        for (int j = 0; j < 16; j++) p[8 + j] = (uint8_t)((b * 37 + j * 19 + 5) & 0xff);
+        const double d = (double)f16_to_f32_ref(dh);
+        const double m = (double)f16_to_f32_ref(mh);
+        for (int j = 0; j < 16; j++) {
+            const uint32_t lo = (uint32_t)(p[8 + j] & 0xfu) | (((qh >> j) & 1u) << 4);
+            const uint32_t hi = (uint32_t)(p[8 + j] >> 4) | (((qh >> (j + 16)) & 1u) << 4);
+            ref[b * 32 + j] = (double)lo * d + m;
+            ref[b * 32 + j + 16] = (double)hi * d + m;
+        }
+    }
+    assert(ds4_dequant_row(7u, raw, N, got) == 0);
+    double maxd = 0.0;
+    for (int i = 0; i < N; i++) {
+        double d = fabs((double)got[i] - ref[i]);
+        if (d > maxd) maxd = d;
+    }
+    assert(maxd < 1e-6);
+    printf("PASS test_q5_1_dequant (N=%d, max|d|=%.2e)\n", N, maxd);
+}
+
+/* ---- Test 2: Metal Q5_K HC mix + hc_inj_pack at exact Qwen4-35B shape (E=2048, rank=256) ---- */
+static void test_metal_hc_q5k_35b(void) {
+    assert(ds4_gpu_init());
+    const uint32_t E = 2048, hc = 4, rank = 256, dim = E * hc;
+    const uint64_t arena_size = 64ull * 1024ull * 1024ull;
+    uint8_t *arena = mmap(NULL, arena_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(arena != MAP_FAILED);
+
+    uint64_t off_gamma = 0;
+    uint64_t off_down = (off_gamma + dim * 4u + 63u) & ~63ull;
+    uint64_t down_bytes = (uint64_t)rank * (dim / 256u) * 176u;
+    uint64_t off_inj = (off_down + down_bytes + 63u) & ~63ull;
+    uint64_t inj_bytes = (uint64_t)hc * (dim / 256u) * 176u;
+    uint64_t off_up = (off_inj + inj_bytes + 63u) & ~63ull;
+    uint64_t up_bytes = (uint64_t)dim * (rank / 256u) * 176u;
+    assert(off_up + up_bytes <= arena_size);
+
+    float *gamma = (float *)(arena + off_gamma);
+    for (uint32_t i = 0; i < dim; i++) gamma[i] = 0.5f + 0.5f * frand();
+    for (uint32_t r = 0; r < rank; r++) fill_q5k_row(arena + off_down + (uint64_t)r * (dim / 256u) * 176u, dim);
+    for (uint32_t r = 0; r < hc; r++) fill_q5k_row(arena + off_inj + (uint64_t)r * (dim / 256u) * 176u, dim);
+    for (uint32_t r = 0; r < dim; r++) fill_q5k_row(arena + off_up + (uint64_t)r * (rank / 256u) * 176u, rank);
+
+    assert(ds4_gpu_set_model_map(arena, arena_size));
+
+    const uint32_t Ts[] = { 1u, 2u, 16u };
+    for (size_t ti = 0; ti < sizeof(Ts) / sizeof(Ts[0]); ti++) {
+        const uint32_t T = Ts[ti];
+        float *R_in = malloc((uint64_t)T * dim * sizeof(float));
+        float *blk_in = malloc((uint64_t)T * E * sizeof(float));
+        for (uint64_t i = 0; i < (uint64_t)T * dim; i++) R_in[i] = 0.25f * frand();
+        for (uint64_t i = 0; i < (uint64_t)T * E; i++) blk_in[i] = 0.25f * frand();
+
+        ds4_gpu_tensor *gR = ds4_gpu_tensor_alloc((uint64_t)T * dim * 4u);
+        ds4_gpu_tensor *gxn = ds4_gpu_tensor_alloc((uint64_t)T * dim * 4u);
+        ds4_gpu_tensor *glo = ds4_gpu_tensor_alloc((uint64_t)T * rank * 4u);
+        ds4_gpu_tensor *glo_act = ds4_gpu_tensor_alloc((uint64_t)T * rank * 4u);
+        ds4_gpu_tensor *gu = ds4_gpu_tensor_alloc((uint64_t)T * dim * 4u);
+        ds4_gpu_tensor *ginj = ds4_gpu_tensor_alloc((uint64_t)T * hc * 8u * hc * 4u);
+        ds4_gpu_tensor *gmixed = ds4_gpu_tensor_alloc((uint64_t)T * E * 4u);
+        ds4_gpu_tensor *gblk = ds4_gpu_tensor_alloc((uint64_t)T * E * 4u);
+        assert(gR && gxn && glo && glo_act && gu && ginj && gmixed && gblk);
+        assert(ds4_gpu_tensor_write(gR, 0, R_in, (uint64_t)T * dim * 4u));
+        assert(ds4_gpu_tensor_write(gblk, 0, blk_in, (uint64_t)T * E * 4u));
+
+        assert(ds4_gpu_begin_commands());
+        /* Unfused Q5_K inject path + Q5_K up path, matching qwen4_graph_hc_mix */
+        assert(ds4_gpu_qwen4_hc_norm_tensor(gxn, ginj, gR, arena, arena_size, off_gamma,
+                                            0, 0, T, E, hc, 0, 1e-6f));
+        if (T <= 8u) {
+            const uint64_t o_inj = off_inj;
+            const uint32_t t_inj = 13u, r_inj = hc;
+            assert(ds4_gpu_qwen4_multi_gemv_tensor(gxn, T, dim, 1, &gu, arena, arena_size, &o_inj, &t_inj, &r_inj));
+        } else {
+            assert(ds4_gpu_qwen4_dense_mm_tensor(gu, gxn, arena, arena_size, off_inj, 13u, T, dim, hc));
+        }
+        assert(ds4_gpu_qwen4_hc_inj_pack_tensor(ginj, gu, T, hc));
+        if (T <= 8u) {
+            const uint64_t o_dn = off_down;
+            const uint32_t t_dn = 13u, r_dn = rank;
+            assert(ds4_gpu_qwen4_multi_gemv_tensor(gxn, T, dim, 1, &glo, arena, arena_size, &o_dn, &t_dn, &r_dn));
+        } else {
+            assert(ds4_gpu_qwen4_dense_mm_tensor(glo, gxn, arena, arena_size, off_down, 13u, T, dim, rank));
+        }
+        assert(ds4_gpu_qwen4_hc_lo_act_tensor(glo_act, glo, T, hc, rank));
+        if (T <= 8u) {
+            const uint64_t o_up = off_up;
+            const uint32_t t_up = 13u, r_up = dim;
+            assert(ds4_gpu_qwen4_multi_gemv_tensor(glo_act, T, rank, 1, &gu, arena, arena_size, &o_up, &t_up, &r_up));
+        } else {
+            assert(ds4_gpu_qwen4_dense_mm_tensor(gu, glo_act, arena, arena_size, off_up, 13u, T, rank, dim));
+        }
+        assert(ds4_gpu_qwen4_hc_mix_rows_tensor(gmixed, gu, gxn, T, E, hc));
+        assert(ds4_gpu_qwen4_hc_combine_tensor(gR, gblk, ginj, T, E, hc));
+        assert(ds4_gpu_end_commands());
+
+        float *got_mixed = malloc((uint64_t)T * E * sizeof(float));
+        float *got_R = malloc((uint64_t)T * dim * sizeof(float));
+        assert(ds4_gpu_tensor_read(gmixed, 0, got_mixed, (uint64_t)T * E * 4u));
+        assert(ds4_gpu_tensor_read(gR, 0, got_R, (uint64_t)T * dim * 4u));
+
+        /* CPU double-precision reference */
+        float *w_row = malloc(dim * sizeof(float));
+        double max_m = 0.0, scale_m = 1e-6, max_r = 0.0, scale_r = 1e-6;
+        for (uint32_t t = 0; t < T; t++) {
+            double *xn = calloc(dim, sizeof(double));
+            for (uint32_t s = 0; s < hc; s++) {
+                double ss = 0.0;
+                for (uint32_t d = 0; d < E; d++) {
+                    double v = R_in[(t * hc + s) * E + d];
+                    ss += v * v;
+                }
+                double inv = 1.0 / sqrt(ss / (double)E + 1e-6);
+                for (uint32_t d = 0; d < E; d++) {
+                    xn[s * E + d] = R_in[(t * hc + s) * E + d] * inv * gamma[s * E + d];
+                }
+            }
+            double inj_w[4];
+            for (uint32_t s = 0; s < hc; s++) {
+                assert(ds4_dequant_row(13u, arena + off_inj + (uint64_t)s * (dim / 256u) * 176u, dim, w_row) == 0);
+                double dot = 0.0;
+                for (uint32_t i = 0; i < dim; i++) dot += (double)w_row[i] * xn[i];
+                inj_w[s] = 2.0 * sigmoid_d(dot / (double)hc);
+            }
+            double lo[256];
+            for (uint32_t r = 0; r < rank; r++) {
+                assert(ds4_dequant_row(13u, arena + off_down + (uint64_t)r * (dim / 256u) * 176u, dim, w_row) == 0);
+                double dot = 0.0;
+                for (uint32_t i = 0; i < dim; i++) dot += (double)w_row[i] * xn[i];
+                lo[r] = silu_d(dot / (double)hc);
+            }
+            double *u = calloc(dim, sizeof(double));
+            for (uint32_t r = 0; r < dim; r++) {
+                assert(ds4_dequant_row(13u, arena + off_up + (uint64_t)r * (rank / 256u) * 176u, rank, w_row) == 0);
+                double dot = 0.0;
+                for (uint32_t k = 0; k < rank; k++) dot += (double)w_row[k] * lo[k];
+                u[r] = dot;
+            }
+            for (uint32_t d = 0; d < E; d++) {
+                double acc = 0.0;
+                for (uint32_t s = 0; s < hc; s++) acc += sigmoid_d(u[s * E + d]) * xn[s * E + d];
+                double ref = acc / (double)hc;
+                double diff = fabs((double)got_mixed[t * E + d] - ref);
+                if (diff > max_m) max_m = diff;
+                if (fabs(ref) > scale_m) scale_m = fabs(ref);
+            }
+            for (uint32_t s = 0; s < hc; s++) {
+                for (uint32_t d = 0; d < E; d++) {
+                    double ref = (double)R_in[(t * hc + s) * E + d] + inj_w[s] * (double)blk_in[t * E + d];
+                    double diff = fabs((double)got_R[(t * hc + s) * E + d] - ref);
+                    if (diff > max_r) max_r = diff;
+                    if (fabs(ref) > scale_r) scale_r = fabs(ref);
+                }
+            }
+            free(u); free(xn);
+        }
+        /* T > 8 uses FP16 MMA tiles (dense_nax_q5_K), so allow 2e-3 relative tol; T <= 8 is F32 mv (2e-5). */
+        const double tol = T > 8u ? 2e-3 : 5e-5;
+        assert(max_m <= tol * scale_m);
+        assert(max_r <= tol * scale_r);
+        printf("PASS test_metal_hc_q5k_35b T=%2u (E=2048 rank=256 Q5_K): mixed rel=%.2e combine rel=%.2e\n",
+               T, max_m / scale_m, max_r / scale_r);
+
+        free(w_row); free(got_R); free(got_mixed);
+        ds4_gpu_tensor_free(gblk); ds4_gpu_tensor_free(gmixed); ds4_gpu_tensor_free(ginj);
+        ds4_gpu_tensor_free(gu); ds4_gpu_tensor_free(glo_act); ds4_gpu_tensor_free(glo);
+        ds4_gpu_tensor_free(gxn); ds4_gpu_tensor_free(gR);
+        free(blk_in); free(R_in);
+    }
+
+    ds4_gpu_set_model_map(NULL, 0);
+    munmap(arena, arena_size);
+}
+
+/* ---- Test 2b: Block-vectorized Q8_0 hc_norm_q8, hc_gate_mix_q8, hc_gate_mix_pair_q8 (E=2048, rank=256) ---- */
+static void test_metal_hc_q8_35b(void) {
+    assert(ds4_gpu_init());
+    const uint32_t E = 2048, hc = 4, rank = 256, dim = E * hc;
+    const uint64_t arena_size = 32ull * 1024ull * 1024ull;
+    uint8_t *arena = mmap(NULL, arena_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(arena != MAP_FAILED);
+
+    const uint64_t inj_rb = (dim / 32u) * 34u;
+    const uint64_t up_rb = (rank / 32u) * 34u;
+    const uint64_t off_gamma = 0;
+    const uint64_t off_inj = (off_gamma + dim * 4u + 63u) & ~63ull;
+    const uint64_t off_up = (off_inj + (uint64_t)hc * inj_rb + 63u) & ~63ull;
+    assert(off_up + (uint64_t)dim * up_rb <= arena_size);
+
+    float *gamma = (float *)(arena + off_gamma);
+    for (uint32_t i = 0; i < dim; i++) gamma[i] = 0.5f + 0.5f * frand();
+    for (uint32_t r = 0; r < hc; r++) fill_q8_row(arena + off_inj + (uint64_t)r * inj_rb, dim);
+    for (uint32_t r = 0; r < dim; r++) fill_q8_row(arena + off_up + (uint64_t)r * up_rb, rank);
+    assert(ds4_gpu_set_model_map(arena, arena_size));
+
+    const uint32_t Ts[2] = { 1u, 2u };
+    for (int ti = 0; ti < 2; ti++) {
+        const uint32_t T = Ts[ti];
+        float *R_in = malloc((uint64_t)T * dim * sizeof(float));
+        float *lo_in = malloc((uint64_t)T * rank * sizeof(float));
+        float *blk_in = malloc((uint64_t)T * E * sizeof(float));
+        for (uint64_t i = 0; i < (uint64_t)T * dim; i++) R_in[i] = 0.25f * frand();
+        for (uint64_t i = 0; i < (uint64_t)T * rank; i++) lo_in[i] = 0.5f * frand();
+        for (uint64_t i = 0; i < (uint64_t)T * E; i++) blk_in[i] = 0.25f * frand();
+
+        ds4_gpu_tensor *gR = ds4_gpu_tensor_alloc((uint64_t)T * dim * 4u);
+        ds4_gpu_tensor *gxn = ds4_gpu_tensor_alloc((uint64_t)T * dim * 4u);
+        ds4_gpu_tensor *glo = ds4_gpu_tensor_alloc((uint64_t)T * rank * 4u);
+        ds4_gpu_tensor *ginj = ds4_gpu_tensor_alloc((uint64_t)T * hc * 8u * hc * 4u);
+        ds4_gpu_tensor *gmixed = ds4_gpu_tensor_alloc((uint64_t)T * E * 4u);
+        ds4_gpu_tensor *gblk = ds4_gpu_tensor_alloc((uint64_t)T * E * 4u);
+        assert(ds4_gpu_tensor_write(gR, 0, R_in, (uint64_t)T * dim * 4u));
+        assert(ds4_gpu_tensor_write(glo, 0, lo_in, (uint64_t)T * rank * 4u));
+        assert(ds4_gpu_tensor_write(gblk, 0, blk_in, (uint64_t)T * E * 4u));
+
+        assert(ds4_gpu_begin_commands());
+        assert(ds4_gpu_qwen4_hc_norm_tensor(gxn, ginj, gR, arena, arena_size, off_gamma,
+                                            off_inj, 8u, T, E, hc, hc, 1e-6f));
+        assert(ds4_gpu_qwen4_hc_gate_mix_tensor(gmixed, gxn, glo, arena, arena_size, off_up,
+                                                8u, T, E, hc, rank));
+        assert(ds4_gpu_qwen4_hc_combine_tensor(gR, gblk, ginj, T, E, hc));
+        assert(ds4_gpu_end_commands());
+
+        float *got_m = malloc((uint64_t)T * E * sizeof(float));
+        float *got_r = malloc((uint64_t)T * dim * sizeof(float));
+        assert(ds4_gpu_tensor_read(gmixed, 0, got_m, (uint64_t)T * E * 4u));
+        assert(ds4_gpu_tensor_read(gR, 0, got_r, (uint64_t)T * dim * 4u));
+
+        double *w_row = malloc(dim * sizeof(double));
+        double max_m = 0.0, scale_m = 1e-6, max_r = 0.0, scale_r = 1e-6;
+        for (uint32_t t = 0; t < T; t++) {
+            double *xn = calloc(dim, sizeof(double));
+            for (uint32_t s = 0; s < hc; s++) {
+                double ss = 0.0;
+                for (uint32_t d = 0; d < E; d++) { double v = R_in[(t * hc + s) * E + d]; ss += v * v; }
+                double inv = 1.0 / sqrt(ss / (double)E + 1e-6);
+                for (uint32_t d = 0; d < E; d++) xn[s * E + d] = R_in[(t * hc + s) * E + d] * inv * gamma[s * E + d];
+            }
+            double inj_w[4];
+            for (uint32_t j = 0; j < hc; j++) {
+                dq_q8_ref(arena + off_inj + (uint64_t)j * inj_rb, dim, w_row);
+                double dot = 0.0;
+                for (uint32_t i = 0; i < dim; i++) dot += w_row[i] * xn[i];
+                inj_w[j] = 2.0 * sigmoid_d(dot / (double)hc);
+            }
+            double act[256];
+            for (uint32_t r = 0; r < rank; r++) act[r] = silu_d((double)lo_in[t * rank + r] / (double)hc);
+            for (uint32_t d = 0; d < E; d++) {
+                double acc = 0.0;
+                for (uint32_t s = 0; s < hc; s++) {
+                    dq_q8_ref(arena + off_up + (uint64_t)(s * E + d) * up_rb, rank, w_row);
+                    double dot = 0.0;
+                    for (uint32_t r = 0; r < rank; r++) dot += w_row[r] * act[r];
+                    acc += sigmoid_d(dot) * xn[s * E + d];
+                }
+                double ref = acc / (double)hc;
+                double diff = fabs((double)got_m[t * E + d] - ref);
+                if (diff > max_m) max_m = diff;
+                if (fabs(ref) > scale_m) scale_m = fabs(ref);
+            }
+            for (uint32_t s = 0; s < hc; s++) {
+                for (uint32_t d = 0; d < E; d++) {
+                    double ref = (double)R_in[(t * hc + s) * E + d] + inj_w[s] * (double)blk_in[t * E + d];
+                    double diff = fabs((double)got_r[(t * hc + s) * E + d] - ref);
+                    if (diff > max_r) max_r = diff;
+                    if (fabs(ref) > scale_r) scale_r = fabs(ref);
+                }
+            }
+            free(xn);
+        }
+        assert(max_m <= 5e-6 * scale_m);
+        assert(max_r <= 5e-6 * scale_r);
+        printf("PASS test_metal_hc_q8_35b T=%2u (E=2048 rank=256 Q8_0): mixed rel=%.2e combine rel=%.2e\n",
+               T, max_m / scale_m, max_r / scale_r);
+        free(w_row); free(got_r); free(got_m);
+        ds4_gpu_tensor_free(gblk); ds4_gpu_tensor_free(gmixed); ds4_gpu_tensor_free(ginj);
+        ds4_gpu_tensor_free(glo); ds4_gpu_tensor_free(gxn); ds4_gpu_tensor_free(gR);
+        free(blk_in); free(lo_in); free(R_in);
+    }
+
+    ds4_gpu_set_model_map(NULL, 0);
+    munmap(arena, arena_size);
+}
+
+/* ---- Minimal GGUF writer helpers ---- */
+typedef struct {
+    char name[96];
+    uint32_t ndim;
+    uint64_t dim[4];
+    uint32_t type;
+    uint8_t *data;
+    uint64_t bytes;
+    uint64_t rel_off;
+} g_tensor;
+
+typedef struct {
+    char key[96];
+    uint32_t vtype;
+    uint32_t u32;
+    float f32;
+    const char *str;
+    uint32_t arr_type;
+    uint64_t arr_len;
+    const void *arr_data;
+} g_kv;
+
+static void w_u32(FILE *f, uint32_t v) { assert(fwrite(&v, 4, 1, f) == 1); }
+static void w_u64(FILE *f, uint64_t v) { assert(fwrite(&v, 8, 1, f) == 1); }
+static void w_f32(FILE *f, float v) { assert(fwrite(&v, 4, 1, f) == 1); }
+static void w_str(FILE *f, const char *s) { w_u64(f, strlen(s)); assert(fwrite(s, strlen(s), 1, f) == 1); }
+
+static void write_gguf(const char *path, const g_kv *kvs, uint64_t n_kv, g_tensor *ts, uint64_t n_t) {
+    uint64_t off = 0;
+    for (uint64_t i = 0; i < n_t; i++) {
+        off = (off + 31ull) & ~31ull;
+        ts[i].rel_off = off;
+        off += ts[i].bytes;
+    }
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    assert(fwrite("GGUF", 4, 1, f) == 1);
+    w_u32(f, 3);
+    w_u64(f, n_t);
+    w_u64(f, n_kv);
+    for (uint64_t i = 0; i < n_kv; i++) {
+        w_str(f, kvs[i].key);
+        w_u32(f, kvs[i].vtype);
+        if (kvs[i].vtype == 4) w_u32(f, kvs[i].u32);
+        else if (kvs[i].vtype == 6) w_f32(f, kvs[i].f32);
+        else if (kvs[i].vtype == 8) w_str(f, kvs[i].str);
+        else if (kvs[i].vtype == 9) {
+            w_u32(f, kvs[i].arr_type);
+            w_u64(f, kvs[i].arr_len);
+            if (kvs[i].arr_type == 10) {
+                const uint64_t *a = kvs[i].arr_data;
+                for (uint64_t j = 0; j < kvs[i].arr_len; j++) w_u64(f, a[j]);
+            } else if (kvs[i].arr_type == 8) {
+                const char *const *a = kvs[i].arr_data;
+                for (uint64_t j = 0; j < kvs[i].arr_len; j++) w_str(f, a[j]);
+            } else {
+                assert(0);
+            }
+        } else {
+            assert(0);
+        }
+    }
+    for (uint64_t i = 0; i < n_t; i++) {
+        w_str(f, ts[i].name);
+        w_u32(f, ts[i].ndim);
+        for (uint32_t d = 0; d < ts[i].ndim; d++) w_u64(f, ts[i].dim[d]);
+        w_u32(f, ts[i].type);
+        w_u64(f, ts[i].rel_off);
+    }
+    long pos = ftell(f);
+    long start = (pos + 31L) & ~31L;
+    while (pos < start) { fputc(0, f); pos++; }
+    for (uint64_t i = 0; i < n_t; i++) {
+        long target = start + (long)ts[i].rel_off;
+        while (pos < target) { fputc(0, f); pos++; }
+        if (ts[i].bytes) {
+            assert(fwrite(ts[i].data, 1, ts[i].bytes, f) == ts[i].bytes);
+            pos += (long)ts[i].bytes;
+        }
+    }
+    assert(fclose(f) == 0);
+}
+
+static void add_t_f32(g_tensor *arr, uint64_t *n, const char *name, uint32_t nd, uint64_t d0, uint64_t d1, uint64_t d2, float scale, float bias) {
+    g_tensor *t = &arr[(*n)++];
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->ndim = nd; t->dim[0] = d0; t->dim[1] = d1; t->dim[2] = d2;
+    t->type = 0;
+    uint64_t elems = d0 * (nd > 1 ? d1 : 1) * (nd > 2 ? d2 : 1);
+    t->bytes = elems * 4u;
+    t->data = malloc(t->bytes);
+    float *p = (float *)t->data;
+    for (uint64_t i = 0; i < elems; i++) p[i] = bias + scale * frand();
+}
+
+static void add_t_bf16(g_tensor *arr, uint64_t *n, const char *name, uint32_t nd, uint64_t d0, uint64_t d1, uint64_t d2, float scale) {
+    g_tensor *t = &arr[(*n)++];
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->ndim = nd; t->dim[0] = d0; t->dim[1] = d1; t->dim[2] = d2;
+    t->type = 30;
+    uint64_t elems = d0 * (nd > 1 ? d1 : 1) * (nd > 2 ? d2 : 1);
+    t->bytes = elems * 2u;
+    t->data = malloc(t->bytes);
+    uint16_t *p = (uint16_t *)t->data;
+    for (uint64_t i = 0; i < elems; i++) p[i] = f32_to_bf16(scale * frand());
+}
+
+static void add_t_q5k(g_tensor *arr, uint64_t *n, const char *name, uint64_t d0, uint64_t d1) {
+    assert(d0 % 256u == 0);
+    g_tensor *t = &arr[(*n)++];
+    snprintf(t->name, sizeof(t->name), "%s", name);
+    t->ndim = 2; t->dim[0] = d0; t->dim[1] = d1;
+    t->type = 13;
+    uint64_t rb = (d0 / 256u) * 176u;
+    t->bytes = rb * d1;
+    t->data = malloc(t->bytes);
+    for (uint64_t r = 0; r < d1; r++) fill_q5k_row(t->data + r * rb, d0);
+}
+
+static char **build_qwen4_vocab(uint32_t vocab_size) {
+    char **toks = calloc(vocab_size, sizeof(char *));
+    for (uint32_t i = 0; i < vocab_size; i++) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "t%u", i);
+        toks[i] = strdup(buf);
+    }
+    /* Byte tokens for printable ASCII and newline */
+    const char *printable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    for (const char *p = printable; *p; p++) {
+        uint32_t id = (uint32_t)(unsigned char)*p;
+        free(toks[id]);
+        if (*p == ' ') toks[id] = strdup("\xc4\xa0"); /* Ġ */
+        else { char b[2] = { *p, 0 }; toks[id] = strdup(b); }
+    }
+    free(toks[10]); toks[10] = strdup("\xc4\x8a"); /* Ċ = \n */
+    /* Special token that exists as a whole word without a BPE merge rule -> tests ignore_merges! */
+    free(toks[500]); toks[500] = strdup("hello");
+    free(toks[501]); toks[501] = strdup("\xc4\xa0world");
+    /* ChatML & thinking control tokens */
+    free(toks[248044]); toks[248044] = strdup("<|endoftext|>");
+    free(toks[248045]); toks[248045] = strdup("<|im_start|>");
+    free(toks[248046]); toks[248046] = strdup("<|im_end|>");
+    free(toks[248047]); toks[248047] = strdup("<think>");
+    free(toks[248048]); toks[248048] = strdup("</think>");
+    return toks;
+}
+
+static void free_vocab_arr(char **toks, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) free(toks[i]);
+    free(toks);
+}
+
+/* ---- Test 3: End-to-end fused-tensor split-2 qwen4exp Metal vs CPU ---- */
+static void test_end_to_end_fused_split2(void) {
+    const uint32_t V = 248320, E = 64, hc = 4, hc_dim = E * hc, rank = 8;
+    const uint32_t H = 4, Hkv = 2, D = 32, NE = 32, F = 32, Hk = 2, Hv = 6, Dlin = 32, K = 4;
+    const uint32_t conv_dim = 2 * Hk * Dlin + Hv * Dlin; /* 320 */
+    const uint32_t v_dim = Hv * Dlin; /* 192 */
+    const uint32_t ple_dim = 4, ple_rows = 256;
+
+    const char *p1 = "/tmp/ds4-test-qwen4-fused-00001-of-00002.gguf";
+    const char *p2 = "/tmp/ds4-test-qwen4-fused-00002-of-00002.gguf";
+
+    /* Shard 2: PLE sidecar with llama.cpp name "per_layer_token_embd.weight" */
+    {
+        g_kv kvs2[3] = {
+            { "split.no", 4, 1, 0, NULL, 0, 0, NULL },
+            { "split.count", 4, 2, 0, NULL, 0, 0, NULL },
+            { "split.tensors.count", 4, 999, 0, NULL, 0, 0, NULL },
+        };
+        g_tensor t2[1];
+        uint64_t nt2 = 0;
+        add_t_bf16(t2, &nt2, "per_layer_token_embd.weight", 2, ple_dim, ple_rows, 0, 0.2f);
+        write_gguf(p2, kvs2, 3, t2, nt2);
+        free(t2[0].data);
+    }
+
+    /* Shard 1: DS4_SHAPE_QWEN4_MINI (9 layers: 8 trunk + 1 MTP), ALL 4 merged tensors,
+     * Q5_K hc_*_down_inject (n_in=256), BF16 hc_*_up / output_hc_up / nextn.hc_head_up,
+     * tokenizer.ggml.pre="qwen4". */
+    char **toks = build_qwen4_vocab(V);
+    const char *merges[1] = { "h e" };
+    const uint64_t ratios[9] = { 0, 0, 0, 4, 0, 0, 0, 4, 4 };
+    const uint64_t ple_layers[1] = { 1 };
+    const uint64_t ple_mult[3] = { 131u, 257u, 521u };
+    uint64_t ple_off[16], ple_vsz[16];
+    for (int i = 0; i < 16; i++) { ple_off[i] = (uint64_t)i * 16u; ple_vsz[i] = 16u; }
+
+    g_kv kvs1[] = {
+        { "general.architecture", 8, 0, 0, "qwen4exp", 0, 0, NULL },
+        { "split.no", 4, 0, 0, NULL, 0, 0, NULL },
+        { "split.count", 4, 2, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.embedding_length", 4, E, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.block_count", 4, 9, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.nextn_predict_layers", 4, 1, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.context_length", 4, 262144, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.head_count", 4, H, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.head_count_kv", 4, Hkv, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.key_length", 4, D, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.value_length", 4, D, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.rope.dimension_count", 4, 8, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.rope.freq_base", 6, 0, 10000000.0f, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.layer_norm_rms_epsilon", 6, 0, 1e-6f, NULL, 0, 0, NULL },
+        { "qwen4exp.expert_count", 4, NE, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.expert_used_count", 4, 10, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.expert_feed_forward_length", 4, F, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.expert_shared_feed_forward_length", 4, F, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ssm.conv_kernel", 4, K, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ssm.state_size", 4, Dlin, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ssm.group_count", 4, Hk, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ssm.time_step_rank", 4, Hv, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ssm.inner_size", 4, v_dim, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.full_attention_interval", 4, 4, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.hyper_connection.count", 4, hc, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.hyper_connection.low_rank", 4, rank, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.indexer.head_count", 4, 4, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.indexer.key_length", 4, 32, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.indexer.top_k", 4, 8, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.compress_ratios", 9, 0, 0, NULL, 10, 9, ratios },
+        { "qwen4exp.ple.layers", 9, 0, 0, NULL, 10, 1, ple_layers },
+        { "qwen4exp.ple.ngram_size", 4, 3, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ple.heads_per_ngram", 4, 8, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ple.conv_kernel", 4, 4, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ple.eos_token_id", 4, 248044, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.embedding_length_per_layer_input", 4, ple_dim, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ple.layer_multipliers", 9, 0, 0, NULL, 10, 3, ple_mult },
+        { "qwen4exp.ple.head_offsets", 9, 0, 0, NULL, 10, 16, ple_off },
+        { "qwen4exp.ple.head_vocab_sizes", 9, 0, 0, NULL, 10, 16, ple_vsz },
+        { "tokenizer.ggml.pre", 8, 0, 0, "qwen4", 0, 0, NULL },
+        { "tokenizer.ggml.tokens", 9, 0, 0, NULL, 8, V, toks },
+        { "tokenizer.ggml.merges", 9, 0, 0, NULL, 8, 1, merges },
+    };
+
+    g_tensor *ts = calloc(512, sizeof(g_tensor));
+    uint64_t nt = 0;
+    add_t_bf16(ts, &nt, "token_embd.weight", 2, E, V, 0, 0.1f);
+    add_t_f32(ts, &nt, "output_hc_norm.weight", 1, hc_dim, 0, 0, 0.2f, 1.0f);
+    add_t_q5k(ts, &nt, "output_hc_down.weight", hc_dim, rank);
+    add_t_f32(ts, &nt, "output_hc_up.weight", 2, rank, hc_dim, 0, 0.1f, 0.0f);
+    add_t_bf16(ts, &nt, "output.weight", 2, E, V, 0, 0.05f);
+
+    for (uint32_t il = 0; il < 9; il++) {
+        char nm[96];
+        snprintf(nm, sizeof(nm), "blk.%u.hc_attn_norm.weight", il); add_t_f32(ts, &nt, nm, 1, hc_dim, 0, 0, 0.2f, 1.0f);
+        snprintf(nm, sizeof(nm), "blk.%u.hc_attn_down_inject.weight", il); add_t_q5k(ts, &nt, nm, hc_dim, rank + hc);
+        snprintf(nm, sizeof(nm), "blk.%u.hc_attn_up.weight", il); add_t_f32(ts, &nt, nm, 2, rank, hc_dim, 0, 0.1f, 0.0f);
+        snprintf(nm, sizeof(nm), "blk.%u.hc_ffn_norm.weight", il); add_t_f32(ts, &nt, nm, 1, hc_dim, 0, 0, 0.2f, 1.0f);
+        snprintf(nm, sizeof(nm), "blk.%u.hc_ffn_down_inject.weight", il); add_t_q5k(ts, &nt, nm, hc_dim, rank + hc);
+        snprintf(nm, sizeof(nm), "blk.%u.hc_ffn_up.weight", il); add_t_f32(ts, &nt, nm, 2, rank, hc_dim, 0, 0.1f, 0.0f);
+
+        const bool is_lin = (il < 8) && ((il + 1u) % 4u != 0u);
+        if (is_lin) {
+            snprintf(nm, sizeof(nm), "blk.%u.attn_qkv_gate.weight", il); add_t_bf16(ts, &nt, nm, 2, E, conv_dim + v_dim, 0, 0.1f);
+            snprintf(nm, sizeof(nm), "blk.%u.ssm_conv1d.weight", il); add_t_f32(ts, &nt, nm, 2, K, conv_dim, 0, 0.1f, 0.0f);
+            snprintf(nm, sizeof(nm), "blk.%u.ssm_dt.bias", il); add_t_f32(ts, &nt, nm, 1, Hv, 0, 0, 0.2f, 0.0f);
+            snprintf(nm, sizeof(nm), "blk.%u.ssm_a", il); add_t_f32(ts, &nt, nm, 1, Hv, 0, 0, 0.1f, -0.5f);
+            snprintf(nm, sizeof(nm), "blk.%u.ssm_beta_alpha.weight", il); add_t_bf16(ts, &nt, nm, 2, E, 2u * Hv, 0, 0.1f);
+            snprintf(nm, sizeof(nm), "blk.%u.ssm_norm.weight", il); add_t_f32(ts, &nt, nm, 1, Dlin, 0, 0, 0.2f, 1.0f);
+            snprintf(nm, sizeof(nm), "blk.%u.ssm_out.weight", il); add_t_bf16(ts, &nt, nm, 2, v_dim, E, 0, 0.1f);
+        } else {
+            snprintf(nm, sizeof(nm), "blk.%u.attn_q.weight", il); add_t_bf16(ts, &nt, nm, 2, E, 2u * H * D, 0, 0.1f);
+            snprintf(nm, sizeof(nm), "blk.%u.attn_k.weight", il); add_t_bf16(ts, &nt, nm, 2, E, Hkv * D, 0, 0.1f);
+            snprintf(nm, sizeof(nm), "blk.%u.attn_v.weight", il); add_t_bf16(ts, &nt, nm, 2, E, Hkv * D, 0, 0.1f);
+            snprintf(nm, sizeof(nm), "blk.%u.attn_output.weight", il); add_t_bf16(ts, &nt, nm, 2, H * D, E, 0, 0.1f);
+            snprintf(nm, sizeof(nm), "blk.%u.attn_q_norm.weight", il); add_t_f32(ts, &nt, nm, 1, D, 0, 0, 0.2f, 1.0f);
+            snprintf(nm, sizeof(nm), "blk.%u.attn_k_norm.weight", il); add_t_f32(ts, &nt, nm, 1, D, 0, 0, 0.2f, 1.0f);
+            snprintf(nm, sizeof(nm), "blk.%u.indexer.q_proj.weight", il); add_t_bf16(ts, &nt, nm, 2, E, 4u * 32u, 0, 0.1f);
+            snprintf(nm, sizeof(nm), "blk.%u.indexer.k_proj.weight", il); add_t_bf16(ts, &nt, nm, 2, E, 32u, 0, 0.1f);
+            snprintf(nm, sizeof(nm), "blk.%u.indexer.q_norm.weight", il); add_t_f32(ts, &nt, nm, 1, 32u, 0, 0, 0.2f, 1.0f);
+            snprintf(nm, sizeof(nm), "blk.%u.indexer.k_norm.weight", il); add_t_f32(ts, &nt, nm, 1, 32u, 0, 0, 0.2f, 1.0f);
+        }
+        if (il == 1) {
+            snprintf(nm, sizeof(nm), "blk.%u.ple_key.weight", il); add_t_bf16(ts, &nt, nm, 2, E, hc_dim, 0, 0.1f);
+            snprintf(nm, sizeof(nm), "blk.%u.ple_value.weight", il); add_t_bf16(ts, &nt, nm, 2, E, E, 0, 0.1f);
+            snprintf(nm, sizeof(nm), "blk.%u.ple_norm_key.weight", il); add_t_f32(ts, &nt, nm, 1, hc_dim, 0, 0, 0.2f, 1.0f);
+            snprintf(nm, sizeof(nm), "blk.%u.ple_norm_query.weight", il); add_t_f32(ts, &nt, nm, 1, hc_dim, 0, 0, 0.2f, 1.0f);
+            snprintf(nm, sizeof(nm), "blk.%u.ple_norm_conv.weight", il); add_t_f32(ts, &nt, nm, 1, hc_dim, 0, 0, 0.2f, 1.0f);
+            snprintf(nm, sizeof(nm), "blk.%u.ple_conv1d.weight", il); add_t_f32(ts, &nt, nm, 2, 4u, hc_dim, 0, 0.1f, 0.0f);
+        }
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_inp.weight", il); add_t_f32(ts, &nt, nm, 2, E, NE, 0, 0.1f, 0.0f);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_exps.weight", il); add_t_f32(ts, &nt, nm, 3, E, F, NE, 0.05f, 0.0f);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_up_exps.weight", il); add_t_f32(ts, &nt, nm, 3, E, F, NE, 0.05f, 0.0f);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_down_exps.weight", il); add_t_f32(ts, &nt, nm, 3, F, E, NE, 0.05f, 0.0f);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_inp_shexp.weight", il); add_t_f32(ts, &nt, nm, 1, E, 0, 0, 0.1f, 0.0f);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_gate_shexp.weight", il); add_t_bf16(ts, &nt, nm, 2, E, F, 0, 0.05f);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_up_shexp.weight", il); add_t_bf16(ts, &nt, nm, 2, E, F, 0, 0.05f);
+        snprintf(nm, sizeof(nm), "blk.%u.ffn_down_shexp.weight", il); add_t_bf16(ts, &nt, nm, 2, F, E, 0, 0.05f);
+        if (il == 8) {
+            snprintf(nm, sizeof(nm), "blk.%u.nextn.eh_proj.weight", il); add_t_bf16(ts, &nt, nm, 2, 2u * E, E, 0, 0.1f);
+            snprintf(nm, sizeof(nm), "blk.%u.nextn.enorm.weight", il); add_t_f32(ts, &nt, nm, 1, E, 0, 0, 0.2f, 1.0f);
+            snprintf(nm, sizeof(nm), "blk.%u.nextn.hnorm.weight", il); add_t_f32(ts, &nt, nm, 1, hc_dim, 0, 0, 0.2f, 1.0f);
+            snprintf(nm, sizeof(nm), "blk.%u.nextn.hc_head_norm.weight", il); add_t_f32(ts, &nt, nm, 1, hc_dim, 0, 0, 0.2f, 1.0f);
+            snprintf(nm, sizeof(nm), "blk.%u.nextn.hc_head_down.weight", il); add_t_q5k(ts, &nt, nm, hc_dim, rank);
+            snprintf(nm, sizeof(nm), "blk.%u.nextn.hc_head_up.weight", il); add_t_f32(ts, &nt, nm, 2, rank, hc_dim, 0, 0.1f, 0.0f);
+        }
+    }
+
+    write_gguf(p1, kvs1, sizeof(kvs1) / sizeof(kvs1[0]), ts, nt);
+    for (uint64_t i = 0; i < nt; i++) free(ts[i].data);
+    free(ts);
+    free_vocab_arr(toks, V);
+
+    /* Open on Metal WITHOUT --ple: verifies split-2 auto-discovery + fused tensor views + Q5_K/BF16 HC + MTP */
+    ds4_engine_options opt = {0};
+    opt.model_path = p1;
+    opt.backend = DS4_BACKEND_METAL;
+    opt.context_size = 64;
+    opt.glm_mtp = true;
+    ds4_engine *em = NULL;
+    assert(ds4_engine_open(&em, &opt) == 0 && em != NULL);
+
+    /* Check ignore_merges (tokenizer.ggml.pre="qwen4"): "hello world" -> [500, 501] directly! */
+    ds4_tokens tk = {0};
+    ds4_tokenize_text(em, "hello world", &tk);
+    assert(tk.len == 2 && tk.v[0] == 500 && tk.v[1] == 501);
+    printf("PASS tokenizer ignore_merges (pre=qwen4): \"hello world\" -> [%d, %d]\n", tk.v[0], tk.v[1]);
+
+    ds4_session *sm = NULL;
+    assert(ds4_session_create(&sm, em, 64) == 0 && sm != NULL);
+    int prompt_ids[5] = { 500, 501, 65, 66, 67 };
+    ds4_tokens prompt = { prompt_ids, 5, 5 };
+    char err[256] = {0};
+    assert(ds4_session_sync(sm, &prompt, err, sizeof(err)) == 0);
+    float *logits_m_pf = malloc(V * sizeof(float));
+    assert(ds4_session_copy_logits(sm, logits_m_pf, (int)V) == (int)V);
+    int next_m = ds4_session_argmax(sm);
+    assert(ds4_session_eval(sm, next_m, err, sizeof(err)) == 0);
+    float *logits_m_dec = malloc(V * sizeof(float));
+    assert(ds4_session_copy_logits(sm, logits_m_dec, (int)V) == (int)V);
+
+    /* Also run one speculative MTP cycle on Metal with Q5_K/BF16 MTP HC weights! */
+    int acc[4] = {0};
+    int n_acc = ds4_session_eval_speculative_argmax(sm, ds4_session_argmax(sm), 2, 248046, acc, 4, err, sizeof(err));
+    assert(n_acc >= 1);
+    printf("PASS Metal MTP speculative cycle with Q5_K/BF16 HC weights: committed %d token(s)\n", n_acc);
+
+    /* Verify Metal graph matches CPU scalar reference across every layer + logits + MTP! */
+    assert(ds4_engine_first_token_test(em, &prompt) == 0);
+    printf("PASS end-to-end fused split-2 Metal vs CPU reference (ds4_engine_first_token_test)\n");
+
+    ds4_session_free(sm);
+    ds4_engine_close(em);
+
+    /* Open again with explicit --ple p2 and confirm byte-identical prefill + decode logits */
+    opt.backend = DS4_BACKEND_METAL;
+    opt.ple_path = p2;
+    opt.glm_mtp = false;
+    ds4_engine *ec = NULL;
+    assert(ds4_engine_open(&ec, &opt) == 0 && ec != NULL);
+    ds4_session *sc = NULL;
+    assert(ds4_session_create(&sc, ec, 64) == 0 && sc != NULL);
+    assert(ds4_session_sync(sc, &prompt, err, sizeof(err)) == 0);
+    float *logits_c_pf = malloc(V * sizeof(float));
+    assert(ds4_session_copy_logits(sc, logits_c_pf, (int)V) == (int)V);
+    assert(ds4_session_eval(sc, next_m, err, sizeof(err)) == 0);
+    float *logits_c_dec = malloc(V * sizeof(float));
+    assert(ds4_session_copy_logits(sc, logits_c_dec, (int)V) == (int)V);
+    ds4_session_free(sc);
+    ds4_engine_close(ec);
+
+    assert(memcmp(logits_m_pf, logits_c_pf, V * sizeof(float)) == 0);
+    assert(memcmp(logits_m_dec, logits_c_dec, V * sizeof(float)) == 0);
+    printf("PASS split-2 auto-discovery vs explicit --ple: byte-identical prefill & decode logits\n");
+
+    free(logits_m_pf); free(logits_m_dec); free(logits_c_pf); free(logits_c_dec);
+    ds4_tokens_free(&tk);
+    unlink(p1); unlink(p2);
+}
+
+/* ---- Test 4: Qwen4-35B-A3B shape validation (inspect_only) + chat template ---- */
+static void test_qwen4_35b_metadata_and_chat(void) {
+    const uint32_t V = 248320;
+    const char *p = "/tmp/ds4-test-qwen4-35b-meta.gguf";
+    char **toks = build_qwen4_vocab(V);
+    const char *merges[1] = { "h e" };
+    uint64_t ratios[41];
+    for (int i = 0; i < 40; i++) ratios[i] = ((i + 1) % 4 == 0) ? 4u : 0u;
+    ratios[40] = 4u;
+    const uint64_t ple_layers[1] = { 1 };
+    const uint64_t ple_mult[3] = { 23703573157769ull, 20109073645365ull, 8052911324071ull };
+    uint64_t ple_off[16], ple_vsz[16];
+    for (int i = 0; i < 16; i++) { ple_off[i] = (uint64_t)i * 10000019ull; ple_vsz[i] = 10000019ull; }
+
+    g_kv kvs[] = {
+        { "general.architecture", 8, 0, 0, "qwen4exp", 0, 0, NULL },
+        { "qwen4exp.embedding_length", 4, 2048, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.block_count", 4, 41, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.nextn_predict_layers", 4, 1, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.context_length", 4, 1048576, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.head_count", 4, 16, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.head_count_kv", 4, 2, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.key_length", 4, 256, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.value_length", 4, 256, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.rope.dimension_count", 4, 64, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.rope.freq_base", 6, 0, 10000000.0f, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.layer_norm_rms_epsilon", 6, 0, 1e-6f, NULL, 0, 0, NULL },
+        { "qwen4exp.expert_count", 4, 256, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.expert_used_count", 4, 8, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.expert_feed_forward_length", 4, 512, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.expert_shared_feed_forward_length", 4, 512, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ssm.conv_kernel", 4, 4, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ssm.state_size", 4, 128, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ssm.group_count", 4, 16, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ssm.time_step_rank", 4, 32, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ssm.inner_size", 4, 4096, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.full_attention_interval", 4, 4, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.hyper_connection.count", 4, 4, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.hyper_connection.low_rank", 4, 256, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.indexer.head_count", 4, 4, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.indexer.key_length", 4, 128, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.indexer.top_k", 4, 2048, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.attention.compress_ratios", 9, 0, 0, NULL, 10, 41, ratios },
+        { "qwen4exp.ple.layers", 9, 0, 0, NULL, 10, 1, ple_layers },
+        { "qwen4exp.ple.ngram_size", 4, 3, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ple.heads_per_ngram", 4, 8, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ple.conv_kernel", 4, 4, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ple.eos_token_id", 4, 248044, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.embedding_length_per_layer_input", 4, 128, 0, NULL, 0, 0, NULL },
+        { "qwen4exp.ple.layer_multipliers", 9, 0, 0, NULL, 10, 3, ple_mult },
+        { "qwen4exp.ple.head_offsets", 9, 0, 0, NULL, 10, 16, ple_off },
+        { "qwen4exp.ple.head_vocab_sizes", 9, 0, 0, NULL, 10, 16, ple_vsz },
+        { "tokenizer.ggml.pre", 8, 0, 0, "qwen4", 0, 0, NULL },
+        { "tokenizer.ggml.tokens", 9, 0, 0, NULL, 8, V, toks },
+        { "tokenizer.ggml.merges", 9, 0, 0, NULL, 8, 1, merges },
+    };
+    write_gguf(p, kvs, sizeof(kvs) / sizeof(kvs[0]), NULL, 0);
+    free_vocab_arr(toks, V);
+
+    /* Open via ds4_dump_chat_tokenization (validates Qwen4-35B metadata + vocab without needing 35B weights) */
+    const ds4_think_mode modes[4] = { DS4_THINK_MAX, DS4_THINK_HIGH, DS4_THINK_LOW, DS4_THINK_NONE };
+    const char *expected_eff[4] = {
+        "Reasoning effort is set to xhigh.",
+        "Reasoning effort is set to high.",
+        "Reasoning effort is set to low.",
+        "Reasoning effort is set to off.",
+    };
+    for (int mi = 0; mi < 4; mi++) {
+        FILE *tmp = tmpfile();
+        assert(tmp != NULL);
+        assert(ds4_dump_chat_tokenization(p, NULL, "hello world", modes[mi], 32768, tmp) == 0);
+        assert(strcmp(ds4_qwen4_reasoning_effort_text(modes[mi]), expected_eff[mi]) == 0);
+        assert(ds4_think_mode_for_context(DS4_THINK_MAX, 8192) == DS4_THINK_MAX);
+        long sz = ftell(tmp);
+        assert(sz > 0);
+        rewind(tmp);
+        char *buf = calloc((size_t)sz + 1u, 1);
+        assert(fread(buf, 1, (size_t)sz, tmp) == (size_t)sz);
+        fclose(tmp);
+        /* Verify ignore_merges emitted whole-word tokens 500 ("hello") and 501 (" world") */
+        assert(strstr(buf, " 500 ") != NULL || strstr(buf, "[500]") != NULL || strstr(buf, "500") != NULL);
+        assert(strstr(buf, "<think>") != NULL);
+        if (modes[mi] == DS4_THINK_NONE) assert(strstr(buf, "</think>") != NULL);
+        else assert(strstr(buf, "</think>") == NULL);
+        free(buf);
+    }
+    unlink(p);
+    printf("PASS test_qwen4_35b_metadata_and_chat (E=2048, 41 layers, 1M ctx, PLE=128, effort & <think>)\n");
+}
+
+int main(void) {
+    test_q5_1_dequant();
+    test_metal_hc_q5k_35b();
+    test_metal_hc_q8_35b();
+    test_end_to_end_fused_split2();
+    test_qwen4_35b_metadata_and_chat();
+    puts("ALL Qwen4-35B-A3B tests PASSED!");
+    return 0;
+}

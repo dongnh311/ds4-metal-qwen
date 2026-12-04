@@ -1613,6 +1613,17 @@ __global__ void hc_lo(float *dst, const float *src, uint64_t n, unsigned hc) {
     if (i < n) dst[i] = silu(src[i] / hc);
 }
 
+__global__ void hc_inj_pack(float *inj_part, const float *dot, uint64_t total, unsigned hc) {
+    const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const unsigned per_tok = hc * 8u * hc;
+    const uint64_t tok = i / per_tok;
+    const unsigned rem = (unsigned)(i % per_tok);
+    const unsigned src = rem / hc;
+    const unsigned j = rem % hc;
+    inj_part[i] = (src == 0u) ? dot[tok * hc + j] : 0.0f;
+}
+
 __global__ void hc_rows(float *dst, const float *up, const float *xn, unsigned E, unsigned hc) {
     const unsigned d = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (d >= E) return;
@@ -1928,6 +1939,16 @@ extern "C" int ds4_gpu_qwen4_hc_mix_rows_tensor(ds4_gpu_tensor *dst,
         !tensor(up, (uint64_t)T * hc * E * 4) || !tensor(xn, (uint64_t)T * hc * E * 4)) return 0;
     hc_rows<<<dim3((E + 255) / 256, T), 256, 0, cuda_decode_stream()>>>(
         (float *)dst->ptr, (const float *)up->ptr, (const float *)xn->ptr, E, hc);
+    return launched();
+}
+
+extern "C" int ds4_gpu_qwen4_hc_inj_pack_tensor(ds4_gpu_tensor *inj_part,
+        const ds4_gpu_tensor *dot, uint32_t T, uint32_t hc) {
+    using namespace qwen4_cuda;
+    const uint64_t total = (uint64_t)T * hc * 8u * hc;
+    if (!T || !hc || hc > 4 || !tensor(dot, (uint64_t)T * hc * 4) || !tensor(inj_part, total * 4)) return 0;
+    hc_inj_pack<<<(total + 255) / 256, 256, 0, cuda_decode_stream()>>>(
+        (float *)inj_part->ptr, (const float *)dot->ptr, total, hc);
     return launched();
 }
 
