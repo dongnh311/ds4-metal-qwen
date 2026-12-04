@@ -61986,7 +61986,8 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
     sub_seal(SUB_HC_NORM);
     ok = ok && qwen4_gemv(g->lo, m, down, g->xn, T);
     sub_seal(SUB_HC_DOWN);
-    if (!qwen4_hc_fast_type(up->type) || (T > 8u && up->type != DS4_TENSOR_Q8_0)) {
+    if (!qwen4_hc_fast_type(up->type) || (T > 8u && up->type != DS4_TENSOR_Q8_0) ||
+        (T >= 32u && up->type == DS4_TENSOR_Q8_0)) {
         /* unfused up projection over activated low-rank rows */
         ok = ok && ds4_gpu_qwen4_hc_lo_act_tensor(g->hc_lo_act, g->lo, T, DS4_N_HC, DS4_N_HC_LOWRANK) &&
              qwen4_gemv(g->hc_u, m, up, g->hc_lo_act, T) &&

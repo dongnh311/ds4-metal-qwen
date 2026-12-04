@@ -20628,6 +20628,11 @@ int ds4_gpu_matmul_q8_0_tensor(
     return ds4_gpu_matmul_q8_0_tensor_impl(out, model_map, model_size, weight_offset, in_dim, out_dim, x, n_tok, false);
 }
 
+static int ds4_gpu_qwen4_hc_down_q8_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, uint64_t n_tok);
+
 int ds4_gpu_qwen4_matmul_q8_0_tensor(
         ds4_gpu_tensor       *out,
         const void             *model_map,
@@ -20638,6 +20643,14 @@ int ds4_gpu_qwen4_matmul_q8_0_tensor(
         const ds4_gpu_tensor *x,
         uint64_t                n_tok) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (n_tok >= 1u && n_tok <= 2u && (in_dim % 256u) == 0u && in_dim >= 4096u &&
+        ds4_gpu_device_is_m5_apple_silicon() && getenv("DS4_QWEN4_NO_HC_DOWN_Q8") == NULL) {
+        const uint64_t max_out = ds4_gpu_env_u64("DS4_QWEN4_HC_DOWN_Q8_MAX_OUT", 2048u, 0u, 65536u);
+        if (out_dim <= max_out) {
+            return ds4_gpu_qwen4_hc_down_q8_tensor(out, model_map, model_size, weight_offset,
+                                                   in_dim, out_dim, x, n_tok);
+        }
+    }
     return ds4_gpu_matmul_q8_0_tensor_impl(out, model_map, model_size, weight_offset, in_dim, out_dim, x, n_tok,
         ds4_gpu_device_name_contains("M3 Ultra"));
 }
@@ -51995,6 +52008,10 @@ enum {
     QWEN4_K_MOE_MID,
     QWEN4_K_MOE_MID_Q4K,
     QWEN4_K_MOE_MID_Q4K_NR1,
+    QWEN4_K_MOE_MID_Q5K_NR1,
+    QWEN4_K_MOE_MID_Q5K_NR2,
+    QWEN4_K_MOE_MID_IQ4XS_NR1,
+    QWEN4_K_MOE_MID_IQ4XS_NR2,
     QWEN4_K_MOE_DOWN,
     QWEN4_K_MOE_DOWN_MXFP4_PF,
     QWEN4_K_MOE_MID_ADDR,
@@ -52013,6 +52030,10 @@ enum {
     QWEN4_K_MOE_DOWN_Q4K_ADDR_NR4,
     QWEN4_K_MOE_DOWN_Q2K_ADDR_NR2,
     QWEN4_K_MOE_DOWN_Q2K_ADDR_NR4,
+    QWEN4_K_MOE_DOWN_Q5K_NR2,
+    QWEN4_K_MOE_DOWN_Q5K_NR4,
+    QWEN4_K_MOE_DOWN_Q6K_NR2,
+    QWEN4_K_MOE_DOWN_Q6K_NR4,
     QWEN4_K_MOE_MID_Q4K_GROUPED,
     QWEN4_K_MOE_DOWN_MXFP4_GROUPED,
     QWEN4_K_MOE_REDUCE,
@@ -52102,6 +52123,7 @@ enum {
     QWEN4_K_QWEN35_ATTN_FLASH_NAX,
     QWEN4_K_QWEN35_ATTN_FLASH_NAX_SPLIT,
     QWEN4_K_MOE_REDUCE_V4,
+    QWEN4_K_HC_DOWN_Q8,
     QWEN4_K_COUNT,
 };
 
@@ -52171,6 +52193,10 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_mid",
     "kernel_qwen4_moe_mid_q4k",
     "kernel_qwen4_moe_mid_q4k_nr1",
+    "kernel_qwen4_moe_mid_q5k_nr1",
+    "kernel_qwen4_moe_mid_q5k_nr2",
+    "kernel_qwen4_moe_mid_iq4xs_nr1",
+    "kernel_qwen4_moe_mid_iq4xs_nr2",
     "kernel_qwen4_moe_down",
     "kernel_qwen4_moe_down_mxfp4_pf",
     "kernel_qwen4_moe_mid_addr",
@@ -52189,6 +52215,10 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_down_q4k_addr_nr4",
     "kernel_qwen4_moe_down_q2k_addr_nr2",
     "kernel_qwen4_moe_down_q2k_addr_nr4",
+    "kernel_qwen4_moe_down_q5k_nr2",
+    "kernel_qwen4_moe_down_q5k_nr4",
+    "kernel_qwen4_moe_down_q6k_nr2",
+    "kernel_qwen4_moe_down_q6k_nr4",
     "kernel_qwen4_moe_mid_q4k_grouped",
     "kernel_qwen4_moe_down_mxfp4_grouped",
     "kernel_qwen4_moe_reduce",
@@ -52278,6 +52308,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen35_attn_flash_nax",
     "kernel_qwen35_attn_flash_nax_split",
     "kernel_qwen4_moe_reduce_v4",
+    "kernel_qwen4_hc_down_q8",
 };
 
 typedef struct {
@@ -52371,7 +52402,7 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
         id<MTLComputePipelineState> pipeline = nil;
         if (kernel == QWEN4_K_MOE_MID || kernel == QWEN4_K_MOE_DOWN || kernel == QWEN4_K_MOE_DOWN_MXFP4_PF ||
             kernel == QWEN4_K_MOE_MID_ADDR || kernel == QWEN4_K_MOE_DOWN_ADDR ||
-            (kernel >= QWEN4_K_MOE_MID_IQ2_NR1 && kernel <= QWEN4_K_MOE_DOWN_Q2K_ADDR_NR4)) {
+            (kernel >= QWEN4_K_MOE_MID_IQ2_NR1 && kernel <= QWEN4_K_MOE_DOWN_Q6K_NR4)) {
             const qwen4_moe_args *a = args;
             const bool specialize = qwen4_moe_mv_specialize(a->weight_type);
             const uint32_t values[] = {a->weight_type, a->shared_type, specialize ? a->in_dim : 0u, specialize ? qwen4_moe_mv_rows() : 0u};
@@ -52622,7 +52653,8 @@ int ds4_gpu_qwen4_hc_norm_tensor(
         if (reuse_env != NULL && strcmp(reuse_env, "1") == 0) {
             reuse = true;
         } else if (reuse_env == NULL || strcmp(reuse_env, "0") != 0) {
-            reuse = n_tokens >= 8192u && (n_embd == 2560u || n_embd == 2048u) && n_hc == 4u && n_inject == 4u &&
+            const uint32_t min_reuse = (n_embd == 2048u && weight_type == 8u && ds4_gpu_device_is_m5_apple_silicon()) ? 512u : 8192u;
+            reuse = n_tokens >= min_reuse && (n_embd == 2560u || n_embd == 2048u) && n_hc == 4u && n_inject == 4u &&
                     (ds4_gpu_device_name_contains("M3 Ultra") || ds4_gpu_device_is_m5_apple_silicon());
         }
     }
@@ -52662,8 +52694,8 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
                                        QWEN4_K_HC_GATE_MIX_Q8);
     /* More independent output rows share the activated inputs in MTP.
      * Keep the per-row lane mapping and reduction order unchanged. */
-    const uint32_t default_nsg = n_embd == 2560u && n_rank == 320u &&
-        ds4_gpu_device_name_contains("M3 Ultra") ? 16u : 4u;
+    const uint32_t default_nsg = (n_embd == 2560u && n_rank == 320u && ds4_gpu_device_name_contains("M3 Ultra")) ? 16u
+        : (weight_type == 8u && n_embd == 2048u && n_rank == 256u && ds4_gpu_device_is_m5_apple_silicon()) ? 8u : 4u;
     const uint32_t nsg = pair ?
         (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_HC_PAIR_NSG", default_nsg, 1u, 16u) : 4u;
     const NSUInteger tg_mem = pair ? (NSUInteger)n_rank * 2u * sizeof(float)
@@ -52671,6 +52703,26 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
     return qwen4_dispatch(kernel, &args, sizeof(args), b, 4,
                           MTLSizeMake((n_embd + nsg - 1u) / nsg, pair ? 1u : n_tokens, 1), MTLSizeMake(nsg * 32u, 1, 1),
                           tg_mem);
+}
+
+static int ds4_gpu_qwen4_hc_down_q8_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, uint64_t n_tok) {
+    const uint64_t row_bytes = (in_dim / 32u) * 34u;
+    struct { uint32_t in_dim, out_dim, n_tokens, row_bytes; } args = {
+        (uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)n_tok, (uint32_t)row_bytes
+    };
+    qwen4_bind b[3];
+    if (n_tok == 0 || n_tok > 2u || out_dim == 0 || (in_dim % 256u) != 0u ||
+        !qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, out_dim * row_bytes, "hc down q8") ||
+        !qwen4_bind_tensor(&b[1], x, n_tok * in_dim * sizeof(float), "hc down q8 input") ||
+        !qwen4_bind_tensor(&b[2], out, n_tok * out_dim * sizeof(float), "hc down q8 output")) {
+        return 0;
+    }
+    return qwen4_dispatch(QWEN4_K_HC_DOWN_Q8, &args, sizeof(args), b, 3,
+                          MTLSizeMake((NSUInteger)((out_dim + 1u) / 2u), 1, 1),
+                          MTLSizeMake(128, 1, 1), 0);
 }
 
 int ds4_gpu_qwen4_hc_combine_tensor(
@@ -54466,26 +54518,33 @@ int ds4_gpu_qwen4_moe_mid_tensor(
         b[6] = b[1];
     }
     const bool q4k = weight_type == 12u && getenv("DS4_QWEN4_NO_Q4K_MID") == NULL;
+    const bool fused_q5k_iq4xs = (weight_type == 13u || weight_type == 23u) &&
+        (in_dim % 256u) == 0 && getenv("DS4_QWEN4_NO_Q4K_MID") == NULL &&
+        ds4_gpu_device_is_m5_apple_silicon();
     const bool m3_ultra = q4k && ds4_gpu_device_name_contains("M3 Ultra");
     /* One row per SIMD group improves both single-token decode and the
      * two-token MTP verifier on M3 Ultra without changing dot-product order.
      * M5 measured the single-token case with four groups per threadgroup and
      * the two-row MTP passes with four. */
-    const bool m5_single = q4k && (n_tokens <= 2u || (n_tokens == 3u && g_qwen4_verify_rows_exact)) &&
+    const bool m5_single = (q4k || fused_q5k_iq4xs) && (n_tokens <= 2u || (n_tokens == 3u && g_qwen4_verify_rows_exact)) &&
         ds4_gpu_device_is_m5_apple_silicon();
     const uint32_t default_nr = (m3_ultra && n_tokens <= 2u) || m5_single ? 1u : 2u;
-    const bool specialize = !q4k && qwen4_moe_mv_specialize(weight_type);
-    const uint64_t nr_env = q4k ?
+    const bool specialize = !q4k && !fused_q5k_iq4xs && qwen4_moe_mv_specialize(weight_type);
+    const uint64_t nr_env = (q4k || fused_q5k_iq4xs) ?
         ds4_gpu_env_u64("DS4_QWEN4_Q4K_MID_NR", default_nr, 1u, UINT64_MAX) :
         (specialize ? qwen4_moe_mv_rows() : 2u);
-    const uint32_t nr = nr_env >= 1u && nr_env <= (q4k ? 2u : 4u) ? (uint32_t)nr_env : default_nr;
+    const uint32_t nr = nr_env >= 1u && nr_env <= ((q4k || fused_q5k_iq4xs) ? 2u : 4u) ? (uint32_t)nr_env : default_nr;
     /* NR2 without an NSG override restores the former ordered dispatch. */
     const uint32_t default_nsg = nr != 1u ? 2u : m3_ultra ? 8u : m5_single ? 4u : 2u;
-    const uint32_t nsg = q4k ?
+    const uint32_t nsg = (q4k || fused_q5k_iq4xs) ?
         (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_Q4K_MID_NSG", default_nsg, 1u, 8u) :
         (specialize ? qwen4_moe_mv_groups(weight_type) : 4u);
     uint32_t rows_per_tg = nr * nsg, tg_nsg = nsg;
-    int kernel = !q4k ? QWEN4_K_MOE_MID : nr == 1u ? QWEN4_K_MOE_MID_Q4K_NR1 : QWEN4_K_MOE_MID_Q4K;
+    int kernel = q4k ? (nr == 1u ? QWEN4_K_MOE_MID_Q4K_NR1 : QWEN4_K_MOE_MID_Q4K)
+               : fused_q5k_iq4xs ? (weight_type == 13u
+                     ? (nr == 1u ? QWEN4_K_MOE_MID_Q5K_NR1 : QWEN4_K_MOE_MID_Q5K_NR2)
+                     : (nr == 1u ? QWEN4_K_MOE_MID_IQ4XS_NR1 : QWEN4_K_MOE_MID_IQ4XS_NR2))
+               : QWEN4_K_MOE_MID;
     const uint32_t mr = weight_type == 16u ? qwen4_moe_mr_rows(weight_type) : 0u;
     if (mr) {
         kernel = mr == 4u ? QWEN4_K_MOE_MID_IQ2_NR4 : mr == 2u ? QWEN4_K_MOE_MID_IQ2_NR2 : QWEN4_K_MOE_MID_IQ2_NR1;
@@ -54543,6 +54602,20 @@ int ds4_gpu_qwen4_moe_down_tensor(
         return qwen4_dispatch(kernel, &args, sizeof(args), b, 5,
                               MTLSizeMake((out_dim + mr_rows - 1) / mr_rows, n_out, n_tokens),
                               MTLSizeMake(32u * mr_nsg, 1, 1), 0);
+    }
+    if ((weight_type == 13u || weight_type == 14u) && (ff_dim % 256u) == 0 &&
+        ds4_gpu_device_is_m5_apple_silicon()) {
+        const uint64_t v = ds4_gpu_env_u64("DS4_QWEN4_MOE_MR_DOWN", 4u, 0u, 4u);
+        const uint32_t k_mr = v >= 4u ? 4u : v >= 2u ? 2u : 0u;
+        if (k_mr) {
+            const int kernel = weight_type == 13u
+                ? (k_mr == 4u ? QWEN4_K_MOE_DOWN_Q5K_NR4 : QWEN4_K_MOE_DOWN_Q5K_NR2)
+                : (k_mr == 4u ? QWEN4_K_MOE_DOWN_Q6K_NR4 : QWEN4_K_MOE_DOWN_Q6K_NR2);
+            const uint32_t mr_nsg = qwen4_moe_mr_groups(), mr_rows = k_mr * mr_nsg;
+            return qwen4_dispatch(kernel, &args, sizeof(args), b, 5,
+                                  MTLSizeMake((out_dim + mr_rows - 1) / mr_rows, n_out, n_tokens),
+                                  MTLSizeMake(32u * mr_nsg, 1, 1), 0);
+        }
     }
     return qwen4_dispatch(prefetch ? QWEN4_K_MOE_DOWN_MXFP4_PF : QWEN4_K_MOE_DOWN, &args, sizeof(args), b, 5,
                           MTLSizeMake((out_dim + rows_per_tg - 1) / rows_per_tg, n_out, n_tokens),

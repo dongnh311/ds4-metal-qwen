@@ -3,11 +3,16 @@
   "base": "registry",
   "registry_model": "ivanfioravanti--Qwen3.8-Flash-Next-DS4-IQ2",
   "model": "/Users/dongnh/Documents/GitHub/ds4-metal/gguf/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
-  "args_remove": ["--ple"],
+  "args_remove": [
+    "--ple"
+  ],
   "args_add": [
-    "--vision", "/Users/dongnh/Documents/GitHub/ds4-metal/gguf/Qwen4-35B-A3B/mmproj-F16.gguf",
-    "--dir-steering-file", "/Users/dongnh/orca/workspaces/ds4-metal-data/qwen4-35b-adapter/qwen4-35b-refusal-8-31.f32",
-    "--dir-steering-ffn", "1.0"
+    "--vision",
+    "/Users/dongnh/Documents/GitHub/ds4-metal/gguf/Qwen4-35B-A3B/mmproj-F16.gguf",
+    "--dir-steering-file",
+    "/Users/dongnh/orca/workspaces/ds4-metal-data/qwen4-35b-adapter/qwen4-35b-refusal-8-31.f32",
+    "--dir-steering-ffn",
+    "0.7"
   ],
   "env": {
     "DS4_LOCK_FILE": "/tmp/ds4-qwen4-eval.lock",

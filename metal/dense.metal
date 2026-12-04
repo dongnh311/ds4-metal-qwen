@@ -2095,10 +2095,8 @@ template <typename type4>
 void dequantize_q8_0_t4(device const block_q8_0 *xb, short il, thread type4 & reg) {
     device const int8_t * qs = ((device const int8_t *)xb->qs);
     const float d = xb->d;
-
-    for (int i = 0; i < 4; i++) {
-        reg[i] = (qs[4*(il%4) + i + 16*(il/4)] * d);
-    }
+    const char4 q4 = char4(*(device const packed_char4 *)(qs + 4*(il%4) + 16*(il/4)));
+    reg = type4(q4) * d;
 }
 
 template <typename type4>
