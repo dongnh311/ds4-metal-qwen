@@ -1,0 +1,20 @@
+{
+  "name": "qwen4-35b-udq4km-unc",
+  "base": "registry",
+  "registry_model": "ivanfioravanti--Qwen3.8-Flash-Next-DS4-IQ2",
+  "model": "/Users/dongnh/Documents/GitHub/ds4-metal/gguf/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "args_remove": ["--ple"],
+  "args_add": [
+    "--vision", "/Users/dongnh/Documents/GitHub/ds4-metal/gguf/Qwen4-35B-A3B/mmproj-F16.gguf",
+    "--dir-steering-file", "/Users/dongnh/orca/workspaces/ds4-metal-data/qwen4-35b-adapter/qwen4-35b-refusal-8-31.f32",
+    "--dir-steering-ffn", "1.0"
+  ],
+  "env": {
+    "DS4_LOCK_FILE": "/tmp/ds4-qwen4-eval.lock",
+    "DS4_QWEN4_STREAM_FULL_LAYERS": "",
+    "DS4_QWEN4_PLE_PREFETCH_FULL": "0",
+    "DS4_QWEN4_KV_GROW": "1",
+    "DS4_QWEN4_VISION_REWIND": "1",
+    "DS4_QWEN4_MTP_DRAFT_VOCAB": "/Users/dongnh/.local/share/ai-gateway/ds4-models/Qwen3.8-Flash-Next-draft-vocab-vi-en-code-64k.txt"
+  }
+}
