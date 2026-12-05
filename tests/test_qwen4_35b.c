@@ -1094,7 +1094,7 @@ static void test_metal_moe_35b_kernels(void) {
         assert(map != MAP_FAILED);
         for (uint32_t r = 0; r < OUT_D; r++) fill_quant_row(map + (size_t)r * rb, 8u, IN_D);
         assert(ds4_gpu_set_model_map(map, map_sz) != 0);
-        for (uint32_t T = 1; T <= 2; T++) {
+        for (uint32_t T = 1; T <= 3; T++) {
             float *x = malloc((size_t)T * IN_D * sizeof(float));
             for (uint32_t i = 0; i < T * IN_D; i++) x[i] = 0.25f * frand();
             float *got = calloc((size_t)T * OUT_D, sizeof(float));
@@ -1128,7 +1128,93 @@ static void test_metal_moe_35b_kernels(void) {
         ds4_gpu_set_model_map(NULL, 0);
         munmap(map, map_sz);
     }
-    printf("PASS test_metal_moe_35b_kernels (Q4_K/Q5_K/IQ4_XS mid + Q5_K/Q6_K down + HC down Q8_0, T=1 & T=2)\n");
+    /* Test cooperative K-split F16 HC down GEMV (in_dim=10240, out_dim=320, T=1..3) */
+    {
+        const uint32_t IN_D = 10240, OUT_D = 320;
+        const uint64_t rb = (uint64_t)IN_D * sizeof(uint16_t);
+        const uint64_t map_sz = ((OUT_D * rb + 16383u) & ~16383ULL);
+        uint8_t *map = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        assert(map != MAP_FAILED);
+        uint16_t *wh = (uint16_t *)map;
+        for (uint64_t i = 0; i < (uint64_t)OUT_D * IN_D; i++) wh[i] = f32_to_f16(0.15f * frand());
+        assert(ds4_gpu_set_model_map(map, map_sz) != 0);
+        for (uint32_t T = 1; T <= 3; T++) {
+            float *x = malloc((size_t)T * IN_D * sizeof(float));
+            for (uint32_t i = 0; i < T * IN_D; i++) x[i] = 0.25f * frand();
+            float *got = calloc((size_t)T * OUT_D, sizeof(float));
+            ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc((uint64_t)T * IN_D * sizeof(float));
+            ds4_gpu_tensor *go = ds4_gpu_tensor_alloc((uint64_t)T * OUT_D * sizeof(float));
+            assert(gx && go);
+            assert(ds4_gpu_tensor_write(gx, 0, x, (uint64_t)T * IN_D * sizeof(float)) != 0);
+            assert(ds4_gpu_begin_commands() != 0);
+            assert(ds4_gpu_qwen4_matmul_f16_tensor(go, map, map_sz, 0, IN_D, OUT_D, gx, T) != 0);
+            assert(ds4_gpu_end_commands() != 0);
+            assert(ds4_gpu_tensor_read(go, 0, got, (uint64_t)T * OUT_D * sizeof(float)) != 0);
+            double num = 0.0, den = 0.0, max_abs = 0.0;
+            for (uint32_t t = 0; t < T; t++) {
+                const float *xt = x + (size_t)t * IN_D;
+                for (uint32_t r = 0; r < OUT_D; r++) {
+                    const uint16_t *wr = wh + (size_t)r * IN_D;
+                    double ref = 0.0;
+                    for (uint32_t j = 0; j < IN_D; j++) ref += (double)f16_to_f32_ref(wr[j]) * xt[j];
+                    double d = fabs((double)got[t * OUT_D + r] - ref);
+                    if (d > max_abs) max_abs = d;
+                    num += d * d; den += ref * ref;
+                }
+            }
+            double rel = sqrt(num / (den + 1e-30));
+            printf("  HC down F16  T=%u (%ux%u): rel=%.3e max|d|=%.3e\n", T, IN_D, OUT_D, rel, max_abs);
+            assert(rel < 1e-5);
+            free(x); free(got);
+            ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(go);
+        }
+        ds4_gpu_set_model_map(NULL, 0);
+        munmap(map, map_sz);
+    }
+    /* Test cooperative K-split F32 router GEMV (in_dim=2560, out_dim=512, T=1..3) */
+    {
+        const uint32_t IN_D = 2560, OUT_D = 512;
+        const uint64_t rb = (uint64_t)IN_D * sizeof(float);
+        const uint64_t map_sz = ((OUT_D * rb + 16383u) & ~16383ULL);
+        uint8_t *map = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        assert(map != MAP_FAILED);
+        float *wf = (float *)map;
+        for (uint64_t i = 0; i < (uint64_t)OUT_D * IN_D; i++) wf[i] = 0.15f * frand();
+        assert(ds4_gpu_set_model_map(map, map_sz) != 0);
+        for (uint32_t T = 1; T <= 3; T++) {
+            float *x = malloc((size_t)T * IN_D * sizeof(float));
+            for (uint32_t i = 0; i < T * IN_D; i++) x[i] = 0.25f * frand();
+            float *got = calloc((size_t)T * OUT_D, sizeof(float));
+            ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc((uint64_t)T * IN_D * sizeof(float));
+            ds4_gpu_tensor *go = ds4_gpu_tensor_alloc((uint64_t)T * OUT_D * sizeof(float));
+            assert(gx && go);
+            assert(ds4_gpu_tensor_write(gx, 0, x, (uint64_t)T * IN_D * sizeof(float)) != 0);
+            assert(ds4_gpu_begin_commands() != 0);
+            assert(ds4_gpu_qwen4_matmul_f32_tensor(go, map, map_sz, 0, IN_D, OUT_D, gx, T) != 0);
+            assert(ds4_gpu_end_commands() != 0);
+            assert(ds4_gpu_tensor_read(go, 0, got, (uint64_t)T * OUT_D * sizeof(float)) != 0);
+            double num = 0.0, den = 0.0, max_abs = 0.0;
+            for (uint32_t t = 0; t < T; t++) {
+                const float *xt = x + (size_t)t * IN_D;
+                for (uint32_t r = 0; r < OUT_D; r++) {
+                    const float *wr = wf + (size_t)r * IN_D;
+                    double ref = 0.0;
+                    for (uint32_t j = 0; j < IN_D; j++) ref += (double)wr[j] * xt[j];
+                    double d = fabs((double)got[t * OUT_D + r] - ref);
+                    if (d > max_abs) max_abs = d;
+                    num += d * d; den += ref * ref;
+                }
+            }
+            double rel = sqrt(num / (den + 1e-30));
+            printf("  Router F32   T=%u (%ux%u): rel=%.3e max|d|=%.3e\n", T, IN_D, OUT_D, rel, max_abs);
+            assert(rel < 1e-5);
+            free(x); free(got);
+            ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(go);
+        }
+        ds4_gpu_set_model_map(NULL, 0);
+        munmap(map, map_sz);
+    }
+    printf("PASS test_metal_moe_35b_kernels (Q4_K/Q5_K/IQ4_XS mid + Q5_K/Q6_K down + HC down Q8_0/F16 + Router F32, T=1..3)\n");
 }
 
 int main(void) {

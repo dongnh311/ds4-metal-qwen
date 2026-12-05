@@ -20643,9 +20643,9 @@ int ds4_gpu_qwen4_matmul_q8_0_tensor(
         const ds4_gpu_tensor *x,
         uint64_t                n_tok) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
-    if (n_tok >= 1u && n_tok <= 2u && (in_dim % 256u) == 0u && in_dim >= 4096u &&
+    if (n_tok >= 1u && n_tok <= 3u && (in_dim % 256u) == 0u && in_dim >= 4096u &&
         ds4_gpu_device_is_m5_apple_silicon() && getenv("DS4_QWEN4_NO_HC_DOWN_Q8") == NULL) {
-        const uint64_t max_out = ds4_gpu_env_u64("DS4_QWEN4_HC_DOWN_Q8_MAX_OUT", 2048u, 0u, 65536u);
+        const uint64_t max_out = ds4_gpu_env_u64("DS4_QWEN4_HC_DOWN_Q8_MAX_OUT", 2560u, 0u, 65536u);
         if (out_dim <= max_out) {
             return ds4_gpu_qwen4_hc_down_q8_tensor(out, model_map, model_size, weight_offset,
                                                    in_dim, out_dim, x, n_tok);
@@ -20653,6 +20653,58 @@ int ds4_gpu_qwen4_matmul_q8_0_tensor(
     }
     return ds4_gpu_matmul_q8_0_tensor_impl(out, model_map, model_size, weight_offset, in_dim, out_dim, x, n_tok,
         ds4_gpu_device_name_contains("M3 Ultra"));
+}
+
+static int ds4_gpu_qwen4_hc_down_f16_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, uint64_t n_tok);
+
+int ds4_gpu_qwen4_matmul_f16_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *x,
+        uint64_t                n_tok) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (n_tok >= 1u && n_tok <= 3u && (in_dim % 256u) == 0u && in_dim >= 4096u &&
+        ds4_gpu_device_is_m5_apple_silicon() && getenv("DS4_QWEN4_NO_HC_DOWN_F16") == NULL) {
+        const uint64_t max_out = ds4_gpu_env_u64("DS4_QWEN4_HC_DOWN_F16_MAX_OUT", 2560u, 0u, 65536u);
+        if (out_dim <= max_out) {
+            return ds4_gpu_qwen4_hc_down_f16_tensor(out, model_map, model_size, weight_offset,
+                                                    in_dim, out_dim, x, n_tok);
+        }
+    }
+    return ds4_gpu_matmul_f16_tensor(out, model_map, model_size, weight_offset, in_dim, out_dim, x, n_tok);
+}
+
+static int ds4_gpu_qwen4_router_f32_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, uint64_t n_tok);
+
+int ds4_gpu_qwen4_matmul_f32_tensor(
+        ds4_gpu_tensor       *out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *x,
+        uint64_t                n_tok) {
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (n_tok >= 1u && n_tok <= 3u && (in_dim % 256u) == 0u && in_dim >= 2048u &&
+        ds4_gpu_device_is_m5_apple_silicon() && getenv("DS4_QWEN4_NO_ROUTER_F32") == NULL) {
+        const uint64_t max_out = ds4_gpu_env_u64("DS4_QWEN4_ROUTER_F32_MAX_OUT", 1024u, 0u, 65536u);
+        if (out_dim <= max_out) {
+            return ds4_gpu_qwen4_router_f32_tensor(out, model_map, model_size, weight_offset,
+                                                   in_dim, out_dim, x, n_tok);
+        }
+    }
+    return ds4_gpu_matmul_f32_tensor(out, model_map, model_size, weight_offset, in_dim, out_dim, x, n_tok);
 }
 
 int ds4_gpu_matmul_q8_0_decode_rows_exact_tensor(
@@ -52124,6 +52176,10 @@ enum {
     QWEN4_K_QWEN35_ATTN_FLASH_NAX_SPLIT,
     QWEN4_K_MOE_REDUCE_V4,
     QWEN4_K_HC_DOWN_Q8,
+    QWEN4_K_HC_DOWN_F16,
+    QWEN4_K_ROUTER_F32,
+    QWEN4_K_MOE_MID_IQ2_PAIR,
+    QWEN4_K_MOE_DOWN_Q2K_PAIR,
     QWEN4_K_COUNT,
 };
 
@@ -52309,6 +52365,10 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen35_attn_flash_nax_split",
     "kernel_qwen4_moe_reduce_v4",
     "kernel_qwen4_hc_down_q8",
+    "kernel_qwen4_hc_down_f16",
+    "kernel_qwen4_router_f32",
+    "kernel_qwen4_moe_mid_iq2_pair",
+    "kernel_qwen4_moe_down_q2k_pair",
 };
 
 typedef struct {
@@ -52402,6 +52462,7 @@ static int qwen4_dispatch_resident(int kernel, const void *args, size_t args_len
         id<MTLComputePipelineState> pipeline = nil;
         if (kernel == QWEN4_K_MOE_MID || kernel == QWEN4_K_MOE_DOWN || kernel == QWEN4_K_MOE_DOWN_MXFP4_PF ||
             kernel == QWEN4_K_MOE_MID_ADDR || kernel == QWEN4_K_MOE_DOWN_ADDR ||
+            kernel == QWEN4_K_MOE_MID_IQ2_PAIR || kernel == QWEN4_K_MOE_DOWN_Q2K_PAIR ||
             (kernel >= QWEN4_K_MOE_MID_IQ2_NR1 && kernel <= QWEN4_K_MOE_DOWN_Q6K_NR4)) {
             const qwen4_moe_args *a = args;
             const bool specialize = qwen4_moe_mv_specialize(a->weight_type);
@@ -52653,7 +52714,8 @@ int ds4_gpu_qwen4_hc_norm_tensor(
         if (reuse_env != NULL && strcmp(reuse_env, "1") == 0) {
             reuse = true;
         } else if (reuse_env == NULL || strcmp(reuse_env, "0") != 0) {
-            const uint32_t min_reuse = (n_embd == 2048u && weight_type == 8u && ds4_gpu_device_is_m5_apple_silicon()) ? 512u : 8192u;
+            const uint32_t min_reuse = ((n_embd == 2560u || (n_embd == 2048u && weight_type == 8u)) &&
+                                        ds4_gpu_device_is_m5_apple_silicon()) ? 512u : 8192u;
             reuse = n_tokens >= min_reuse && (n_embd == 2560u || n_embd == 2048u) && n_hc == 4u && n_inject == 4u &&
                     (ds4_gpu_device_name_contains("M3 Ultra") || ds4_gpu_device_is_m5_apple_silicon());
         }
@@ -52695,7 +52757,8 @@ int ds4_gpu_qwen4_hc_gate_mix_tensor(
     /* More independent output rows share the activated inputs in MTP.
      * Keep the per-row lane mapping and reduction order unchanged. */
     const uint32_t default_nsg = (n_embd == 2560u && n_rank == 320u && ds4_gpu_device_name_contains("M3 Ultra")) ? 16u
-        : (weight_type == 8u && n_embd == 2048u && n_rank == 256u && ds4_gpu_device_is_m5_apple_silicon()) ? 8u : 4u;
+        : (((weight_type == 8u && n_embd == 2048u && n_rank == 256u) ||
+            (weight_type == 1u && n_embd == 2560u && n_rank == 320u)) && ds4_gpu_device_is_m5_apple_silicon()) ? 8u : 4u;
     const uint32_t nsg = pair ?
         (uint32_t)ds4_gpu_env_u64("DS4_QWEN4_HC_PAIR_NSG", default_nsg, 1u, 16u) : 4u;
     const NSUInteger tg_mem = pair ? (NSUInteger)n_rank * 2u * sizeof(float)
@@ -52714,13 +52777,53 @@ static int ds4_gpu_qwen4_hc_down_q8_tensor(
         (uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)n_tok, (uint32_t)row_bytes
     };
     qwen4_bind b[3];
-    if (n_tok == 0 || n_tok > 2u || out_dim == 0 || (in_dim % 256u) != 0u ||
+    if (n_tok == 0 || n_tok > 3u || out_dim == 0 || (in_dim % 256u) != 0u ||
         !qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, out_dim * row_bytes, "hc down q8") ||
         !qwen4_bind_tensor(&b[1], x, n_tok * in_dim * sizeof(float), "hc down q8 input") ||
         !qwen4_bind_tensor(&b[2], out, n_tok * out_dim * sizeof(float), "hc down q8 output")) {
         return 0;
     }
     return qwen4_dispatch(QWEN4_K_HC_DOWN_Q8, &args, sizeof(args), b, 3,
+                          MTLSizeMake((NSUInteger)((out_dim + 1u) / 2u), 1, 1),
+                          MTLSizeMake(128, 1, 1), 0);
+}
+
+static int ds4_gpu_qwen4_hc_down_f16_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, uint64_t n_tok) {
+    const uint64_t row_bytes = in_dim * sizeof(uint16_t);
+    struct { uint32_t in_dim, out_dim, n_tokens, row_bytes; } args = {
+        (uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)n_tok, (uint32_t)row_bytes
+    };
+    qwen4_bind b[3];
+    if (n_tok == 0 || n_tok > 3u || out_dim == 0 || (in_dim % 256u) != 0u ||
+        !qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, out_dim * row_bytes, "hc down f16") ||
+        !qwen4_bind_tensor(&b[1], x, n_tok * in_dim * sizeof(float), "hc down f16 input") ||
+        !qwen4_bind_tensor(&b[2], out, n_tok * out_dim * sizeof(float), "hc down f16 output")) {
+        return 0;
+    }
+    return qwen4_dispatch(QWEN4_K_HC_DOWN_F16, &args, sizeof(args), b, 3,
+                          MTLSizeMake((NSUInteger)((out_dim + 1u) / 2u), 1, 1),
+                          MTLSizeMake(128, 1, 1), 0);
+}
+
+static int ds4_gpu_qwen4_router_f32_tensor(
+        ds4_gpu_tensor *out, const void *model_map, uint64_t model_size,
+        uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim,
+        const ds4_gpu_tensor *x, uint64_t n_tok) {
+    const uint64_t row_bytes = in_dim * sizeof(float);
+    struct { uint32_t in_dim, out_dim, n_tokens, row_bytes; } args = {
+        (uint32_t)in_dim, (uint32_t)out_dim, (uint32_t)n_tok, (uint32_t)row_bytes
+    };
+    qwen4_bind b[3];
+    if (n_tok == 0 || n_tok > 3u || out_dim == 0 || (in_dim % 256u) != 0u ||
+        !qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, out_dim * row_bytes, "router f32") ||
+        !qwen4_bind_tensor(&b[1], x, n_tok * in_dim * sizeof(float), "router f32 input") ||
+        !qwen4_bind_tensor(&b[2], out, n_tok * out_dim * sizeof(float), "router f32 output")) {
+        return 0;
+    }
+    return qwen4_dispatch(QWEN4_K_ROUTER_F32, &args, sizeof(args), b, 3,
                           MTLSizeMake((NSUInteger)((out_dim + 1u) / 2u), 1, 1),
                           MTLSizeMake(128, 1, 1), 0);
 }
@@ -52746,7 +52849,7 @@ static bool qwen4_prefill_reuse(uint32_t n_tokens) {
     if (n_tokens <= 8u) return false;
     const int override = ds4_gpu_env_bool("DS4_QWEN4_PREFILL_REUSE");
     return override >= 0 ? override > 0 :
-        n_tokens >= 1024u && ds4_gpu_device_name_contains("M3 Ultra");
+        n_tokens >= 1024u && (ds4_gpu_device_name_contains("M3 Ultra") || ds4_gpu_device_is_m5_apple_silicon());
 }
 
 int ds4_gpu_qwen4_conv_stream_tensor(
@@ -54547,7 +54650,11 @@ int ds4_gpu_qwen4_moe_mid_tensor(
                : QWEN4_K_MOE_MID;
     const uint32_t mr = weight_type == 16u ? qwen4_moe_mr_rows(weight_type) : 0u;
     if (mr) {
-        kernel = mr == 4u ? QWEN4_K_MOE_MID_IQ2_NR4 : mr == 2u ? QWEN4_K_MOE_MID_IQ2_NR2 : QWEN4_K_MOE_MID_IQ2_NR1;
+        if (n_tokens == 2u && mr == 1u && getenv("DS4_QWEN4_NO_IQ2_PAIR") == NULL) {
+            kernel = QWEN4_K_MOE_MID_IQ2_PAIR;
+        } else {
+            kernel = mr == 4u ? QWEN4_K_MOE_MID_IQ2_NR4 : mr == 2u ? QWEN4_K_MOE_MID_IQ2_NR2 : QWEN4_K_MOE_MID_IQ2_NR1;
+        }
         tg_nsg = qwen4_moe_mr_groups();
         rows_per_tg = mr * tg_nsg;
     }
@@ -54596,7 +54703,9 @@ int ds4_gpu_qwen4_moe_down_tensor(
     /* the multi-row down rows take the lane's eight activations whole */
     const uint32_t mr = (ff_dim % 8u) == 0 ? qwen4_moe_mr_rows(weight_type) : 0u;
     if (mr) {
-        const int kernel = weight_type == 12u ? (mr == 4u ? QWEN4_K_MOE_DOWN_Q4K_NR4 : QWEN4_K_MOE_DOWN_Q4K_NR2)
+        const bool q2k_pair = weight_type == 10u && n_tokens == 2u && mr == 4u && getenv("DS4_QWEN4_NO_Q2K_PAIR") == NULL;
+        const int kernel = q2k_pair ? QWEN4_K_MOE_DOWN_Q2K_PAIR
+                         : weight_type == 12u ? (mr == 4u ? QWEN4_K_MOE_DOWN_Q4K_NR4 : QWEN4_K_MOE_DOWN_Q4K_NR2)
                                               : (mr == 4u ? QWEN4_K_MOE_DOWN_Q2K_NR4 : QWEN4_K_MOE_DOWN_Q2K_NR2);
         const uint32_t mr_nsg = qwen4_moe_mr_groups(), mr_rows = mr * mr_nsg;
         return qwen4_dispatch(kernel, &args, sizeof(args), b, 5,
@@ -57042,7 +57151,10 @@ static long qwen4_moe_mm_nax_level(uint32_t type) {
      * 0.20505, Q2 0.30418 vs 0.30346), while it carries the full prefill
      * gain (+48/+51% Q4, +29/+36% Q2).  The compensated level 5 keeps the
      * best absolute NLL and stays one env variable away. */
-    if (!v || !v[0]) return (type == 12u || type == 39u || type == 16u || type == 10u || type == 2u || qwen4_mm_gsq_block(type)) ? 2 : 0;
+    if (!v || !v[0]) {
+        if ((type == 16u || type == 10u) && ds4_gpu_device_is_m5_apple_silicon()) return 1;
+        return (type == 12u || type == 39u || type == 16u || type == 10u || type == 2u || qwen4_mm_gsq_block(type)) ? 2 : 0;
+    }
     return strtol(v, NULL, 10);
 }
 static uint32_t qwen4_moe_mm_nax(uint32_t type) {
