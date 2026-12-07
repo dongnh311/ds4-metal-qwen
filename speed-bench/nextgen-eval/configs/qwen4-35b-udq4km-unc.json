@@ -19,6 +19,7 @@
     "DS4_QWEN4_STREAM_FULL_LAYERS": "",
     "DS4_QWEN4_PLE_PREFETCH_FULL": "0",
     "DS4_QWEN4_KV_GROW": "1",
+    "DS4_QWEN4_KV_Q4": "0",
     "DS4_QWEN4_VISION_REWIND": "1",
     "DS4_QWEN4_MTP_DRAFT_VOCAB": "/Users/dongnh/.local/share/ai-gateway/ds4-models/Qwen3.8-Flash-Next-draft-vocab-vi-en-code-64k.txt"
   }
