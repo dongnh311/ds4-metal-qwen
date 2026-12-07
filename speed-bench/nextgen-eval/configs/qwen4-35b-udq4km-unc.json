@@ -7,6 +7,8 @@
     "--ple"
   ],
   "args_add": [
+    "--ple",
+    "/Users/dongnh/.local/share/ai-gateway/ds4-models/qwen4-35b-a3b/Qwen4-35B-A3B-ngram-Q8_0.gguf",
     "--vision",
     "/Users/dongnh/Documents/GitHub/ds4-metal/gguf/Qwen4-35B-A3B/mmproj-F16.gguf",
     "--dir-steering-file",
