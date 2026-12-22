@@ -12651,7 +12651,17 @@ static bool rewind_point_suffix_continues(const char *tail, const char *suffix) 
     static const char end[] = "<|im_end|>\n";
     if (!suffix) return false;
     if (!strncmp(suffix, assistant, sizeof(assistant) - 1)) return true;
-    if (!tail || strncmp(suffix, user, sizeof(user) - 1)) return false;
+    if (!tail) return false;
+    if (strncmp(suffix, "<|im_start|>", 12)) {
+        /* a point inside a message (a disk checkpoint kept in memory): the rest
+         * of that message is repeated as it is and has been answered */
+        const char *rest = strstr(tail, end);
+        if (!rest) return false;
+        const size_t n = (size_t)(rest - tail) + sizeof(end) - 1;
+        return !strncmp(suffix, tail, n) && !strncmp(suffix + n, assistant, sizeof(assistant) - 1) &&
+               strstr(suffix + n, end) != NULL;
+    }
+    if (strncmp(suffix, user, sizeof(user) - 1)) return false;
     const char *msg = suffix + sizeof(user) - 1;
     const char *stop = strstr(msg, end);
     if (!stop || stop == msg) return false;
@@ -12969,6 +12979,33 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
                                   loaded_path_out,
                                   loaded_ext_flags_out,
                                   req && req->api == API_RESPONSES);
+}
+
+/* Tokens (and text bytes) of the longest disk checkpoint this request starts with, 0 for none. */
+static int kv_cache_text_prefix_tokens(server *s, server_slot *slot, const request *r, size_t *text_len) {
+    *text_len = 0;
+    if (!s->kv.enabled || !r->prompt_text) return 0;
+    const int quant_bits = ds4_engine_routed_quant_bits(s->engine);
+    if (!ds4_kvstore_quant_bits_supported(quant_bits)) return 0;
+    pthread_mutex_lock(&s->kv_mu);
+    const int idx = ds4_kvstore_find_text_prefix_v(&s->kv, r->prompt_text,
+                                                   ds4_engine_model_id(s->engine), quant_bits,
+                                                   ds4_session_ctx(slot->session),
+                                                   ds4_engine_payload_variant(s->engine));
+    const int tokens = idx >= 0 ? (int)s->kv.entry[idx].tokens : 0;
+    if (idx >= 0) *text_len = (size_t)s->kv.entry[idx].text_bytes;
+    pthread_mutex_unlock(&s->kv_mu);
+    return tokens;
+}
+
+/* The in-memory rewind point stands before the closing turn, so after a long
+ * first message it holds little more than the system prompt, while the cold
+ * checkpoint of that message is on disk.  Loading one takes ~50 ms, reading
+ * 2K tokens again ~1.4 s. */
+#define REWIND_POINT_DISK_MIN_GAIN 2048
+
+static bool rewind_point_yields_to_disk(int point, int disk, int prompt) {
+    return disk <= prompt && disk - point >= REWIND_POINT_DISK_MIN_GAIN;
 }
 
 /* A text-only suffix tokenizer would turn image markers into literal text.
@@ -15226,6 +15263,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     const char *cache_source = "none";
     /* Whether the selected tier actually produced a reusable live prefix. */
     bool live_materialized = false;
+    int disk_over_point = 0;        /* tokens of a disk checkpoint worth more than the rewind point */
+    size_t disk_text_len = 0;
+    bool drop_live = false;         /* and nothing will resume the live state it replaces */
     switch (reuse.kind) {
     case REUSE_RESPONSES_VISIBLE:
         if (!build_live_prompt_suffix(s, slot, &j->req,
@@ -15337,13 +15377,26 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          * request) abandons the live reply: keep it on disk as a miss would,
          * so the original conversation can still resume from it.  A pure
          * re-send repeats the request whose reply it drops: nothing to keep. */
-        if (s->kv.enabled && live_before >= s->kv.opt.min_tokens &&
+        const bool keep_live = s->kv.enabled && live_before >= s->kv.opt.min_tokens &&
             !rewind_point_suffix_is_resend(&j->req, slot->rewind_point.tail,
                                            j->req.prompt_text + reuse.suffix_off) &&
             (server_qwen_is_ornith() ||
              !rewind_point_suffix_continues(slot->rewind_point.tail,
-                                            j->req.prompt_text + reuse.suffix_off)))
-            kv_cache_store_current(s, slot, "evict");
+                                            j->req.prompt_text + reuse.suffix_off));
+        if (!multimodal && j->req.prompt.len - reuse.reuse_tokens >= REWIND_POINT_DISK_MIN_GAIN) {
+            const int disk = kv_cache_text_prefix_tokens(s, slot, &j->req, &disk_text_len);
+            if (rewind_point_yields_to_disk(reuse.reuse_tokens, disk, j->req.prompt.len)) {
+                server_log(DS4_LOG_KVCACHE,
+                           "ds4-server: rewind point passed over pos=%d disk=%d live=%d prompt=%d",
+                           reuse.reuse_tokens, disk, live_before, j->req.prompt.len);
+                disk_over_point = disk;
+                drop_live = !keep_live;
+                cached = 0;
+                cache_source = "none";
+                break;
+            }
+        }
+        if (keep_live) kv_cache_store_current(s, slot, "evict");
         pthread_mutex_lock(&s->inference_mu);
         ds4_session_rewind(slot->session, reuse.reuse_tokens);
         const bool rewound = ds4_session_checkpoint_valid(slot->session) &&
@@ -15382,7 +15435,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     int disk_cached = 0;
     char *disk_cache_path = NULL;
     uint8_t disk_cache_ext_flags = 0;
-    if (cached == 0 && old_pos > 0) {
+    if (cached == 0 && old_pos > 0 && !disk_over_point) {
         server_log(DS4_LOG_WARNING,
                    "ds4-server: live kv cache miss%s live=%d prompt=%d common=%d vision=%s reason=%s",
                    responses_protocol ? " RESPPROTO" : "",
@@ -15395,8 +15448,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                    "ds4-server: multimodal live kv hit images=%zu cached=%d prompt=%d identity=fingerprint-match",
                    j->req.image_count, cached, prompt_for_sync->len);
     }
-    if (cached == 0) slot->continued_last_store_tokens = 0;
-    if (!multimodal && s->kv.enabled && cached == 0 &&
+    /* The same conversation goes on from its own checkpoint: the store schedule
+     * stays, and nothing resumes the live copy (drop_live). */
+    if (cached == 0 && !disk_over_point) slot->continued_last_store_tokens = 0;
+    if (!multimodal && s->kv.enabled && cached == 0 && !drop_live &&
         old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the live Metal session.  Persist the
          * current checkpoint first, otherwise a cache hit for an older prefix
@@ -15534,6 +15589,16 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         j->req.image_count > 0 && qwen4_vision_rewind_enabled();
     if (rewind.cut > 0 && multimodal && !rewind.vision &&
         !rewind_point_images_before(&j->req, rewind.cut)) rewind.cut = 0;
+    /* The load dropped the point this checkpoint stood in for.  Without a new
+     * one on this turn (it ends on a tool result), keep the loaded state in
+     * memory: the next question resumes there and writes nothing. */
+    if (rewind.cut == 0 && disk_over_point && disk_cached == disk_over_point) {
+        server_inference_lock(s);
+        const bool marked = ds4_session_mark_rewind_point(slot->session);
+        server_inference_unlock(s);
+        if (marked) rewind_point_remember(s, slot, &j->req, disk_text_len, disk_cached, false);
+        else rewind_point_clear(s, slot);
+    }
     if (s->kv.enabled &&
         cold_store_len >= s->kv.opt.min_tokens &&
         cold_store_len < prompt_for_sync->len)
@@ -20622,6 +20687,12 @@ static void test_rewind_point_cut_plan(void) {
     TEST_ASSERT(rewind_point_cut_plan(50, &prompt, &tail, 96, true) == 96);
     tail.v[0] = 999;
     TEST_ASSERT(rewind_point_cut_plan(50, &prompt, &tail, 10, true) == 0);       /* not the token tail */
+    /* point, disk checkpoint, prompt */
+    TEST_ASSERT(rewind_point_yields_to_disk(954, 16384, 20533));                 /* a long first message */
+    TEST_ASSERT(!rewind_point_yields_to_disk(954, 0, 20533));                    /* nothing on disk */
+    TEST_ASSERT(!rewind_point_yields_to_disk(20520, 16384, 20576));              /* the point is further on */
+    TEST_ASSERT(!rewind_point_yields_to_disk(15000, 16384, 20533));              /* not worth a load */
+    TEST_ASSERT(!rewind_point_yields_to_disk(954, 20600, 20533));                /* longer than the prompt */
     ds4_tokens_free(&prompt);
     ds4_tokens_free(&tail);
 }
@@ -21474,6 +21545,13 @@ static void test_closing_user_turn_offset(void) {
     TEST_ASSERT(!rewind_point_suffix_continues(tail, "<|im_start|>user\nother<|im_end|>\n" TN_ANSWER TN_TIMED TN_GEN));
     TEST_ASSERT(!rewind_point_suffix_continues(NULL, TN_PLAIN TN_ANSWER TN_TIMED TN_GEN));
     TEST_ASSERT(!rewind_point_suffix_continues(tail, NULL));
+    /* a point inside the first message */
+    TEST_ASSERT(rewind_point_suffix_continues("rest<|im_end|>\n" TN_CALL TN_TOOL TN_GEN,
+                                              "rest<|im_end|>\n" TN_CALL TN_TOOL TN_ANSWER TN_PLAIN TN_GEN));
+    TEST_ASSERT(!rewind_point_suffix_continues("rest<|im_end|>\n" TN_CALL TN_TOOL TN_GEN, "rest<|im_end|>\n" TN_GEN));
+    TEST_ASSERT(!rewind_point_suffix_continues("rest<|im_end|>\n" TN_CALL TN_TOOL TN_GEN,
+                                               "other<|im_end|>\n" TN_ANSWER TN_PLAIN TN_GEN));
+    TEST_ASSERT(!rewind_point_suffix_continues("rest", "rest<|im_end|>\n" TN_ANSWER TN_PLAIN TN_GEN));
     r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_NOTE TN_GEN;
     r.api = API_RESPONSES;
     TEST_ASSERT(closing_user_turn_offset(&r) == 0);

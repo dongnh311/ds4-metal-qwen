@@ -167,6 +167,34 @@ int main(void) {
     free(straight);
     report("a point marked after a reply", &decoded);
 
+    /* a point marked right after a disk checkpoint was loaded (the server takes
+     * a long checkpoint over an early point): the loaded state, and the state
+     * restored to it after a detour, equal a session that never left */
+    drift loaded = {0};
+    ds4_tokens head = {0};
+    const int cut = a.len - 200;
+    for (int i = 0; i < cut; i++) ds4_tokens_push(&head, a.v[i]);
+    ds4_session_invalidate(y);
+    if (ds4_session_sync(y, &head, err, sizeof(err))) fail(err);
+    FILE *fp = tmpfile();
+    if (!fp || ds4_session_save_payload(y, fp, err, sizeof(err))) fail(err);
+    const long bytes = ftell(fp);
+    rewind(fp);
+    if (ds4_session_load_payload(x, fp, (uint64_t)bytes, err, sizeof(err))) fail(err);
+    fclose(fp);
+    if (ds4_session_pos(x) != cut) fail("load position");
+    if (ds4_session_rewind_point_pos(x) != -1) fail("a load kept the point of the state it replaced");
+    if (!ds4_session_mark_rewind_point(x) || ds4_session_rewind_point_pos(x) != cut) fail("mark after a load");
+    compare(x, y, &loaded);
+    for (int i = 0; i < 40; i++) if (ds4_session_eval(x, a.v[i], err, sizeof(err))) fail(err);
+    ds4_session_rewind(x, cut);
+    if (!ds4_session_checkpoint_valid(x) || ds4_session_pos(x) != cut) fail("rewind to the point after a load");
+    for (int i = 0; i < 48; i++) {
+        if (ds4_session_eval(x, a.v[cut + i], err, sizeof(err)) || ds4_session_eval(y, a.v[cut + i], err, sizeof(err))) fail(err);
+        compare(x, y, &loaded);
+    }
+    report("a point marked after a load", &loaded);
+
     /* another, longer prompt overwrites the rows below the point */
     for (int i = a.len - 1; i >= 0; i--) ds4_tokens_push(&other, a.v[i]);
     for (int i = 0; i < 64; i++) ds4_tokens_push(&other, a.v[i]);
@@ -178,6 +206,7 @@ int main(void) {
     if (wrong_next || rewound.flip_gap > 1.0f || after.flip_gap > 1.0f) fail("a rewind into a block changed the state");
     if (point.max > 0.05f || point.flips) fail("the point did not restore the state");
     if (decoded.max > 0.05f) fail("a point marked after a reply did not restore the state");
+    if (loaded.max > 0.05f || loaded.flips) fail("a loaded checkpoint or the point on it is not the state that was saved");
     if (left != -1) fail("a foreign prompt kept the rewind point");
     printf("PASS: qwen4 rewind state (pld=%d)\n", pld);
     ds4_session_free(x);
