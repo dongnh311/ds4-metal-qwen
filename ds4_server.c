@@ -12620,13 +12620,14 @@ static bool kv_cache_prompt_end_split(server *s, const request *r,
 }
 
 /* The in-memory rewind point's cut: the same clean boundary as the disk
- * prompt-end checkpoint (the generation prompt is the token tail), with new
- * tokens before it and at least min_tokens of prompt.  0 = no cut.  Pure. */
+ * prompt-end checkpoint (the generation prompt is the token tail), with at
+ * least min_tokens before it.  A session that stands on the cut already can be
+ * marked as it is (mark_live).  0 = no cut.  Pure. */
 static int rewind_point_cut_plan(int min_tokens, const ds4_tokens *prompt,
-                                 const ds4_tokens *tail, int cached) {
+                                 const ds4_tokens *tail, int cached, bool mark_live) {
     if (min_tokens <= 0 || !prompt || prompt->len < min_tokens) return 0;
     const int cut = prompt_tail_token_start(prompt, tail);
-    if (cut <= 0 || cut <= cached || cut < min_tokens) return 0;
+    if (cut <= 0 || cut < cached || (cut == cached && !mark_live) || cut < min_tokens) return 0;
     return cut;
 }
 
@@ -12785,10 +12786,17 @@ static int vision_rewind_point_cut(server *s, const request *r,
     return cut;
 }
 
+static bool rewind_point_is_at(server *s, server_slot *slot, int pos) {
+    pthread_mutex_lock(&s->tool_mu);
+    const bool at = slot->rewind_point.valid && slot->rewind_point.live_tokens == pos;
+    pthread_mutex_unlock(&s->tool_mu);
+    return at && ds4_session_rewind_point_pos(slot->session) == pos;
+}
+
 /* Ornith admitted: the key is byte-exact, so a template that does not replay
  * a past turn as these bytes simply never matches. */
-static int rewind_point_cut(server *s, const request *r, const ds4_tokens *prompt,
-                            int cached, size_t *text_len) {
+static int rewind_point_cut(server *s, server_slot *slot, const request *r,
+                            const ds4_tokens *prompt, int cached, size_t *text_len) {
     *text_len = 0;
     if (!s || !prompt) return 0;
     if (cached == 0 && r->kind == REQ_CHAT && r->api == API_OPENAI &&
@@ -12806,7 +12814,10 @@ static int rewind_point_cut(server *s, const request *r, const ds4_tokens *promp
     if (!n) return 0;
     ds4_tokens tail = {0};
     ds4_tokenize_rendered_chat(s->engine, r->prompt_text + n, &tail);
-    const int cut = rewind_point_cut_plan(s->rewind_point_min_tokens, prompt, &tail, cached);
+    /* A thinking turn leaves the live state exactly on the next closing turn:
+     * mark it there, unless this request came back to that very point. */
+    const bool mark_live = !server_qwen_is_ornith() && !rewind_point_is_at(s, slot, cached);
+    const int cut = rewind_point_cut_plan(s->rewind_point_min_tokens, prompt, &tail, cached, mark_live);
     ds4_tokens_free(&tail);
     if (cut > 0) *text_len = n;
     return cut;
@@ -15514,7 +15525,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
 
     int prompt_sync_rc = 0;
     rewind_point_plan rewind = {0};
-    rewind.cut = rewind_point_cut(s, &j->req, prompt_for_sync, cached, &rewind.text_len);
+    rewind.cut = rewind_point_cut(s, slot, &j->req, prompt_for_sync, cached, &rewind.text_len);
     /* The vision cut intentionally ends before the last turn's image: that
      * image is re-evaluated by the suffix, while earlier images stay valid. */
     rewind.vision = rewind.cut > 0 && j->req.kind == REQ_CHAT &&
@@ -20599,12 +20610,18 @@ static void test_rewind_point_cut_plan(void) {
     ds4_tokens prompt = {0}, tail = {0};
     for (int i = 0; i < 100; i++) ds4_tokens_push(&prompt, i + 1);
     for (int i = 96; i < 100; i++) ds4_tokens_push(&tail, i + 1);   /* generation prompt */
-    TEST_ASSERT(rewind_point_cut_plan(50, &prompt, &tail, 10) == 96);
-    TEST_ASSERT(rewind_point_cut_plan(50, &prompt, &tail, 96) == 0);   /* nothing new before the cut */
-    TEST_ASSERT(rewind_point_cut_plan(97, &prompt, &tail, 10) == 0);   /* below the minimum */
-    TEST_ASSERT(rewind_point_cut_plan(0, &prompt, &tail, 10) == 0);    /* option off */
+    for (int live = 0; live < 2; live++) {
+        TEST_ASSERT(rewind_point_cut_plan(50, &prompt, &tail, 10, live) == 96);
+        TEST_ASSERT(rewind_point_cut_plan(50, &prompt, &tail, 97, live) == 0);   /* the session is past it */
+        TEST_ASSERT(rewind_point_cut_plan(97, &prompt, &tail, 10, live) == 0);   /* below the minimum */
+        TEST_ASSERT(rewind_point_cut_plan(97, &prompt, &tail, 96, live) == 0);
+        TEST_ASSERT(rewind_point_cut_plan(0, &prompt, &tail, 10, live) == 0);    /* option off */
+    }
+    /* the session stands on the cut: mark it there unless it is marked */
+    TEST_ASSERT(rewind_point_cut_plan(50, &prompt, &tail, 96, false) == 0);
+    TEST_ASSERT(rewind_point_cut_plan(50, &prompt, &tail, 96, true) == 96);
     tail.v[0] = 999;
-    TEST_ASSERT(rewind_point_cut_plan(50, &prompt, &tail, 10) == 0);   /* not the token tail */
+    TEST_ASSERT(rewind_point_cut_plan(50, &prompt, &tail, 10, true) == 0);       /* not the token tail */
     ds4_tokens_free(&prompt);
     ds4_tokens_free(&tail);
 }

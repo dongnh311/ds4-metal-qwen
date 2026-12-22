@@ -134,6 +134,39 @@ int main(void) {
     }
     report("after a rewind to the point", &point);
 
+    /* a point marked where a decoded reply ended (a thinking turn leaves the
+     * live state exactly there): the same tokens give the same logits before
+     * and after a detour */
+    enum { STEPS = 32 };
+    drift decoded = {0};
+    float *straight = malloc((size_t)STEPS * (size_t)vocab * sizeof(float));
+    if (!straight) fail("alloc");
+    for (const int from = ds4_session_pos(x); ds4_session_pos(x) < from + 60;) {
+        int acc[32];
+        if (ds4_session_eval_speculative_argmax(x, ds4_session_argmax(x), 32, -1, acc, 32, err, sizeof(err)) <= 0) fail(err);
+    }
+    for (int i = 0; i < 2; i++) if (ds4_session_eval(x, a.v[i], err, sizeof(err))) fail(err);
+    const int mark = ds4_session_pos(x);
+    if (!ds4_session_mark_rewind_point(x) || ds4_session_rewind_point_pos(x) != mark) fail("mark after a reply");
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < STEPS; i++) {
+            float *row = straight + (size_t)i * (size_t)vocab;
+            if (ds4_session_eval(x, a.v[a.len / 3 + i], err, sizeof(err))) fail(err);
+            if (ds4_session_copy_logits(x, pass ? lx : row, vocab) != vocab) fail("copy logits");
+            for (int k = 0; pass && k < vocab; k++) {
+                const float v = fabsf(lx[k] - row[k]);
+                if (v > decoded.max) decoded.max = v;
+            }
+            decoded.rows += pass;
+        }
+        if (pass) break;
+        for (int i = 0; i < 40; i++) if (ds4_session_eval(x, a.v[i], err, sizeof(err))) fail(err);
+        ds4_session_rewind(x, mark);
+        if (!ds4_session_checkpoint_valid(x) || ds4_session_pos(x) != mark) fail("rewind to the point after a reply");
+    }
+    free(straight);
+    report("a point marked after a reply", &decoded);
+
     /* another, longer prompt overwrites the rows below the point */
     for (int i = a.len - 1; i >= 0; i--) ds4_tokens_push(&other, a.v[i]);
     for (int i = 0; i < 64; i++) ds4_tokens_push(&other, a.v[i]);
@@ -144,6 +177,7 @@ int main(void) {
     if (pld && (!after_reject || rewinds == after_reject)) fail("a rewind case never came up: the test proved nothing");
     if (wrong_next || rewound.flip_gap > 1.0f || after.flip_gap > 1.0f) fail("a rewind into a block changed the state");
     if (point.max > 0.05f || point.flips) fail("the point did not restore the state");
+    if (decoded.max > 0.05f) fail("a point marked after a reply did not restore the state");
     if (left != -1) fail("a foreign prompt kept the rewind point");
     printf("PASS: qwen4 rewind state (pld=%d)\n", pld);
     ds4_session_free(x);
