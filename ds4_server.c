@@ -3989,13 +3989,38 @@ static void append_qwen_generation_prompt(buf *out, bool think) {
     if (!think) buf_puts(out, qwen_think_close());
 }
 
+/* Qwen4-35B's template renders every system message where it stands, so a
+ * one-turn hint at the end leaves the bytes before it alone.  Qwen3.8's
+ * template refuses one after the first message: there all of them join the
+ * system block. */
+static bool qwen_system_stays_in_place(const chat_msgs *msgs, int i) {
+    if (!server_qwen_is_qwen4_35b()) return false;
+    for (int k = 0; k < i; k++)
+        if (!role_is_system(msgs->v[k].role)) return true;
+    return false;
+}
+
 static void append_qwen_conversation(buf *out, const chat_msgs *msgs, int start,
                                      const tool_schema_orders *tool_orders, bool think) {
     bool pending_assistant = false;
     bool tool_open = false;
     for (int i = start; msgs && i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
-        if (role_is_system(m->role)) continue;
+        if (role_is_system(m->role)) {
+            if (!qwen_system_stays_in_place(msgs, i)) continue;
+            buf text = {0};
+            append_trimmed_text(&text, m->content);
+            if (text.len) {
+                if (tool_open) buf_puts(out, "<|im_end|>\n");
+                tool_open = false;
+                buf_puts(out, "<|im_start|>system\n");
+                buf_append(out, text.ptr, text.len);
+                buf_puts(out, "<|im_end|>\n");
+                pending_assistant = true;
+            }
+            buf_free(&text);
+            continue;
+        }
         if (chat_msg_is_glm_tool_result(m)) {
             if (!tool_open) buf_puts(out, "<|im_start|>user");
             append_qwen_tool_result_message(out, m);
@@ -4031,7 +4056,7 @@ static char *render_qwen_chat_prompt_text(const chat_msgs *msgs,
     buf system = {0};
     for (int i = 0; msgs && i < msgs->len; i++) {
         const chat_msg *m = &msgs->v[i];
-        if (!role_is_system(m->role)) continue;
+        if (!role_is_system(m->role) || qwen_system_stays_in_place(msgs, i)) continue;
         if (system.len) buf_puts(&system, "\n\n");
         append_trimmed_text(&system, m->content);
     }
@@ -12681,44 +12706,58 @@ static size_t last_user_turn_offset(const char *text) {
     return last && last != text ? (size_t)(last - text) : 0;
 }
 
-/* Byte offset where the run of user messages that ends the text starts, or 0.
- * A tool result is a user-role message too, but it is the model's own turn
- * going on: it neither starts nor joins a run.  *turns counts the messages. */
-static size_t last_user_run_offset(const char *text, int *turns) {
-    static const char open[] = "<|im_start|>", marker[] = "<|im_start|>user\n";
-    static const char end[] = "<|im_end|>\n", tool[] = "<tool_response>";
-    size_t off = last_user_turn_offset(text);
-    *turns = off ? 1 : 0;
-    if (!off || !strncmp(text + off + sizeof(marker) - 1, tool, sizeof(tool) - 1)) return off;
+/* Byte offset where the run of one-turn messages that ends at text[end) starts,
+ * or 0.  The run holds user and system messages: what a client adds for one
+ * request (the time of day, recalled memory, search results, a hint) stands
+ * among them.  A tool result is a user-role message too, but it is the model's
+ * own turn going on, and the first message is the system block: neither joins.
+ * *turns counts the user messages of the run, *user_off is the first one. */
+static size_t closing_run_offset(const char *text, size_t end, size_t *user_off, int *turns) {
+    static const char open[] = "<|im_start|>", user[] = "<|im_start|>user\n";
+    static const char system[] = "<|im_start|>system\n", stop_text[] = "<|im_end|>\n", tool[] = "<tool_response>";
+    size_t off = end;
+    *user_off = 0;
+    *turns = 0;
     for (;;) {
         size_t prev = off;
         while (prev > 0 && strncmp(text + --prev, open, sizeof(open) - 1)) {}
-        if (prev == 0 || strncmp(text + prev, marker, sizeof(marker) - 1) ||
-            !strncmp(text + prev + sizeof(marker) - 1, tool, sizeof(tool) - 1)) return off;
-        const char *stop = strstr(text + prev, end);
-        if (!stop || (size_t)(stop - text) + sizeof(end) - 1 != off) return off;
+        if (prev == 0) break;
+        const bool is_user = !strncmp(text + prev, user, sizeof(user) - 1);
+        if (is_user ? !strncmp(text + prev + sizeof(user) - 1, tool, sizeof(tool) - 1) :
+                      strncmp(text + prev, system, sizeof(system) - 1) != 0) break;
+        const char *stop = strstr(text + prev, stop_text);
+        if (!stop || (size_t)(stop - text) + sizeof(stop_text) - 1 != off) break;
         off = prev;
-        (*turns)++;
+        if (is_user) {
+            *user_off = off;
+            (*turns)++;
+        }
     }
+    return off == end ? 0 : off;
 }
 
-/* Byte offset of the user turn that ends the prompt, or 0 when it ends on
- * anything else.  Clients put text there that only this request carries: the
- * time of day, recalled memory, search results, a reminder after a tool
- * result.  The next request repeats the turn without it, so the live state,
- * which has read it, cannot continue; everything before the turn can. */
-static size_t closing_user_turn_offset(const request *r) {
-    static const char marker[] = "<|im_start|>user\n";
+/* The same run for the image cut, which finds its token position by counting
+ * user markers from the end: it starts at a user message. */
+static size_t last_user_run_offset(const char *text, int *turns) {
     static const char end[] = "<|im_end|>\n";
-    const size_t n = prompt_end_text_len_any(r);
-    if (!n) return 0;
-    const char *text = r->prompt_text;
     const size_t last = last_user_turn_offset(text);
-    if (!last || last >= n || !strncmp(text + last + sizeof(marker) - 1, "<tool_response>", 15)) return 0;
-    const char *stop = strstr(text + last, end);
-    if (!stop || (size_t)(stop - text) + sizeof(end) - 1 != n) return 0;   /* not the last message */
+    const char *stop = last ? strstr(text + last, end) : NULL;
+    size_t first = 0;
+    if (stop) closing_run_offset(text, (size_t)(stop - text) + sizeof(end) - 1, &first, turns);
+    if (first) return first;
+    *turns = last ? 1 : 0;
+    return last;
+}
+
+/* Byte offset of the one-turn messages that end the prompt, or 0 when it ends
+ * on anything else.  The next request repeats that turn without what only this
+ * request carried, so the live state, which has read it, cannot continue;
+ * everything before the turn can. */
+static size_t closing_user_turn_offset(const request *r) {
+    const size_t n = prompt_end_text_len_any(r);
+    size_t first = 0;
     int turns = 0;
-    return last_user_run_offset(text, &turns);
+    return n ? closing_run_offset(r->prompt_text, n, &first, &turns) : 0;
 }
 
 static int vision_rewind_point_cut(server *s, const request *r,
@@ -21285,6 +21324,69 @@ static void test_qwen4_35b_assistant_turns(void) {
     g_server_qwen_flavor = saved;
 }
 
+/* A system message after the first turn (a one-turn hint from a proxy) keeps
+ * its place on Qwen4-35B, whose template has no other form for it; Qwen3.8's
+ * template refuses one, so there it still joins the system block. */
+static void test_render_qwen_later_system_message(void) {
+    const server_qwen_flavor saved = g_server_qwen_flavor;
+    static const char *const turns[][2] = {
+        {"system", "S1"}, {"system", " S2 "}, {"user", "q"}, {"assistant", "a"}, {"user", "next?"}, {"system", " Be brief. "}, {"system", " "}};
+    chat_msgs msgs = {0};
+    for (size_t i = 0; i < sizeof(turns) / sizeof(turns[0]); i++) {
+        chat_msg m = {0};
+        m.role = xstrdup(turns[i][0]);
+        m.content = xstrdup(turns[i][1]);
+        chat_msgs_push(&msgs, m);
+    }
+#define LS_TURNS "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think>a<|im_end|>\n<|im_start|>user\nnext?<|im_end|>\n"
+#define LS_HINT "<|im_start|>system\nBe brief.<|im_end|>\n"
+#define LS_GEN "<|im_start|>assistant\n<think></think>"
+    g_server_qwen_flavor = SERVER_QWEN_FLAVOR_QWEN4_35B;
+    char *with = render_qwen_chat_prompt_text(&msgs, NULL, NULL, DS4_THINK_NONE);
+    const char *turn = strstr(with, "<|im_start|>user\nq");
+    TEST_ASSERT(strstr(with, "S1\n\nS2<|im_end|>\n<|im_start|>user\nq") != NULL);
+    TEST_ASSERT(turn && !strcmp(turn, LS_TURNS LS_HINT LS_GEN));
+    /* the same history without the hint: the same bytes up to the hint */
+    chat_msgs plain = msgs;
+    plain.len = 5;
+    char *without = render_qwen_chat_prompt_text(&plain, NULL, NULL, DS4_THINK_NONE);
+    TEST_ASSERT(turn && !strncmp(with, without, (size_t)(turn - with) + strlen(LS_TURNS)));
+    free(without);
+    /* a live tail carries the hint too; it has no head to hoist it to */
+    char *tail = render_qwen_live_tool_tail(&msgs, 4, NULL, DS4_THINK_NONE);
+    TEST_ASSERT(!strcmp(tail, "<|im_end|>\n<|im_start|>user\nnext?<|im_end|>\n" LS_HINT LS_GEN));
+    free(tail);
+    /* after an assistant turn the hint still asks for an answer */
+    chat_msgs after = {0};
+    chat_msgs_push(&after, msgs.v[2]);
+    chat_msgs_push(&after, msgs.v[3]);
+    chat_msgs_push(&after, msgs.v[5]);
+    char *ends = render_qwen_chat_prompt_text(&after, NULL, NULL, DS4_THINK_NONE);
+    const size_t want = strlen("a<|im_end|>\n" LS_HINT LS_GEN);
+    TEST_ASSERT(strlen(ends) > want && !strcmp(ends + strlen(ends) - want, "a<|im_end|>\n" LS_HINT LS_GEN));
+    free(ends);
+    /* after a tool result it closes that message first */
+    chat_msg result = {0};
+    result.role = "tool";
+    result.content = "ok";
+    after.v[1] = result;
+    ends = render_qwen_chat_prompt_text(&after, NULL, NULL, DS4_THINK_NONE);
+    TEST_ASSERT(strstr(ends, "\n</tool_response><|im_end|>\n" LS_HINT LS_GEN) != NULL);
+    free(ends);
+    free(after.v);
+    free(with);
+    g_server_qwen_flavor = SERVER_QWEN_FLAVOR_QWEN38;
+    with = render_qwen_chat_prompt_text(&msgs, NULL, NULL, DS4_THINK_NONE);
+    TEST_ASSERT(strstr(with, "S1\n\nS2\n\nBe brief.") != NULL);
+    TEST_ASSERT(strstr(with, LS_HINT) == NULL);
+    free(with);
+#undef LS_TURNS
+#undef LS_HINT
+#undef LS_GEN
+    chat_msgs_free(&msgs);
+    g_server_qwen_flavor = saved;
+}
+
 /* The closing user turn: everything before it is what the next request repeats
  * byte for byte, whatever one-turn text the turn carries. */
 static void test_closing_user_turn_offset(void) {
@@ -21299,6 +21401,7 @@ static void test_closing_user_turn_offset(void) {
 #define TN_TIMED "<|im_start|>user\nnext?\n\n(Current time: 20:53)<|im_end|>\n"
 #define TN_PLAIN "<|im_start|>user\nnext?<|im_end|>\n"
 #define TN_GEN "<|im_start|>assistant\n<think>"
+#define TN_HINT "<|im_start|>system\nBe brief.<|im_end|>\n"
     request r = {0};
     r.kind = REQ_CHAT;
     r.api = API_OPENAI;
@@ -21333,6 +21436,20 @@ static void test_closing_user_turn_offset(void) {
         TEST_ASSERT(closing_user_turn_offset(&r) == 0);
         r.prompt_text = (char *)TN_NOTE TN_TIMED TN_GEN;                        /* nothing before the run */
         TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_NOTE));
+        /* a one-turn system hint after the question, or between the messages */
+        r.prompt_text = (char *)TN_HEAD TN_ANSWER TN_PLAIN TN_HINT TN_GEN;
+        TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_HEAD TN_ANSWER));
+        next = TN_HEAD TN_ANSWER TN_PLAIN TN_ANSWER TN_PLAIN TN_GEN;
+        TEST_ASSERT(!strncmp(next, r.prompt_text, closing_user_turn_offset(&r)));
+        TEST_ASSERT(rewind_point_suffix_continues(TN_PLAIN TN_HINT TN_GEN, next + closing_user_turn_offset(&r)));
+        r.prompt_text = (char *)TN_HEAD TN_ANSWER TN_NOTE TN_HINT TN_TIMED TN_HINT TN_HINT TN_GEN;
+        TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_HEAD TN_ANSWER));
+        r.prompt_text = (char *)TN_SYS TN_PLAIN TN_HINT TN_GEN;                 /* the system block stays before it */
+        TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_SYS));
+        r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_HINT TN_GEN;         /* a hint after a tool result */
+        TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_HEAD TN_CALL TN_TOOL));
+        r.prompt_text = (char *)TN_SYS TN_GEN;                                  /* only the system block */
+        TEST_ASSERT(closing_user_turn_offset(&r) == 0);
     }
     /* the live copy is kept on disk unless the same conversation goes on */
     const char *tail = TN_NOTE TN_TIMED TN_GEN;
@@ -21348,7 +21465,11 @@ static void test_closing_user_turn_offset(void) {
     TEST_ASSERT(last_user_run_offset(TN_HEAD TN_ANSWER TN_NOTE TN_TIMED, &turns) == strlen(TN_HEAD TN_ANSWER) && turns == 2);
     TEST_ASSERT(last_user_run_offset(TN_HEAD TN_ANSWER TN_TIMED, &turns) == strlen(TN_HEAD TN_ANSWER) && turns == 1);
     TEST_ASSERT(last_user_run_offset(TN_HEAD TN_CALL TN_TOOL, &turns) == strlen(TN_HEAD TN_CALL) && turns == 1);
+    TEST_ASSERT(last_user_run_offset(TN_HEAD TN_ANSWER TN_NOTE TN_HINT TN_TIMED TN_HINT, &turns) == strlen(TN_HEAD TN_ANSWER) && turns == 2);
+    /* it cuts at a user marker: a hint that opens the run stays before the cut */
+    TEST_ASSERT(last_user_run_offset(TN_HEAD TN_ANSWER TN_HINT TN_TIMED, &turns) == strlen(TN_HEAD TN_ANSWER TN_HINT) && turns == 1);
 #undef TN_SYS
+#undef TN_HINT
 #undef TN_HEAD
 #undef TN_CALL
 #undef TN_TOOL
@@ -27309,6 +27430,7 @@ static void ds4_server_unit_tests_run(void) {
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();
     test_qwen4_35b_assistant_turns();
+    test_render_qwen_later_system_message();
     test_closing_user_turn_offset();
     test_qwen_prompt_end_text_boundary();
     test_prompt_tail_token_start();

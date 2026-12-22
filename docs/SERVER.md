@@ -179,9 +179,12 @@ On Qwen4-35B, with `DS4_QWEN4_VISION_REWIND=1`, the same flag covers another
 case, with or without tools. An ordinary next turn already continues the live
 state. It cannot when the closing user turn held text that only that request
 carried: the time of day, recalled memory or search results sent as a user
-message before the question, a reminder after a tool result. The next request
-repeats the turn without that text. So whenever a prompt ends on a user turn,
-the point sits right before the run of user messages that ends it. A prompt
+message before the question, a reminder after a tool result, a system hint
+after the question. The next request repeats the turn without that text. So
+whenever a prompt ends on a user or system message, the point sits right before
+the run of such messages that ends it. For this a system message after the
+first turn keeps its place in the prompt, as the model's template has it; on
+Qwen3.8, whose template refuses one, it still joins the system block. A prompt
 that ends on a tool result gets no new point. N is also the minimum length for
 the image rewind point there, which sits at the same place. Other models ignore
 the flag for text.
