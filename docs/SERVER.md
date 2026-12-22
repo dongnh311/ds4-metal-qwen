@@ -176,11 +176,15 @@ reply and adds a user message. It writes nothing to disk and needs no disk
 cache. The log shows `rewind point remembered` and `rewind point hit`.
 
 On Qwen4-35B, with `DS4_QWEN4_VISION_REWIND=1`, the same flag covers another
-case. An ordinary next tool turn already continues the live state. It cannot
-when a gateway or client appended a one-turn note (a user message after the
-last tool result) and drops it from the next request, so for those prompts the
-point sits right before the note. N is also the minimum length for the image
-rewind point there. Other models ignore the flag for text.
+case, with or without tools. An ordinary next turn already continues the live
+state. It cannot when the closing user turn held text that only that request
+carried: the time of day, recalled memory or search results sent as a user
+message before the question, a reminder after a tool result. The next request
+repeats the turn without that text. So whenever a prompt ends on a user turn,
+the point sits right before the run of user messages that ends it. A prompt
+that ends on a tool result gets no new point. N is also the minimum length for
+the image rewind point there, which sits at the same place. Other models ignore
+the flag for text.
 
 Quantization variants may share compatible prefixes. Add
 `--kv-cache-reject-different-quant` for same-quant reuse only.

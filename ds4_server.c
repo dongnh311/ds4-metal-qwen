@@ -10933,6 +10933,7 @@ struct server_slot {
         int live_tokens;
         char *text;                 /* marker-normalized (visible_prompt_key) */
         size_t text_len;
+        char *tail;                 /* that request's text after the point */
         visible_image_key images;   /* image offsets inside text */
     } rewind_point;
     int continued_last_store_tokens;
@@ -11433,6 +11434,7 @@ static void rewind_point_clear(server *s, server_slot *slot) {
     if (!s || !slot) return;
     pthread_mutex_lock(&s->tool_mu);
     free(slot->rewind_point.text);
+    free(slot->rewind_point.tail);
     memset(&slot->rewind_point, 0, sizeof(slot->rewind_point));
     pthread_mutex_unlock(&s->tool_mu);
 }
@@ -11450,8 +11452,10 @@ static void rewind_point_remember(server *s, server_slot *slot, const request *r
     while (images.count && images.offsets[images.count - 1] >= text_len) images.count--;
     pthread_mutex_lock(&s->tool_mu);
     free(slot->rewind_point.text);
+    free(slot->rewind_point.tail);
     slot->rewind_point.text = key;
     slot->rewind_point.text_len = text_len;
+    slot->rewind_point.tail = xstrdup(req->prompt_text + text_len);
     slot->rewind_point.images = images;
     slot->rewind_point.live_tokens = live_tokens;
     slot->rewind_point.vision = vision;
@@ -12464,13 +12468,9 @@ static void kv_cache_discard_failed_disk_entry(server *s, server_slot *slot,
  * the payload: protocol continuations bound by call ids may render less than
  * the live KV holds, and vision payloads never reach the disk cache.  Ornith's
  * template is not proven to replay a past turn as these bytes. */
-static size_t prompt_end_text_len_for(const request *r, bool allow_ornith) {
-    /* Images: the in-memory rewind point (allow_ornith) holds image state;
-     * a disk prompt-end checkpoint never can. */
-    if (!r || r->kind != REQ_CHAT || !r->has_tools || (r->image_count && !allow_ornith)) return 0;
-    if (r->api == API_RESPONSES || r->api == API_ANTHROPIC) return 0;
-    if (r->model_syntax != SERVER_MODEL_SYNTAX_QWEN || (!allow_ornith && server_qwen_is_ornith()) ||
-        !r->prompt_text) return 0;
+static size_t prompt_end_text_len_any(const request *r) {
+    if (!r || r->kind != REQ_CHAT || r->api == API_RESPONSES || r->api == API_ANTHROPIC ||
+        r->model_syntax != SERVER_MODEL_SYNTAX_QWEN || !r->prompt_text) return 0;
     static const char end[] = "<|im_end|>\n";
     const size_t end_len = sizeof(end) - 1;
     buf gen = {0};
@@ -12485,6 +12485,14 @@ static size_t prompt_end_text_len_for(const request *r, bool allow_ornith) {
     }
     buf_free(&gen);
     return n;
+}
+
+static size_t prompt_end_text_len_for(const request *r, bool allow_ornith) {
+    /* Images: the in-memory rewind point (allow_ornith) holds image state;
+     * a disk prompt-end checkpoint never can. */
+    if (!r || !r->has_tools || (r->image_count && !allow_ornith)) return 0;
+    if (!allow_ornith && server_qwen_is_ornith()) return 0;
+    return prompt_end_text_len_any(r);
 }
 
 /* The disk prompt-end checkpoint: Qwen3.8 only (Ornith excluded above). */
@@ -12607,19 +12615,34 @@ static bool rewind_point_supported(void) {
            (server_qwen_is_qwen4_35b() && qwen4_vision_rewind_enabled());
 }
 
-/* The suffix after the point opens with the assistant turn that the live state
- * just produced: the same conversation goes on with that turn as the client
- * replays it, so nothing will resume the live copy it replaces. */
-static bool rewind_point_suffix_continues(const char *suffix) {
-    static const char open[] = "<|im_start|>assistant\n";
-    return suffix && !strncmp(suffix, open, sizeof(open) - 1);
+/* The suffix after the point carries on the conversation the live state holds,
+ * so nothing will resume the live copy it replaces.  Either it opens with the
+ * assistant turn that state just produced (a note after a tool result was
+ * dropped), or it repeats the closing user turn as history, without its
+ * one-turn notes, and that turn has been answered. */
+static bool rewind_point_suffix_continues(const char *tail, const char *suffix) {
+    static const char assistant[] = "<|im_start|>assistant\n", user[] = "<|im_start|>user\n";
+    static const char end[] = "<|im_end|>\n";
+    if (!suffix) return false;
+    if (!strncmp(suffix, assistant, sizeof(assistant) - 1)) return true;
+    if (!tail || strncmp(suffix, user, sizeof(user) - 1)) return false;
+    const char *msg = suffix + sizeof(user) - 1;
+    const char *stop = strstr(msg, end);
+    if (!stop || stop == msg) return false;
+    const char *reply = stop + sizeof(end) - 1;
+    if (strncmp(reply, assistant, sizeof(assistant) - 1) || !strstr(reply, end)) return false;
+    char *text = xstrndup(msg, (size_t)(stop - msg));
+    const bool same = strstr(tail, text) != NULL;
+    free(text);
+    return same;
 }
 
-/* What follows the point is only the generation prompt: the request repeats
- * the previous one (a retry, a re-send), so the reply it drops is never
+/* What follows the point is what followed it before, or only the generation
+ * prompt: the request repeats the previous one (a retry, a re-send), so the reply it drops is never
  * resumed.  Anything more (a compaction, a side request) adds a turn there. */
-static bool rewind_point_suffix_is_resend(const request *r, const char *suffix) {
+static bool rewind_point_suffix_is_resend(const request *r, const char *tail, const char *suffix) {
     if (!r || !suffix) return false;
+    if (tail && !strcmp(tail, suffix)) return true;
     buf gen = {0};
     append_qwen_generation_prompt(&gen, ds4_think_mode_enabled(r->think_mode));
     const bool same = strlen(suffix) == gen.len && memcmp(suffix, gen.ptr, gen.len) == 0;
@@ -12658,25 +12681,44 @@ static size_t last_user_turn_offset(const char *text) {
     return last && last != text ? (size_t)(last - text) : 0;
 }
 
-/* Byte offset of a user message that directly follows a tool result and ends the
- * prompt, or 0.  Gateways and clients append a one-turn note there (a reminder
- * to verify an edit, a system-reminder) and drop it from the next request, so
- * the live state, which has read the note, cannot continue: the history the
- * next request does repeat ends right before it. */
-static size_t trailing_note_offset(const request *r) {
+/* Byte offset where the run of user messages that ends the text starts, or 0.
+ * A tool result is a user-role message too, but it is the model's own turn
+ * going on: it neither starts nor joins a run.  *turns counts the messages. */
+static size_t last_user_run_offset(const char *text, int *turns) {
+    static const char open[] = "<|im_start|>", marker[] = "<|im_start|>user\n";
+    static const char end[] = "<|im_end|>\n", tool[] = "<tool_response>";
+    size_t off = last_user_turn_offset(text);
+    *turns = off ? 1 : 0;
+    if (!off || !strncmp(text + off + sizeof(marker) - 1, tool, sizeof(tool) - 1)) return off;
+    for (;;) {
+        size_t prev = off;
+        while (prev > 0 && strncmp(text + --prev, open, sizeof(open) - 1)) {}
+        if (prev == 0 || strncmp(text + prev, marker, sizeof(marker) - 1) ||
+            !strncmp(text + prev + sizeof(marker) - 1, tool, sizeof(tool) - 1)) return off;
+        const char *stop = strstr(text + prev, end);
+        if (!stop || (size_t)(stop - text) + sizeof(end) - 1 != off) return off;
+        off = prev;
+        (*turns)++;
+    }
+}
+
+/* Byte offset of the user turn that ends the prompt, or 0 when it ends on
+ * anything else.  Clients put text there that only this request carries: the
+ * time of day, recalled memory, search results, a reminder after a tool
+ * result.  The next request repeats the turn without it, so the live state,
+ * which has read it, cannot continue; everything before the turn can. */
+static size_t closing_user_turn_offset(const request *r) {
     static const char marker[] = "<|im_start|>user\n";
-    static const char before[] = "</tool_response><|im_end|>\n";
-    const size_t n = prompt_end_text_len_for(r, true);
+    static const char end[] = "<|im_end|>\n";
+    const size_t n = prompt_end_text_len_any(r);
     if (!n) return 0;
-    const size_t off = last_user_turn_offset(r->prompt_text);
-    const size_t before_len = sizeof(before) - 1;
-    if (off < before_len || off >= n) return 0;
     const char *text = r->prompt_text;
-    if (memcmp(text + off - before_len, before, before_len) != 0) return 0;
-    if (!strncmp(text + off + sizeof(marker) - 1, "<tool_response>", 15)) return 0;
-    /* the note is the last message: nothing but its own end before n */
-    const char *end = strstr(text + off, "<|im_end|>\n");
-    return end && (size_t)(end - text) + strlen("<|im_end|>\n") == n ? off : 0;
+    const size_t last = last_user_turn_offset(text);
+    if (!last || last >= n || !strncmp(text + last + sizeof(marker) - 1, "<tool_response>", 15)) return 0;
+    const char *stop = strstr(text + last, end);
+    if (!stop || (size_t)(stop - text) + sizeof(end) - 1 != n) return 0;   /* not the last message */
+    int turns = 0;
+    return last_user_run_offset(text, &turns);
 }
 
 static int vision_rewind_point_cut(server *s, const request *r,
@@ -12684,11 +12726,14 @@ static int vision_rewind_point_cut(server *s, const request *r,
                                    size_t *text_len) {
     static const char marker[] = "<|im_start|>user\n";
     if (!s || !r || !r->prompt_text || !prompt || r->image_count == 0) return 0;
-    const size_t text_off = last_user_turn_offset(r->prompt_text);
+    int turns = 0;
+    const size_t text_off = last_user_run_offset(r->prompt_text, &turns);
     if (!text_off) return 0;
     ds4_tokens mark = {0};
     ds4_tokenize_rendered_chat(s->engine, marker, &mark);
-    const int cut = token_sequence_last(prompt, &mark);
+    int cut = -1;
+    for (ds4_tokens hay = *prompt; turns-- > 0; hay.len = cut)
+        if ((cut = token_sequence_last(&hay, &mark)) < 0) break;
     ds4_tokens_free(&mark);
     /* --rewind-point-min-tokens remains the operator override; without it the
      * vision path uses a conservative 8K floor. */
@@ -12714,11 +12759,11 @@ static int rewind_point_cut(server *s, const request *r, const ds4_tokens *promp
     }
     if (s->rewind_point_min_tokens <= 0 || !rewind_point_supported() ||
         prompt->len < s->rewind_point_min_tokens) return 0;
-    /* Qwen4 text: an ordinary next turn continues the live state, so only a
-     * trailing note is worth a cut. */
+    /* Qwen4 text: a tool result is repeated as it is and the live state goes
+     * on; a closing user turn may not be (closing_user_turn_offset). */
     if (!server_qwen_is_ornith() && r->image_count) return 0;
     const size_t n = server_qwen_is_ornith() ? prompt_end_text_len_for(r, true) :
-                                               trailing_note_offset(r);
+                                               closing_user_turn_offset(r);
     if (!n) return 0;
     ds4_tokens tail = {0};
     ds4_tokenize_rendered_chat(s->engine, r->prompt_text + n, &tail);
@@ -12731,11 +12776,14 @@ static int rewind_point_cut(server *s, const request *r, const ds4_tokens *promp
 /* The generation prompt left after the cut is a handful of tokens at full
  * depth.  As its own prefill pass it costs ~7 ms per 1K tokens of context on
  * Ornith (215 ms at 30K, 430 ms at 60K, measured), as decode evals ~23 ms per
- * token (135-160 ms for 7): a tail this short goes through evals. */
+ * token (135-160 ms for 7): a tail this short goes through evals.  On
+ * Qwen4-35B one pass is ~78 ms at 2.4K and at 26K, 13 evals ~243 ms. */
 #define REWIND_POINT_EVAL_TAIL_MAX 16
+#define REWIND_POINT_EVAL_TAIL_MAX_QWEN4 4
 
 static bool rewind_point_tail_by_eval(int tail) {
-    return tail > 0 && tail <= REWIND_POINT_EVAL_TAIL_MAX;
+    return tail > 0 && tail <= (server_qwen_is_qwen4_35b() ? REWIND_POINT_EVAL_TAIL_MAX_QWEN4 :
+                                                             REWIND_POINT_EVAL_TAIL_MAX);
 }
 
 static bool server_prefill_enter(server *s, server_slot *slot);
@@ -15193,9 +15241,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          * so the original conversation can still resume from it.  A pure
          * re-send repeats the request whose reply it drops: nothing to keep. */
         if (s->kv.enabled && live_before >= s->kv.opt.min_tokens &&
-            !rewind_point_suffix_is_resend(&j->req, j->req.prompt_text + reuse.suffix_off) &&
+            !rewind_point_suffix_is_resend(&j->req, slot->rewind_point.tail,
+                                           j->req.prompt_text + reuse.suffix_off) &&
             (server_qwen_is_ornith() ||
-             !rewind_point_suffix_continues(j->req.prompt_text + reuse.suffix_off)))
+             !rewind_point_suffix_continues(slot->rewind_point.tail,
+                                            j->req.prompt_text + reuse.suffix_off)))
             kv_cache_store_current(s, slot, "evict");
         pthread_mutex_lock(&s->inference_mu);
         ds4_session_rewind(slot->session, reuse.reuse_tokens);
@@ -17347,6 +17397,7 @@ static void server_close_resources(server *s) {
         live_tool_state_free(&slot->anthropic_live);
         visible_live_free(&slot->thinking_live);
         free(slot->rewind_point.text);
+        free(slot->rewind_point.tail);
         free(slot->live_text);
         if (slot->session) ds4_session_free(slot->session);
     }
@@ -17879,8 +17930,8 @@ int main(int argc, char **argv) {
     if (s.rewind_point_min_tokens > 0) {
         if (rewind_point_supported())
             server_log(DS4_LOG_KVCACHE,
-                       "ds4-server: rewind point %s tool-chat prompts >= %d tokens",
-                       server_qwen_is_ornith() ? "at the prompt end of" : "before a trailing note in",
+                       "ds4-server: rewind point %s chat prompts >= %d tokens",
+                       server_qwen_is_ornith() ? "at the prompt end of" : "before the closing user turn of",
                        s.rewind_point_min_tokens);
         else if (!qwen4_vision_rewind_enabled())
             server_log(DS4_LOG_DEFAULT,
@@ -20491,6 +20542,11 @@ static void test_rewind_point_tail_by_eval(void) {
     TEST_ASSERT(rewind_point_tail_by_eval(REWIND_POINT_EVAL_TAIL_MAX));
     TEST_ASSERT(!rewind_point_tail_by_eval(REWIND_POINT_EVAL_TAIL_MAX + 1));
     TEST_ASSERT(!rewind_point_tail_by_eval(0));
+    const server_qwen_flavor saved = g_server_qwen_flavor;
+    g_server_qwen_flavor = SERVER_QWEN_FLAVOR_QWEN4_35B;
+    TEST_ASSERT(rewind_point_tail_by_eval(REWIND_POINT_EVAL_TAIL_MAX_QWEN4));
+    TEST_ASSERT(!rewind_point_tail_by_eval(REWIND_POINT_EVAL_TAIL_MAX_QWEN4 + 1));
+    g_server_qwen_flavor = saved;
 }
 
 static void test_rewind_point_resend_and_model(void) {
@@ -20503,14 +20559,15 @@ static void test_rewind_point_resend_and_model(void) {
         append_qwen_generation_prompt(&gen, ds4_think_mode_enabled(r.think_mode));
         char *g = xstrndup(gen.ptr, gen.len);
         /* only the generation prompt after the point: a pure re-send */
-        TEST_ASSERT(rewind_point_suffix_is_resend(&r, g));
+        TEST_ASSERT(rewind_point_suffix_is_resend(&r, NULL, g));
         /* a new user turn before it (a compaction, a side request) is not */
         buf turn = {0};
         buf_puts(&turn, "<|im_start|>user\nSummarize.<|im_end|>\n");
         buf_append(&turn, gen.ptr, gen.len);
         char *t = xstrndup(turn.ptr, turn.len);
-        TEST_ASSERT(!rewind_point_suffix_is_resend(&r, t));
-        TEST_ASSERT(!rewind_point_suffix_is_resend(&r, ""));
+        TEST_ASSERT(!rewind_point_suffix_is_resend(&r, NULL, t));
+        TEST_ASSERT(rewind_point_suffix_is_resend(&r, t, t));   /* the point was before the closing turn */
+        TEST_ASSERT(!rewind_point_suffix_is_resend(&r, NULL, ""));
         free(g);
         free(t);
         buf_free(&gen);
@@ -21193,49 +21250,77 @@ static void test_qwen4_35b_assistant_turns(void) {
     g_server_qwen_flavor = saved;
 }
 
-/* The one-turn note: a user message right after a tool result, last in the
- * prompt.  Anything else gives no cut. */
-static void test_trailing_note_offset(void) {
+/* The closing user turn: everything before it is what the next request repeats
+ * byte for byte, whatever one-turn text the turn carries. */
+static void test_closing_user_turn_offset(void) {
     const server_qwen_flavor saved = g_server_qwen_flavor;
     g_server_qwen_flavor = SERVER_QWEN_FLAVOR_QWEN4_35B;
-#define TN_HEAD "<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nq<|im_end|>\n"
+#define TN_SYS "<|im_start|>system\nS<|im_end|>\n"
+#define TN_HEAD TN_SYS "<|im_start|>user\nq<|im_end|>\n"
 #define TN_CALL "<|im_start|>assistant\n<think></think><tool_call>\n</tool_call><|im_end|>\n"
 #define TN_TOOL "<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n"
 #define TN_NOTE "<|im_start|>user\n[note] verify first<|im_end|>\n"
+#define TN_ANSWER "<|im_start|>assistant\n<think></think>Fine.<|im_end|>\n"
+#define TN_TIMED "<|im_start|>user\nnext?\n\n(Current time: 20:53)<|im_end|>\n"
+#define TN_PLAIN "<|im_start|>user\nnext?<|im_end|>\n"
 #define TN_GEN "<|im_start|>assistant\n<think>"
     request r = {0};
     r.kind = REQ_CHAT;
     r.api = API_OPENAI;
-    r.has_tools = true;
     r.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
     r.think_mode = DS4_THINK_HIGH;
+    for (int tools = 0; tools < 2; tools++) {
+        r.has_tools = tools;
+        /* a reminder after a tool result, dropped from the next request */
+        r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_NOTE TN_GEN;
+        TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_HEAD TN_CALL TN_TOOL));
+        const char *next = TN_HEAD TN_CALL TN_TOOL TN_CALL TN_TOOL TN_GEN;
+        TEST_ASSERT(!strncmp(next, r.prompt_text, closing_user_turn_offset(&r)));
+        TEST_ASSERT(rewind_point_suffix_continues(TN_NOTE TN_GEN, next + closing_user_turn_offset(&r)));
+        /* the time inside the turn, and recalled memory as a message before it */
+        r.prompt_text = (char *)TN_HEAD TN_ANSWER TN_TIMED TN_GEN;
+        TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_HEAD TN_ANSWER));
+        r.prompt_text = (char *)TN_HEAD TN_ANSWER TN_NOTE TN_TIMED TN_GEN;
+        TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_HEAD TN_ANSWER));
+        next = TN_HEAD TN_ANSWER TN_PLAIN TN_ANSWER TN_NOTE TN_TIMED TN_GEN;
+        TEST_ASSERT(!strncmp(next, r.prompt_text, closing_user_turn_offset(&r)));
+        TEST_ASSERT(rewind_point_suffix_continues(TN_NOTE TN_TIMED TN_GEN, next + closing_user_turn_offset(&r)));
+        /* the first turn: the point is the end of the system block */
+        r.prompt_text = (char *)TN_SYS TN_NOTE TN_TIMED TN_GEN;
+        TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_SYS));
+        r.prompt_text = (char *)TN_HEAD TN_GEN;
+        TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_SYS));
+        r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_GEN;                 /* ends on the tool result */
+        TEST_ASSERT(closing_user_turn_offset(&r) == 0);
+        r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_NOTE TN_CALL TN_GEN; /* ends on an assistant turn */
+        TEST_ASSERT(closing_user_turn_offset(&r) == 0);
+        r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_NOTE;                /* no generation prompt */
+        TEST_ASSERT(closing_user_turn_offset(&r) == 0);
+        r.prompt_text = (char *)TN_NOTE TN_TIMED TN_GEN;                        /* nothing before the run */
+        TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_NOTE));
+    }
+    /* the live copy is kept on disk unless the same conversation goes on */
+    const char *tail = TN_NOTE TN_TIMED TN_GEN;
+    TEST_ASSERT(!rewind_point_suffix_continues(tail, TN_PLAIN TN_GEN));              /* not answered: a new chat */
+    TEST_ASSERT(!rewind_point_suffix_continues(tail, "<|im_start|>user\nother<|im_end|>\n" TN_ANSWER TN_TIMED TN_GEN));
+    TEST_ASSERT(!rewind_point_suffix_continues(NULL, TN_PLAIN TN_ANSWER TN_TIMED TN_GEN));
+    TEST_ASSERT(!rewind_point_suffix_continues(tail, NULL));
     r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_NOTE TN_GEN;
-    TEST_ASSERT(trailing_note_offset(&r) == strlen(TN_HEAD TN_CALL TN_TOOL));
-    /* the next request drops the note and replays the turn: same conversation */
-    const char *next = TN_HEAD TN_CALL TN_TOOL TN_CALL TN_TOOL TN_GEN;
-    TEST_ASSERT(!strncmp(next, r.prompt_text, trailing_note_offset(&r)));
-    TEST_ASSERT(rewind_point_suffix_continues(next + trailing_note_offset(&r)));
-    TEST_ASSERT(!rewind_point_suffix_continues(TN_NOTE));
-    r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_GEN;                    /* ends on the tool result */
-    TEST_ASSERT(trailing_note_offset(&r) == 0);
-    r.prompt_text = (char *)TN_HEAD TN_GEN;                                    /* a first user turn */
-    TEST_ASSERT(trailing_note_offset(&r) == 0);
-    r.prompt_text = (char *)TN_HEAD TN_CALL TN_NOTE TN_GEN;                    /* user after an answer */
-    TEST_ASSERT(trailing_note_offset(&r) == 0);
-    r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_NOTE TN_CALL TN_GEN;    /* the note is history now */
-    TEST_ASSERT(trailing_note_offset(&r) == 0);
-    r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_NOTE;                   /* no generation prompt */
-    TEST_ASSERT(trailing_note_offset(&r) == 0);
-    r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_NOTE TN_GEN;
-    r.has_tools = false;
-    TEST_ASSERT(trailing_note_offset(&r) == 0);
-    r.has_tools = true;
     r.api = API_RESPONSES;
-    TEST_ASSERT(trailing_note_offset(&r) == 0);
+    TEST_ASSERT(closing_user_turn_offset(&r) == 0);
+    /* the image cut counts the messages of the run */
+    int turns = 0;
+    TEST_ASSERT(last_user_run_offset(TN_HEAD TN_ANSWER TN_NOTE TN_TIMED, &turns) == strlen(TN_HEAD TN_ANSWER) && turns == 2);
+    TEST_ASSERT(last_user_run_offset(TN_HEAD TN_ANSWER TN_TIMED, &turns) == strlen(TN_HEAD TN_ANSWER) && turns == 1);
+    TEST_ASSERT(last_user_run_offset(TN_HEAD TN_CALL TN_TOOL, &turns) == strlen(TN_HEAD TN_CALL) && turns == 1);
+#undef TN_SYS
 #undef TN_HEAD
 #undef TN_CALL
 #undef TN_TOOL
 #undef TN_NOTE
+#undef TN_ANSWER
+#undef TN_TIMED
+#undef TN_PLAIN
 #undef TN_GEN
     g_server_qwen_flavor = saved;
 }
@@ -27189,7 +27274,7 @@ static void ds4_server_unit_tests_run(void) {
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();
     test_qwen4_35b_assistant_turns();
-    test_trailing_note_offset();
+    test_closing_user_turn_offset();
     test_qwen_prompt_end_text_boundary();
     test_prompt_tail_token_start();
     test_prompt_end_store_len_gates();
