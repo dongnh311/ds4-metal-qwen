@@ -795,7 +795,10 @@ static bool responses_live_has_call_id(server *s, const char *id);
 static bool anthropic_live_has_call_id(server *s, const char *id);
 static stop_list live_tool_call_order(server *s, api_style api, const stop_list *ids);
 
-/* SERVER_MODEL_SYNTAX_QWEN renders one of two ChatML dialects.  Qwen3.8 and
+/* SERVER_MODEL_SYNTAX_QWEN renders one of three ChatML dialects.  Qwen4-35B
+ * is the Qwen3.8 renderer with its own think block (qwen_think_open/close):
+ * its template writes "<think>" + reasoning + "</think>" + content with no
+ * newlines, in history as in the generation prompt.  Qwen3.8 and
  * Ornith share the parser, the XML tool calls and the live tails; Ornith's
  * embedded template (froggeric v22.4.1) adds a terse system block, its own
  * tool instructions and effort default, and different tool-result and
@@ -805,12 +808,28 @@ static stop_list live_tool_call_order(server *s, api_style api, const stop_list 
 typedef enum {
     SERVER_QWEN_FLAVOR_QWEN38 = 0,
     SERVER_QWEN_FLAVOR_ORNITH,
+    SERVER_QWEN_FLAVOR_QWEN4_35B,
 } server_qwen_flavor;
 
 static server_qwen_flavor g_server_qwen_flavor = SERVER_QWEN_FLAVOR_QWEN38;
 
 static bool server_qwen_is_ornith(void) {
     return g_server_qwen_flavor == SERVER_QWEN_FLAVOR_ORNITH;
+}
+
+static bool server_qwen_is_qwen4_35b(void) {
+    return g_server_qwen_flavor == SERVER_QWEN_FLAVOR_QWEN4_35B;
+}
+
+/* The bytes around an assistant turn's reasoning.  The generation prompt, the
+ * replayed history and the remembered live keys must all spell them the same
+ * way: one byte of difference makes every next turn miss the live KV. */
+static const char *qwen_think_open(void) {
+    return server_qwen_is_qwen4_35b() ? "<think>" : "<think>\n";
+}
+
+static const char *qwen_think_close(void) {
+    return server_qwen_is_qwen4_35b() ? "</think>" : "\n</think>\n\n";
 }
 
 /* Ornith template kwargs a request sets through chat_template_kwargs; the
@@ -3434,7 +3453,8 @@ static void append_qwen_tool_calls_text(buf *b, const tool_calls *calls, bool ha
     for (int i = 0; i < calls->len; i++) {
         const tool_call *tc = &calls->v[i];
         const tool_schema_order *order = tool_schema_orders_find(tool_orders, tc->name);
-        if (i == 0) buf_puts(b, has_content ? "\n\n<tool_call>\n<function=" : "<tool_call>\n<function=");
+        if (server_qwen_is_qwen4_35b()) buf_puts(b, "<tool_call>\n<function=");
+        else if (i == 0) buf_puts(b, has_content ? "\n\n<tool_call>\n<function=" : "<tool_call>\n<function=");
         else buf_puts(b, "\n<tool_call>\n<function=");
         buf_puts(b, tc->name ? tc->name : "");
         buf_puts(b, ">\n");
@@ -3947,13 +3967,15 @@ static void append_qwen_assistant_message(buf *out, const chat_msg *m,
     buf_puts(out, "<|im_start|>assistant\n");
     if (!text_starts_with_think_tag(content)) {
         /* an empty reasoning block is exactly the no-thinking generation prompt */
-        buf_puts(out, "<think>\n");
+        buf_puts(out, qwen_think_open());
         append_trimmed_text(out, reasoning);
         /* sampled tool text already carries what the model emitted after its
-         * own </think>; the template separator would double it */
+         * own </think>; the template separator would double it (Qwen4-35B has
+         * no separator) */
         const bool sampled_after_think = !has_content && reasoning[0] &&
             m->calls.raw_tool_text && m->calls.raw_tool_text[0];
-        buf_puts(out, sampled_after_think ? "\n</think>" : "\n</think>\n\n");
+        buf_puts(out, sampled_after_think && !server_qwen_is_qwen4_35b() ?
+                      "\n</think>" : qwen_think_close());
     }
     buf_puts(out, body.ptr ? body.ptr : "");
     buf_free(&body);
@@ -3962,13 +3984,9 @@ static void append_qwen_assistant_message(buf *out, const chat_msg *m,
 }
 
 static void append_qwen_generation_prompt(buf *out, bool think) {
-    if (ds4_qwen4_reasoning_effort_text(DS4_THINK_NONE) != NULL) {
-        buf_puts(out, think ? "<|im_start|>assistant\n<think>"
-                            : "<|im_start|>assistant\n<think></think>");
-        return;
-    }
-    buf_puts(out, think ? "<|im_start|>assistant\n<think>\n"
-                        : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    buf_puts(out, "<|im_start|>assistant\n");
+    buf_puts(out, qwen_think_open());
+    if (!think) buf_puts(out, qwen_think_close());
 }
 
 static void append_qwen_conversation(buf *out, const chat_msgs *msgs, int start,
@@ -12579,10 +12597,22 @@ static int rewind_point_cut_plan(int min_tokens, const ds4_tokens *prompt,
     return cut;
 }
 
-/* Only Ornith (qwen35) sessions can hold a rewind point; elsewhere the flag
- * must not cost a split and a separate tail pass on every turn. */
+static bool qwen4_vision_rewind_enabled(void);
+
+/* Ornith (qwen35) sessions hold a rewind point, and Qwen4-35B ones do with the
+ * engine's qwen4 points enabled; elsewhere the flag must not cost a split and
+ * a separate tail pass. */
 static bool rewind_point_supported(void) {
-    return server_qwen_is_ornith();
+    return server_qwen_is_ornith() ||
+           (server_qwen_is_qwen4_35b() && qwen4_vision_rewind_enabled());
+}
+
+/* The suffix after the point opens with the assistant turn that the live state
+ * just produced: the same conversation goes on with that turn as the client
+ * replays it, so nothing will resume the live copy it replaces. */
+static bool rewind_point_suffix_continues(const char *suffix) {
+    static const char open[] = "<|im_start|>assistant\n";
+    return suffix && !strncmp(suffix, open, sizeof(open) - 1);
 }
 
 /* What follows the point is only the generation prompt: the request repeats
@@ -12628,6 +12658,27 @@ static size_t last_user_turn_offset(const char *text) {
     return last && last != text ? (size_t)(last - text) : 0;
 }
 
+/* Byte offset of a user message that directly follows a tool result and ends the
+ * prompt, or 0.  Gateways and clients append a one-turn note there (a reminder
+ * to verify an edit, a system-reminder) and drop it from the next request, so
+ * the live state, which has read the note, cannot continue: the history the
+ * next request does repeat ends right before it. */
+static size_t trailing_note_offset(const request *r) {
+    static const char marker[] = "<|im_start|>user\n";
+    static const char before[] = "</tool_response><|im_end|>\n";
+    const size_t n = prompt_end_text_len_for(r, true);
+    if (!n) return 0;
+    const size_t off = last_user_turn_offset(r->prompt_text);
+    const size_t before_len = sizeof(before) - 1;
+    if (off < before_len || off >= n) return 0;
+    const char *text = r->prompt_text;
+    if (memcmp(text + off - before_len, before, before_len) != 0) return 0;
+    if (!strncmp(text + off + sizeof(marker) - 1, "<tool_response>", 15)) return 0;
+    /* the note is the last message: nothing but its own end before n */
+    const char *end = strstr(text + off, "<|im_end|>\n");
+    return end && (size_t)(end - text) + strlen("<|im_end|>\n") == n ? off : 0;
+}
+
 static int vision_rewind_point_cut(server *s, const request *r,
                                    const ds4_tokens *prompt, int cached,
                                    size_t *text_len) {
@@ -12663,7 +12714,11 @@ static int rewind_point_cut(server *s, const request *r, const ds4_tokens *promp
     }
     if (s->rewind_point_min_tokens <= 0 || !rewind_point_supported() ||
         prompt->len < s->rewind_point_min_tokens) return 0;
-    const size_t n = prompt_end_text_len_for(r, true);
+    /* Qwen4 text: an ordinary next turn continues the live state, so only a
+     * trailing note is worth a cut. */
+    if (!server_qwen_is_ornith() && r->image_count) return 0;
+    const size_t n = server_qwen_is_ornith() ? prompt_end_text_len_for(r, true) :
+                                               trailing_note_offset(r);
     if (!n) return 0;
     ds4_tokens tail = {0};
     ds4_tokenize_rendered_chat(s->engine, r->prompt_text + n, &tail);
@@ -13659,7 +13714,7 @@ static char *think_budget_suffix_text(const char *message) {
     buf b = {0};
     buf_puts(&b, "\n\n");
     buf_puts(&b, message && message[0] ? message : DS4_THINK_BUDGET_DEFAULT_MESSAGE);
-    buf_puts(&b, "\n</think>\n\n");
+    buf_puts(&b, qwen_think_close());
     return buf_take(&b);
 }
 
@@ -13791,7 +13846,7 @@ static char *build_invalid_qwen_tool_error_suffix(const request *r,
              "<tool_call>, or answer normally if no tool is needed.");
     buf suffix = {0};
     if (r && ds4_think_mode_enabled(r->think_mode) && thinking && thinking->inside) {
-        buf_puts(&suffix, "\n</think>\n\n");
+        buf_puts(&suffix, qwen_think_close());
     }
     buf_puts(&suffix, "<|im_end|>\n<|im_start|>user");
     append_qwen_tool_response(&suffix, tool_error.ptr ? tool_error.ptr : "", tool_error.len);
@@ -14258,7 +14313,7 @@ static char *build_qwen_assistant_suffix(const request *r, const char *content,
     buf suffix = {0};
     if (r && ds4_think_mode_enabled(r->think_mode)) {
         if (with_reasoning) append_trimmed_text(&suffix, reasoning);
-        buf_puts(&suffix, "\n</think>\n\n");
+        buf_puts(&suffix, qwen_think_close());
     }
     buf body = {0};
     append_trimmed_text(&body, content);
@@ -14349,12 +14404,15 @@ static char *build_thinking_visible_text(const request *r,
     if (r->model_syntax == SERVER_MODEL_SYNTAX_QWEN) {
         /* the next request renders this turn as an empty think block plus the
          * trimmed content, closed by <|im_end|> */
-        const char *gen = "<|im_start|>assistant\n<think>\n";
-        const size_t gen_len = strlen(gen);
-        if (pt_len < gen_len || memcmp(r->prompt_text + pt_len - gen_len, gen, gen_len) != 0) return NULL;
+        buf gen = {0};
+        append_qwen_generation_prompt(&gen, true);
+        const bool open = pt_len >= gen.len &&
+            memcmp(r->prompt_text + pt_len - gen.len, gen.ptr, gen.len) == 0;
+        buf_free(&gen);
+        if (!open) return NULL;
         buf visible = {0};
         buf_append(&visible, r->prompt_text, pt_len);
-        buf_puts(&visible, "\n</think>\n\n");
+        buf_puts(&visible, qwen_think_close());
         append_trimmed_text(&visible, content ? content : "");
         buf_puts(&visible, "<|im_end|>\n");
         return buf_take(&visible);
@@ -15135,7 +15193,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
          * so the original conversation can still resume from it.  A pure
          * re-send repeats the request whose reply it drops: nothing to keep. */
         if (s->kv.enabled && live_before >= s->kv.opt.min_tokens &&
-            !rewind_point_suffix_is_resend(&j->req, j->req.prompt_text + reuse.suffix_off))
+            !rewind_point_suffix_is_resend(&j->req, j->req.prompt_text + reuse.suffix_off) &&
+            (server_qwen_is_ornith() ||
+             !rewind_point_suffix_continues(j->req.prompt_text + reuse.suffix_off)))
             kv_cache_store_current(s, slot, "evict");
         pthread_mutex_lock(&s->inference_mu);
         ds4_session_rewind(slot->session, reuse.reuse_tokens);
@@ -17679,8 +17739,10 @@ int main(int argc, char **argv) {
     }
     /* Ornith renders its own ChatML dialect (spec §5); every other engine
      * keeps the Qwen3.8 flavor. */
-    g_server_qwen_flavor = ds4_engine_is_qwen35moe(engine) ?
-        SERVER_QWEN_FLAVOR_ORNITH : SERVER_QWEN_FLAVOR_QWEN38;
+    /* only the Qwen4-35B template has an effort line with thinking off */
+    g_server_qwen_flavor = ds4_engine_is_qwen35moe(engine) ? SERVER_QWEN_FLAVOR_ORNITH :
+        ds4_engine_is_qwen4(engine) && ds4_qwen4_reasoning_effort_text(DS4_THINK_NONE) ?
+        SERVER_QWEN_FLAVOR_QWEN4_35B : SERVER_QWEN_FLAVOR_QWEN38;
 
     if (cfg.engine.distributed.role == DS4_DISTRIBUTED_WORKER) {
         ds4_dist_generation_options gen = {
@@ -17817,11 +17879,12 @@ int main(int argc, char **argv) {
     if (s.rewind_point_min_tokens > 0) {
         if (rewind_point_supported())
             server_log(DS4_LOG_KVCACHE,
-                       "ds4-server: rewind point at the prompt end of tool-chat prompts >= %d tokens",
+                       "ds4-server: rewind point %s tool-chat prompts >= %d tokens",
+                       server_qwen_is_ornith() ? "at the prompt end of" : "before a trailing note in",
                        s.rewind_point_min_tokens);
         else if (!qwen4_vision_rewind_enabled())
             server_log(DS4_LOG_DEFAULT,
-                       "ds4-server: --rewind-point-min-tokens ignored: Ornith only");
+                       "ds4-server: --rewind-point-min-tokens ignored: Ornith and Qwen4-35B only");
     }
     if (!server_qwen_is_ornith() && qwen4_vision_rewind_enabled()) {
         const int min_tokens = s.rewind_point_min_tokens > 0 ?
@@ -20460,6 +20523,17 @@ static void test_rewind_point_resend_and_model(void) {
     TEST_ASSERT(!rewind_point_supported());
     g_server_qwen_flavor = SERVER_QWEN_FLAVOR_ORNITH;
     TEST_ASSERT(rewind_point_supported());
+    /* Qwen4-35B: only when the engine keeps qwen4 points */
+    const char *env = getenv("DS4_QWEN4_VISION_REWIND");
+    char *old_env = env ? xstrdup(env) : NULL;
+    g_server_qwen_flavor = SERVER_QWEN_FLAVOR_QWEN4_35B;
+    unsetenv("DS4_QWEN4_VISION_REWIND");
+    TEST_ASSERT(!rewind_point_supported());
+    setenv("DS4_QWEN4_VISION_REWIND", "1", 1);
+    TEST_ASSERT(rewind_point_supported());
+    if (old_env) setenv("DS4_QWEN4_VISION_REWIND", old_env, 1);
+    else unsetenv("DS4_QWEN4_VISION_REWIND");
+    free(old_env);
     g_server_qwen_flavor = saved;
 }
 
@@ -21039,6 +21113,131 @@ static void test_qwen_tool_visible_checkpoint_boundary(void) {
             chat_msgs_free(&msgs);
         }
     }
+}
+
+/* Qwen4-35B assistant turns, byte for byte as the GGUF's own template renders
+ * them (jinja2 output): no newline around the reasoning, none between content
+ * and calls.  The live keys must then be a prefix of the next prompt, with the
+ * reasoning replayed or omitted. */
+static void test_qwen4_35b_assistant_turns(void) {
+    const server_qwen_flavor saved = g_server_qwen_flavor;
+    g_server_qwen_flavor = SERVER_QWEN_FLAVOR_QWEN4_35B;
+    static const struct { const char *content, *reasoning; int calls; const char *want; } cases[] = {
+        {"Done.", NULL, 0, "<think></think>Done."},
+        {"Done.", "why", 0, "<think>why</think>Done."},
+        {"", NULL, 1, "<think></think><tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"},
+        {"Running.", NULL, 1, "<think></think>Running.<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"},
+        {"", "why", 2, "<think>why</think><tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"
+                       "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"},
+    };
+    for (int think = 0; think < 2; think++) {
+        const ds4_think_mode mode = think ? DS4_THINK_HIGH : DS4_THINK_NONE;
+        const char *gen = think ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
+        for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+            for (int raw = 0; raw < (cases[c].calls ? 2 : 1); raw++) {
+                chat_msgs msgs = {0};
+                chat_msg user = {.role = xstrdup("user"), .content = xstrdup("run it")};
+                chat_msgs_push(&msgs, user);
+                request r = {0};
+                r.kind = REQ_CHAT;
+                r.api = API_OPENAI;
+                r.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+                r.think_mode = mode;
+                r.prompt_text = render_qwen_chat_prompt_text(&msgs, NULL, NULL, mode);
+                const size_t pt = strlen(r.prompt_text);
+                TEST_ASSERT(pt > strlen(gen) && !strcmp(r.prompt_text + pt - strlen(gen), gen));
+
+                chat_msg a = {.role = xstrdup("assistant"), .content = xstrdup(cases[c].content)};
+                if (cases[c].reasoning) a.reasoning = xstrdup(cases[c].reasoning);
+                for (int k = 0; k < cases[c].calls; k++) {
+                    tool_call tc = {.name = xstrdup("bash"), .arguments = xstrdup("{\"command\":\"ls\"}")};
+                    tool_calls_push(&a.calls, tc);
+                }
+                if (raw) a.calls.raw_tool_text = xstrdup(strstr(cases[c].want, "<tool_call>"));
+                char *visible = cases[c].calls ?
+                    (raw ? build_qwen_tool_turn_visible_text(&r, "tool_calls", false, a.content, &a.calls) : NULL) :
+                    (think ? build_thinking_visible_text(&r, a.content) : NULL);
+                chat_msgs_push(&msgs, a);
+                chat_msg next_user = {.role = xstrdup(cases[c].calls ? "tool" : "user"), .content = xstrdup("ok")};
+                chat_msgs_push(&msgs, next_user);
+                char *next = render_qwen_chat_prompt_text(&msgs, NULL, NULL, mode);
+                buf want = {0};
+                buf_puts(&want, "<|im_start|>assistant\n");
+                buf_puts(&want, cases[c].want);
+                buf_puts(&want, "<|im_end|>\n");
+                TEST_ASSERT(strstr(next, want.ptr) != NULL);
+                /* sampled bytes = generation prompt + what follows "<think>":
+                 * replayed reasoning continues the live tokens themselves */
+                const bool same_bytes = !think ? !cases[c].reasoning : cases[c].reasoning != NULL;
+                if (same_bytes) {
+                    buf live = {0};
+                    buf_puts(&live, r.prompt_text);
+                    buf_puts(&live, cases[c].want + (think ? strlen("<think>") : strlen("<think></think>")));
+                    TEST_ASSERT(!strncmp(next, live.ptr, live.len));
+                    buf_free(&live);
+                }
+                if (visible && !cases[c].reasoning)
+                    TEST_ASSERT(!strncmp(next, visible, strlen(visible)));
+                TEST_ASSERT(cases[c].calls ? (visible != NULL) == (raw != 0) : (visible != NULL) == (think != 0));
+                buf_free(&want);
+                free(visible);
+                free(next);
+                free(r.prompt_text);
+                chat_msgs_free(&msgs);
+            }
+        }
+    }
+    char *cut = think_budget_suffix_text("Stop.");
+    TEST_ASSERT(!strcmp(cut, "\n\nStop.</think>"));
+    free(cut);
+    g_server_qwen_flavor = saved;
+}
+
+/* The one-turn note: a user message right after a tool result, last in the
+ * prompt.  Anything else gives no cut. */
+static void test_trailing_note_offset(void) {
+    const server_qwen_flavor saved = g_server_qwen_flavor;
+    g_server_qwen_flavor = SERVER_QWEN_FLAVOR_QWEN4_35B;
+#define TN_HEAD "<|im_start|>system\nS<|im_end|>\n<|im_start|>user\nq<|im_end|>\n"
+#define TN_CALL "<|im_start|>assistant\n<think></think><tool_call>\n</tool_call><|im_end|>\n"
+#define TN_TOOL "<|im_start|>user\n<tool_response>\nok\n</tool_response><|im_end|>\n"
+#define TN_NOTE "<|im_start|>user\n[note] verify first<|im_end|>\n"
+#define TN_GEN "<|im_start|>assistant\n<think>"
+    request r = {0};
+    r.kind = REQ_CHAT;
+    r.api = API_OPENAI;
+    r.has_tools = true;
+    r.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+    r.think_mode = DS4_THINK_HIGH;
+    r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_NOTE TN_GEN;
+    TEST_ASSERT(trailing_note_offset(&r) == strlen(TN_HEAD TN_CALL TN_TOOL));
+    /* the next request drops the note and replays the turn: same conversation */
+    const char *next = TN_HEAD TN_CALL TN_TOOL TN_CALL TN_TOOL TN_GEN;
+    TEST_ASSERT(!strncmp(next, r.prompt_text, trailing_note_offset(&r)));
+    TEST_ASSERT(rewind_point_suffix_continues(next + trailing_note_offset(&r)));
+    TEST_ASSERT(!rewind_point_suffix_continues(TN_NOTE));
+    r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_GEN;                    /* ends on the tool result */
+    TEST_ASSERT(trailing_note_offset(&r) == 0);
+    r.prompt_text = (char *)TN_HEAD TN_GEN;                                    /* a first user turn */
+    TEST_ASSERT(trailing_note_offset(&r) == 0);
+    r.prompt_text = (char *)TN_HEAD TN_CALL TN_NOTE TN_GEN;                    /* user after an answer */
+    TEST_ASSERT(trailing_note_offset(&r) == 0);
+    r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_NOTE TN_CALL TN_GEN;    /* the note is history now */
+    TEST_ASSERT(trailing_note_offset(&r) == 0);
+    r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_NOTE;                   /* no generation prompt */
+    TEST_ASSERT(trailing_note_offset(&r) == 0);
+    r.prompt_text = (char *)TN_HEAD TN_CALL TN_TOOL TN_NOTE TN_GEN;
+    r.has_tools = false;
+    TEST_ASSERT(trailing_note_offset(&r) == 0);
+    r.has_tools = true;
+    r.api = API_RESPONSES;
+    TEST_ASSERT(trailing_note_offset(&r) == 0);
+#undef TN_HEAD
+#undef TN_CALL
+#undef TN_TOOL
+#undef TN_NOTE
+#undef TN_GEN
+    g_server_qwen_flavor = saved;
 }
 
 /* The prompt-end key is a qwen tool-turn prompt up to the end of its last
@@ -26989,6 +27188,8 @@ static void ds4_server_unit_tests_run(void) {
     test_render_qwen_chat_prompt_text();
     test_render_qwen_tool_round_trip();
     test_qwen_tool_visible_checkpoint_boundary();
+    test_qwen4_35b_assistant_turns();
+    test_trailing_note_offset();
     test_qwen_prompt_end_text_boundary();
     test_prompt_tail_token_start();
     test_prompt_end_store_len_gates();

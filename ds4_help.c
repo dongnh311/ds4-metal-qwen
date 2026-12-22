@@ -381,7 +381,7 @@ static void print_kv_cache(FILE *fp, const help_colors *c) {
     opt(fp, c, "--kv-cache-boundary-trim-tokens N", "Trim tail tokens for cold boundary saves. Default: 32");
     opt(fp, c, "--kv-cache-boundary-align-tokens N", "Align cold boundary saves to this multiple. Default: 2048");
     opt(fp, c, "--kv-cache-prompt-end-min-tokens N", "Save Qwen3.8 (not Ornith) tool-turn prompts of N+ tokens at the end of the last message, for compaction turns. Needs --kv-disk-dir; N must be >= --kv-cache-min-tokens. 0 disables. Default: 0");
-    opt(fp, c, "--rewind-point-min-tokens N", "Keep an in-memory rewind point (Ornith) at the end of the last message of chat prompts of N+ tokens, so a re-sent, retried or compaction request skips the re-prefill. No disk writes. 0 disables. Default: 0");
+    opt(fp, c, "--rewind-point-min-tokens N", "Keep an in-memory rewind point in chat prompts of N+ tokens: on Ornith at the end of the last message, so a re-sent, retried or compaction request skips the re-prefill; on Qwen4-35B (with DS4_QWEN4_VISION_REWIND=1) before a one-turn note that follows a tool result. No disk writes. 0 disables. Default: 0");
     opt(fp, c, "--kv-cache-reject-different-quant", "Reject checkpoints written with different routed-expert quantization.");
     opt(fp, c, "--disable-exact-dsml-tool-replay", "Disable exact sampled DSML tool replay map.");
     opt(fp, c, "--tool-memory-max-ids N", "Exact tool-call IDs kept in RAM. Default: 100000");

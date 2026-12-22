@@ -173,8 +173,14 @@ later request whose text starts with that prompt up to the cut restores the
 point and prefills only what follows. This covers a client re-sending or
 retrying the last request, and a Claude Code compaction, which drops the last
 reply and adds a user message. It writes nothing to disk and needs no disk
-cache. The log shows `rewind point remembered` and `rewind point hit`. Other
-models ignore the flag.
+cache. The log shows `rewind point remembered` and `rewind point hit`.
+
+On Qwen4-35B, with `DS4_QWEN4_VISION_REWIND=1`, the same flag covers another
+case. An ordinary next tool turn already continues the live state. It cannot
+when a gateway or client appended a one-turn note (a user message after the
+last tool result) and drops it from the next request, so for those prompts the
+point sits right before the note. N is also the minimum length for the image
+rewind point there. Other models ignore the flag for text.
 
 Quantization variants may share compatible prefixes. Add
 `--kv-cache-reject-different-quant` for same-quant reuse only.
