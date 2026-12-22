@@ -1,0 +1,153 @@
+/* Model-backed oracle for the live state of a Qwen4 session after rewinds.
+ *
+ * Run with the production ds4 slot stopped (one model process on 64 GB):
+ *   DS4_TEST_MODEL=/path/to/Qwen4-35B.gguf make test-qwen4-rewind-state
+ *
+ * X decodes a copy-heavy reply speculatively (MTP, plus prompt lookup with
+ * DS4_QWEN4_PLD=1); Y evaluates the same tokens one at a time and is never
+ * rewound.  A first pass never rewinds: it shows the drift that batched
+ * verification alone causes (rounding; it grows over the reply).  The second
+ * pass rewinds X into every third block of 4+ tokens, as the server does when
+ * a tool call ends there, and one token into each block that follows a rejected
+ * draft (that draft's snapshot sits at the same position).  After a rewind X must pick the token the block had
+ * verified next, and must not flip Y's argmax where Y is certain: a state that
+ * was reset or taken from a rejected draft is 30+ logits off.  Then the rewind
+ * point: restore, and its loss when another prompt takes the session. */
+#include "ds4.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CTX 16384
+
+static void fail(const char *what) {
+    fprintf(stderr, "FAIL: %s\n", what);
+    exit(1);
+}
+
+typedef struct { float max; int rows, flips; float flip_gap; } drift;
+static float *lx, *ly;
+static int vocab;
+
+/* Largest logit difference, and argmax flips with the reference's top-2 gap. */
+static void compare(ds4_session *x, ds4_session *y, drift *d) {
+    if (ds4_session_copy_logits(x, lx, vocab) != vocab || ds4_session_copy_logits(y, ly, vocab) != vocab) fail("copy logits");
+    int ax = 0, ay = 0;
+    for (int k = 0; k < vocab; k++) {
+        const float v = fabsf(lx[k] - ly[k]);
+        if (v > d->max) d->max = v;
+        if (lx[k] > lx[ax]) ax = k;
+        if (ly[k] > ly[ay]) ay = k;
+    }
+    d->rows++;
+    if (ax != ay) {
+        d->flips++;
+        if (ly[ay] - ly[ax] > d->flip_gap) d->flip_gap = ly[ay] - ly[ax];
+    }
+}
+
+static void report(const char *what, const drift *d) {
+    printf("%-34s rows %3d  max |dlogit| %8.4f  argmax flips %d (largest top-2 gap %.4f)\n",
+           what, d->rows, d->max, d->flips, d->flip_gap);
+}
+
+int main(void) {
+    const char *model = getenv("DS4_TEST_MODEL");
+    if (!model || !model[0]) fail("set DS4_TEST_MODEL to the Qwen4-35B GGUF");
+    setenv("DS4_QWEN4_VISION_REWIND", "1", 1);
+    const bool pld = getenv("DS4_QWEN4_PLD") && getenv("DS4_QWEN4_PLD")[0] == '1';
+    ds4_engine_options opt = {.model_path = model, .backend = DS4_BACKEND_METAL, .n_threads = 1,
+                              .context_size = CTX, .glm_mtp = true, .mtp_draft_tokens = 1};
+    ds4_engine *e = NULL;
+    char err[256] = "";
+    if (ds4_engine_open(&e, &opt) != 0) fail("engine open");
+    vocab = ds4_engine_vocab_size(e);
+    lx = malloc((size_t)vocab * sizeof(float));
+    ly = malloc((size_t)vocab * sizeof(float));
+
+    static char text[65536];
+    size_t n = 0;
+    n += (size_t)snprintf(text + n, sizeof(text) - n, "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nRepeat this file exactly:\n");
+    for (int i = 0; i < 60; i++)
+        n += (size_t)snprintf(text + n, sizeof(text) - n, "def step_%d(state, value):\n    state['k%d'] = value * %d\n    return state\n\n", i, i * 7 % 31, i * 13 % 17);
+    snprintf(text + n, sizeof(text) - n, "<|im_end|>\n<|im_start|>assistant\n<think></think>");
+    ds4_tokens a = {0}, other = {0};
+    ds4_tokenize_rendered_chat(e, text, &a);
+
+    ds4_session *x = NULL, *y = NULL;
+    if (ds4_session_create(&x, e, CTX) || ds4_session_create(&y, e, CTX)) fail("session create");
+    if (ds4_session_sync(x, &a, err, sizeof(err)) || ds4_session_sync(y, &a, err, sizeof(err))) fail(err);
+    if (!ds4_session_mark_rewind_point(x) || ds4_session_rewind_point_pos(x) != a.len) fail("mark rewind point");
+
+    drift control = {0}, rewound = {0}, after = {0}, point = {0};
+    int spans = 0, rewinds = 0, after_reject = 0, wrong_next = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        spans = 0;
+        int prev = 0;
+        while (ds4_session_pos(x) < a.len + 420) {
+            int acc[32];
+            const int start = ds4_session_pos(x);
+            const int k = ds4_session_eval_speculative_argmax(x, ds4_session_argmax(x), 32, -1, acc, 32, err, sizeof(err));
+            if (k <= 0) fail(err);
+            int keep = k;
+            const bool span = k >= 4, rejected = prev == 1;
+            spans += span;
+            prev = k;
+            if (span && pass == 1 && (rejected || spans % 3 == 0)) {
+                keep = rejected ? 1 : 1 + (spans * 5) % (k - 1);
+                after_reject += rejected;
+                ds4_session_rewind(x, start + keep);
+                rewinds++;
+                if (!ds4_session_checkpoint_valid(x) || ds4_session_pos(x) != start + keep) fail("rewind lost the checkpoint");
+                if (ds4_session_argmax(x) != acc[keep]) {
+                    wrong_next++;
+                    fprintf(stderr, "rewind to %d (block at %d, %d of %d kept): next token %d, the block verified %d\n",
+                            start + keep, start, keep, k, ds4_session_argmax(x), acc[keep]);
+                }
+            }
+            for (int i = 0; i < keep; i++) if (ds4_session_eval(y, acc[i], err, sizeof(err))) fail(err);
+            compare(x, y, pass == 0 ? &control : keep != k ? &rewound : &after);
+        }
+        printf("pass %d: reply %d tokens, blocks >= 4 tokens: %d, rewinds into them: %d (%d after a rejected draft)\n",
+               pass, ds4_session_pos(x) - a.len, spans, rewinds, after_reject);
+        if (pass == 0) {
+            ds4_session_invalidate(x);
+            ds4_session_invalidate(y);
+            if (ds4_session_sync(x, &a, err, sizeof(err)) || ds4_session_sync(y, &a, err, sizeof(err))) fail(err);
+            if (!ds4_session_mark_rewind_point(x)) fail("mark rewind point again");
+        }
+    }
+    report("no rewinds", &control);
+    report("right after a rewind into a block", &rewound);
+    report("other blocks of the rewound pass", &after);
+
+    /* the point: restore it and evaluate another continuation on both */
+    ds4_session_rewind(x, a.len);
+    if (!ds4_session_checkpoint_valid(x) || ds4_session_pos(x) != a.len) fail("rewind to the point");
+    ds4_session_invalidate(y);
+    if (ds4_session_sync(y, &a, err, sizeof(err))) fail(err);
+    for (int i = 0; i < 48; i++) {
+        const int t = a.v[a.len / 2 + i];
+        if (ds4_session_eval(x, t, err, sizeof(err)) || ds4_session_eval(y, t, err, sizeof(err))) fail(err);
+        compare(x, y, &point);
+    }
+    report("after a rewind to the point", &point);
+
+    /* another, longer prompt overwrites the rows below the point */
+    for (int i = a.len - 1; i >= 0; i--) ds4_tokens_push(&other, a.v[i]);
+    for (int i = 0; i < 64; i++) ds4_tokens_push(&other, a.v[i]);
+    if (ds4_session_sync(x, &other, err, sizeof(err))) fail(err);
+    const int left = ds4_session_rewind_point_pos(x);
+    printf("point after a foreign prompt: %d\n", left);
+
+    if (pld && (!after_reject || rewinds == after_reject)) fail("a rewind case never came up: the test proved nothing");
+    if (wrong_next || rewound.flip_gap > 1.0f || after.flip_gap > 1.0f) fail("a rewind into a block changed the state");
+    if (point.max > 0.05f || point.flips) fail("the point did not restore the state");
+    if (left != -1) fail("a foreign prompt kept the rewind point");
+    printf("PASS: qwen4 rewind state (pld=%d)\n", pld);
+    ds4_session_free(x);
+    ds4_session_free(y);
+    ds4_engine_close(e);
+    return 0;
+}

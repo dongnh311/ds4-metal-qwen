@@ -60938,6 +60938,9 @@ typedef struct ds4_qwen4_gpu_graph {
     uint32_t snap0_pos;
     int32_t snap0_mrope_delta;
     bool snap0_valid;
+    /* snap0 holds the state before the last prompt-lookup span, at snap0_pos:
+     * a rewind into that span restores it and replays the few kept tokens. */
+    bool span_snap_valid;
     uint32_t mtp_pos;
     uint32_t n_logit_rows;
     bool snap_after_first;   /* set by the caller for a 2-token verify: snapshot the state after row 0 */
@@ -61751,6 +61754,7 @@ static void qwen4_graph_reset(ds4_qwen4_gpu_graph *g) {
     g->snap_valid = false;
     g->snap2_valid = false;
     g->snap0_valid = false;
+    g->span_snap_valid = false;
     g->snap_after_first = false;
     g->snap_after_second = false;
 }
@@ -62814,6 +62818,11 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
             return false;
         }
     }
+    /* A snapshot ahead of the live position belongs to a draft that was
+     * rejected.  Once other tokens take those rows its position matches again
+     * and a rewind would restore the rejected token's state. */
+    if (g->snap_pos > g->pos) g->snap_valid = false;
+    if (g->snap2_pos > g->pos) g->snap2_valid = false;
     const uint32_t pos0 = g->pos;
     const uint32_t n_trunk = DS4_N_LAYER - DS4_N_NEXTN_PREDICT;
     const uint32_t hc_dim = DS4_N_EMBD * DS4_N_HC;
@@ -67289,7 +67298,7 @@ static int qwen4_session_load_payload(ds4_session *s, FILE *fp, const uint32_t *
     s->mtp_draft_valid = false;
     s->glm_mtp_have = 0;
     s->glm_mtp_have2 = false;
-    g->snap_valid = g->snap2_valid = g->snap0_valid = false;
+    g->snap_valid = g->snap2_valid = g->snap0_valid = g->span_snap_valid = false;
     /* Grow-on-demand KV: the payload rewrites every row and all recurrent
      * state the graph keeps, so start the graph over and size it for this
      * checkpoint.  A restore after a long conversation then gives back the
@@ -79405,6 +79414,8 @@ static int qwen4_span_verify(ds4_session *s, int first_token, const int *span, i
     float *rows = s->qwen4_verify_logits;
     int toks[18]; toks[0] = first_token;
     for (int i = 0; i < ns; i++) toks[1 + i] = span[i];
+    /* snap0 and the logit rows paired with every snapshot are overwritten here */
+    g->snap_valid = g->snap2_valid = g->snap0_valid = g->span_snap_valid = false;
     if (!qwen4_graph_ensure_snap0(g) || !qwen4_graph_state_copy0(g, true)) return -2; /* caller falls back */
     g->snap_after_first = false; g->snap_after_second = false;
     g->verify_rows_exact = true;             /* per-row exact attention/gate over the span */
@@ -79438,6 +79449,7 @@ static int qwen4_span_verify(ds4_session *s, int first_token, const int *span, i
     }
     token_vec_push(&s->checkpoint, first_token);
     for (int i = 0; i < k; i++) token_vec_push(&s->checkpoint, span[i]);
+    g->span_snap_valid = true;
     s->checkpoint_valid = true;
     s->glm_mtp_have = 0; s->glm_mtp_have2 = false; s->mtp_draft_valid = false;
     s->qwen4_spec_cycles++; s->qwen4_spec_accepted += (uint64_t)k;
@@ -79561,6 +79573,7 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
      * cannot serve that rewind, so save the pre-verify state first; without
      * it the rewind resets the recurrent state and the next eval replays
      * the whole kept context. */
+    if (s->engine->dspark_exact_sampling) g->span_snap_valid = false;   /* the save below reuses snap0 */
     g->snap0_valid = s->engine->dspark_exact_sampling &&
         qwen4_graph_ensure_snap0(g) &&
         qwen4_graph_state_copy0(g, true);
@@ -81029,6 +81042,9 @@ static int ds4_session_sync_internal(ds4_session *s, const ds4_tokens *prompt, c
             ds4_tokens_starts_with(prompt, &s->checkpoint)) {
             start = s->checkpoint.len;
         } else {
+            /* the rows a rewind point would reuse are about to be overwritten */
+            s->rewind_valid = false;
+            s->vision_rewind_valid = false;
             qwen4_graph_reset(&s->qwen4_graph);
             s->checkpoint.len = 0;
             s->checkpoint_valid = false;
@@ -85896,7 +85912,7 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
             mem[i].row0 = N;
             pos0[i] = g->pos;
             /* The logit rows below replace those paired with older snapshots. */
-            g->snap_valid = g->snap2_valid = g->snap0_valid = false;
+            g->snap_valid = g->snap2_valid = g->snap0_valid = g->span_snap_valid = false;
             if (s->glm_mtp_have && s->glm_mtp_parent == items[i].token &&
                 s->ctx_size - s->checkpoint.len >= 2 && g->pos + 2u <= g->ctx_cap &&
                 g->snap_ple_hist && g->mtp_R) {
@@ -91159,6 +91175,34 @@ static void ds4_session_trim_vision_identities(ds4_session *s, int pos) {
     s->checkpoint_image_count = keep;
 }
 
+#if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
+/* A prompt-lookup span commits up to 18 tokens in one forward, and a tool call
+ * or a stop can end inside it.  Restore the state saved before the span and
+ * replay the kept part of it (the partial-accept path does the same), so the
+ * live state and its logits are exact at pos.  Without this the graph resets
+ * and the next turn replays the whole conversation.  Attention rows below
+ * snap0_pos are append-only and untouched.  false: nothing was changed. */
+static bool qwen4_session_rewind_into_span(ds4_session *s, int pos) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    if (!g->span_snap_valid || (uint32_t)pos <= g->snap0_pos || pos > s->checkpoint.len) return false;
+    const uint32_t base = g->snap0_pos, n = (uint32_t)pos - base;
+    if (n > 18u || n > g->cap_tokens) return false;
+    if (!qwen4_graph_state_copy0(g, false)) return false;
+    g->snap_valid = g->snap2_valid = g->snap0_valid = false;
+    g->snap_after_first = g->snap_after_second = false;
+    g->verify_rows_exact = true;
+    ds4_gpu_qwen4_set_verify_rows_exact(true);
+    const bool ok = qwen4_graph_forward_tokens(g, &s->engine->model, &s->engine->weights,
+                                               s->checkpoint.v + base, n, s->logits, false);
+    g->verify_rows_exact = false;
+    ds4_gpu_qwen4_set_verify_rows_exact(false);
+    if (g->mtp_pos > (uint32_t)pos) g->mtp_pos = (uint32_t)pos;
+    s->glm_mtp_have = 0;
+    s->glm_mtp_have2 = false;
+    return ok && g->pos == (uint32_t)pos;
+}
+#endif
+
 void ds4_session_rewind(ds4_session *s, int pos) {
     if (!s) return;
     if (pos < 0) pos = 0;
@@ -91198,12 +91242,13 @@ void ds4_session_rewind(ds4_session *s, int pos) {
             g->snap2_valid = false;
             g->snap0_valid = false;
             if (g->mtp_pos > (uint32_t)pos) g->mtp_pos = (uint32_t)pos;
-        } else {
+        } else if (!qwen4_session_rewind_into_span(s, pos)) {
             qwen4_graph_reset(g);
         }
+        if (g->span_snap_valid && (uint32_t)pos < g->snap0_pos) g->span_snap_valid = false;
         /* Qwen eval replays the kept transcript if reset left the graph behind. */
         state_ok = true;
-        s->qwen4_rewound = logit_row < 0;
+        s->qwen4_rewound = g->pos != (uint32_t)pos;
     }
 #endif
 #ifdef DS4_HAS_QWEN4_METAL
@@ -91224,7 +91269,7 @@ void ds4_session_rewind(ds4_session *s, int pos) {
             ds4_session_trim_vision_identities(s, pos);
             g->mrope_delta = s->rewind_mrope_delta;
             g->mtp_pos = s->rewind_mtp_pos;
-            g->snap_valid = false;
+            g->snap_valid = g->snap2_valid = g->snap0_valid = g->span_snap_valid = false;
             g->snap_after_first = false;
             memcpy(s->logits, s->rewind_logits, (size_t)DS4_N_VOCAB * sizeof(float));
             if (ds4_session_is_qwen4(s)) s->qwen4_rewound = false;
