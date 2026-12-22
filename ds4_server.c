@@ -12786,6 +12786,14 @@ static bool rewind_point_tail_by_eval(int tail) {
                                                              REWIND_POINT_EVAL_TAIL_MAX);
 }
 
+static int server_session_sync(server *s, server_slot *slot,
+                               const ds4_tokens *prompt,
+                               char *err, size_t errlen);
+static int server_session_sync_multimodal(server *s, server_slot *slot,
+                                          const ds4_tokens *prompt,
+                                          const ds4_vision_span *images,
+                                          size_t image_count,
+                                          char *err, size_t errlen);
 static bool server_prefill_enter(server *s, server_slot *slot);
 static void server_prefill_leave(server *s);
 
@@ -12809,6 +12817,45 @@ static int rewind_point_eval_to(server *s, server_slot *slot, const request *r,
         server_log(DS4_LOG_KVCACHE, "ds4-server: rewind point tail by eval tokens=%d",
                    target - pos);
     return rc;
+}
+
+/* A request's rewind point: prefill stops at cut, the engine keeps the state. */
+typedef struct {
+    int cut;            /* 0 = none */
+    size_t text_len;
+    bool vision;
+    bool placed;
+    bool marked;
+} rewind_point_plan;
+
+/* Bring the session to the cut and mark it there.  The session cannot go back
+ * to a cut it has passed (it would prefill the prompt again from 0), so every
+ * split beyond the cut calls this first with its own position as limit. */
+static int rewind_point_place_before(server *s, server_slot *slot, const request *r,
+                                     const ds4_tokens *prompt, bool multimodal, int limit,
+                                     rewind_point_plan *plan, char *err, size_t errlen) {
+    if (plan->cut <= 0 || plan->placed || plan->cut >= limit) return 0;
+    plan->placed = true;
+    /* a short gap to the cut (a compaction's user message after a hit) also
+     * goes through evals rather than its own prefill pass */
+    int rc = rewind_point_eval_to(s, slot, r, prompt, plan->cut, err, errlen);
+    if (rc == 0 && ds4_session_pos(slot->session) != plan->cut) {
+        ds4_tokens prefix = {0};
+        tokens_copy_prefix(&prefix, prompt, plan->cut);
+        rc = multimodal ?
+            server_session_sync_multimodal(s, slot, &prefix, r->images, r->image_count, err, errlen) :
+            server_session_sync(s, slot, &prefix, err, errlen);
+        ds4_tokens_free(&prefix);
+    }
+    if (rc != 0) return rc;
+    server_inference_lock(s);
+    plan->marked = ds4_session_mark_rewind_point(slot->session);
+    server_inference_unlock(s);
+    if (plan->marked)
+        rewind_point_remember(s, slot, r, plan->text_len, plan->cut, plan->vision);
+    else
+        rewind_point_clear(s, slot);
+    return 0;
 }
 
 static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
@@ -15427,7 +15474,22 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     }
 
     int prompt_sync_rc = 0;
+    rewind_point_plan rewind = {0};
+    rewind.cut = rewind_point_cut(s, &j->req, prompt_for_sync, cached, &rewind.text_len);
+    /* The vision cut intentionally ends before the last turn's image: that
+     * image is re-evaluated by the suffix, while earlier images stay valid. */
+    rewind.vision = rewind.cut > 0 && j->req.kind == REQ_CHAT &&
+        j->req.api == API_OPENAI && !server_qwen_is_ornith() &&
+        j->req.model_syntax == SERVER_MODEL_SYNTAX_QWEN &&
+        j->req.image_count > 0 && qwen4_vision_rewind_enabled();
+    if (rewind.cut > 0 && multimodal && !rewind.vision &&
+        !rewind_point_images_before(&j->req, rewind.cut)) rewind.cut = 0;
     if (s->kv.enabled &&
+        cold_store_len >= s->kv.opt.min_tokens &&
+        cold_store_len < prompt_for_sync->len)
+        prompt_sync_rc = rewind_point_place_before(s, slot, &j->req, prompt_for_sync, multimodal,
+                                                   cold_store_len, &rewind, err, sizeof(err));
+    if (prompt_sync_rc == 0 && s->kv.enabled &&
         cold_store_len >= s->kv.opt.min_tokens &&
         cold_store_len < prompt_for_sync->len)
     {
@@ -15457,7 +15519,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     }
     const int prompt_end_len = prompt_end.len;
     int suppressed_prompt_end_last = -1;
-    if (prompt_end_len > 0) {
+    if (prompt_end_len > 0)
+        prompt_sync_rc = rewind_point_place_before(s, slot, &j->req, prompt_for_sync, multimodal,
+                                                   prompt_end_len, &rewind, err, sizeof(err));
+    if (prompt_end_len > 0 && prompt_sync_rc == 0) {
         suppressed_prompt_end_last =
             kv_cache_slot_suppress_continued(s, slot, prompt_end_len);
         ds4_tokens prefix = {0};
@@ -15479,47 +15544,17 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     }
     prompt_end_split_free(&prompt_end);
 
-    /* The rewind point sits on the same boundary: prefill stops there (if the
-     * disk prompt-end split did not already), the engine keeps the state, and
-     * only then is the generation prompt evaluated.  A re-sent, retried or
-     * compaction request that starts with these bytes rewinds here. */
-    size_t rewind_text_len = 0;
-    int rewind_cut = prompt_sync_rc == 0 ?
-        rewind_point_cut(s, &j->req, prompt_for_sync, cached, &rewind_text_len) : 0;
-    /* The vision cut intentionally ends before the last turn's image: that
-     * image is re-evaluated by the suffix, while earlier images stay valid. */
-    const bool vision_rewind_cut = rewind_cut > 0 && j->req.kind == REQ_CHAT &&
-        j->req.api == API_OPENAI && !server_qwen_is_ornith() &&
-        j->req.model_syntax == SERVER_MODEL_SYNTAX_QWEN &&
-        j->req.image_count > 0 && qwen4_vision_rewind_enabled();
-    if (rewind_cut > 0 && multimodal && !vision_rewind_cut &&
-        !rewind_point_images_before(&j->req, rewind_cut)) rewind_cut = 0;
-    if (rewind_cut > 0) {
-        /* a short gap to the cut (a compaction's user message after a hit)
-         * also goes through evals rather than its own prefill pass */
-        prompt_sync_rc = rewind_point_eval_to(s, slot, &j->req, prompt_for_sync, rewind_cut, err, sizeof(err));
-        if (prompt_sync_rc == 0 && ds4_session_pos(slot->session) != rewind_cut) {
-            ds4_tokens prefix = {0};
-            tokens_copy_prefix(&prefix, prompt_for_sync, rewind_cut);
-            prompt_sync_rc = multimodal ?
-                server_session_sync_multimodal(s, slot, &prefix, j->req.images, j->req.image_count,
-                                               err, sizeof(err)) :
-                server_session_sync(s, slot, &prefix, err, sizeof(err));
-            ds4_tokens_free(&prefix);
-        }
-        if (prompt_sync_rc == 0) {
-            server_inference_lock(s);
-            const bool marked = ds4_session_mark_rewind_point(slot->session);
-            server_inference_unlock(s);
-            if (marked) {
-                rewind_point_remember(s, slot, &j->req, rewind_text_len, rewind_cut,
-                                      vision_rewind_cut);
-                prompt_sync_rc = rewind_point_eval_to(s, slot, &j->req, prompt_for_sync, prompt_for_sync->len,
-                                                      err, sizeof(err));
-            } else {
-                rewind_point_clear(s, slot);
-            }
-        }
+    /* On Ornith the rewind point sits on the same boundary: prefill stops there
+     * (if the disk prompt-end split did not already), the engine keeps the
+     * state, and only then is the generation prompt evaluated.  A re-sent,
+     * retried or compaction request that starts with these bytes rewinds here. */
+    if (rewind.cut > 0) {
+        if (prompt_sync_rc == 0)
+            prompt_sync_rc = rewind_point_place_before(s, slot, &j->req, prompt_for_sync, multimodal,
+                                                       INT_MAX, &rewind, err, sizeof(err));
+        if (prompt_sync_rc == 0 && rewind.marked)
+            prompt_sync_rc = rewind_point_eval_to(s, slot, &j->req, prompt_for_sync, prompt_for_sync->len,
+                                                  err, sizeof(err));
     } else if (prompt_sync_rc == 0 && live_materialized &&
                reuse.kind == REUSE_REWIND_POINT) {
         /* a re-send hit: the point is reused as is and its generation prompt
