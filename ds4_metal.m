@@ -11917,6 +11917,22 @@ static id<MTLBuffer> qgate_glm_tab(uint64_t seq, uint32_t pass, uint32_t kind);
 static void qgate_set_dispatch_resident(int on);
 static void qgate_encode_poll(uint64_t seq, uint32_t stage);
 
+/* Submit the batch and return at once, no batch left open: whatever ends or
+ * synchronizes the commands next waits for it and reports its failure. */
+int ds4_gpu_submit_commands(void) {
+    ds4_gpu_parallel_ffn_reset_state(YES);
+    if (!g_batch_cb) return 0;
+    ds4_gpu_close_batch_encoder();
+    id<MTLCommandBuffer> cb = g_batch_cb;
+    g_batch_cb = nil;
+    g_batch_has_work = NO;
+    [cb commit];
+    [g_pending_cbs addObject:cb];
+    ds4_gpu_qpipe_note_commit(cb);
+    ds4_gpu_stream_expert_cache_note_batch_committed();
+    return 1;
+}
+
 int ds4_gpu_end_commands(void) {
     if (!g_batch_cb) {
         ds4_gpu_parallel_ffn_reset_state(YES);
@@ -52110,9 +52126,11 @@ enum {
     QWEN4_K_FEW_MM_Q8_MULTI,
     QWEN4_K_FEW_HC_DOWN,
     QWEN4_K_FEW_HC_ACT,
+    QWEN4_K_FEW_HC_NORM,
+    QWEN4_K_FEW_MM_F32,
     QWEN4_K_FEW_HC_UP_MIX,
-    QWEN4_K_CONV_KEEP,
     QWEN4_K_HIST_ADVANCE,
+    QWEN4_K_GDN_SPEC,
     QWEN4_K_DFLASH2_TAP,
     QWEN4_K_DFLASH2_NORM,
     QWEN4_K_DFLASH2_CONV,
@@ -52324,9 +52342,11 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_few_mm_q8_multi",
     "kernel_qwen4_few_hc_down",
     "kernel_qwen4_few_hc_act",
+    "kernel_qwen4_few_hc_norm",
+    "kernel_qwen4_few_mm_f32",
     "kernel_qwen4_few_hc_up_mix",
-    "kernel_qwen4_conv_keep",
     "kernel_qwen4_hist_advance",
+    "kernel_qwen4_gdn_spec",
     "kernel_dflash2_tap",
     "kernel_dflash2_norm",
     "kernel_dflash2_conv",
@@ -58020,6 +58040,43 @@ int ds4_gpu_qwen4_few_mm_q8_tensor(
            qwen4_few_mm_q8(b, out, x, n_tokens, in_dim, out_rows);
 }
 
+/* F32 products of up to eight rows, the weights read once; x holds eight rows
+ * whatever n_tokens is. */
+int ds4_gpu_qwen4_few_mm_f32_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t weight_offset,
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+    const struct { uint32_t n_tokens, in_dim, out_rows, row_bytes; } args = { n_tokens, in_dim, out_rows, in_dim * 4u };
+    qwen4_bind b[3];
+    if (n_tokens == 0 || n_tokens > 8u || in_dim == 0 || (in_dim % 32u) != 0 || out_rows == 0 || (out_rows % 8u) != 0 ||
+        !qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, (uint64_t)in_dim * 4u * out_rows, "few mm weight") ||
+        !qwen4_bind_tensor(&b[1], x, 8u * (uint64_t)in_dim * sizeof(float), "few mm input") ||
+        !qwen4_bind_tensor(&b[2], out, (uint64_t)n_tokens * out_rows * sizeof(float), "few mm output")) return 0;
+    return qwen4_dispatch(QWEN4_K_FEW_MM_F32, &args, sizeof(args), b, 3, MTLSizeMake(out_rows / 8u, 1, 1), MTLSizeMake(256, 1, 1),
+                          8u * 64u * sizeof(float));
+}
+
+/* kernel_qwen4_few_hc_norm: blk and inj add a block's output to R first (NULL:
+ * already there), dirs and scale then project row `layer` of dirs out of it. */
+int ds4_gpu_qwen4_few_hc_norm_tensor(
+        ds4_gpu_tensor *xn, ds4_gpu_tensor *R, const void *model_map, uint64_t model_size, uint64_t gamma_offset,
+        const ds4_gpu_tensor *blk, const ds4_gpu_tensor *inj, const ds4_gpu_tensor *dirs, uint32_t layer, float scale,
+        uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, float eps) {
+    const uint64_t row = (uint64_t)n_embd * sizeof(float), rows = (uint64_t)n_tokens * n_hc * row;
+    const struct { uint32_t n_embd, n_hc, combine; float eps, steer; } args = { n_embd, n_hc, blk != NULL, eps, dirs ? scale : 0.0f };
+    qwen4_bind b[6];
+    if (n_tokens == 0 || n_hc * DS4_QWEN4_HC_CHUNKS != 32u || n_embd == 0 || (n_embd % 4u) != 0 || n_embd > 4096u || (blk && !inj) ||
+        !qwen4_bind_tensor(&b[0], R, rows, "few hc residual") ||
+        !qwen4_bind_weight(&b[1], model_map, model_size, gamma_offset, n_hc * row, "few hc gamma") ||
+        !qwen4_bind_tensor(&b[2], xn, rows, "few hc xn")) return 0;
+    b[3] = b[4] = b[5] = b[1];
+    if ((blk && (!qwen4_bind_tensor(&b[3], blk, n_tokens * row, "few hc block") ||
+                 !qwen4_bind_tensor(&b[4], inj, (uint64_t)n_tokens * 32u * n_hc * sizeof(float), "few hc inject"))) ||
+        (dirs && !qwen4_bind_tensor(&b[5], dirs, (layer + 1u) * row, "steering directions"))) return 0;
+    if (dirs) b[5].off += layer * row;
+    return qwen4_dispatch(QWEN4_K_FEW_HC_NORM, &args, sizeof(args), b, 6, MTLSizeMake(n_hc, n_tokens, 1), MTLSizeMake(256, 1, 1), 0);
+}
+
 /* Up to four products of one input (rows[i] x in_dim, Q8_0) in one dispatch. */
 int ds4_gpu_qwen4_few_mm_q8_multi_tensor(
         ds4_gpu_tensor *const *out, const uint64_t *weight_offsets, const uint32_t *rows, uint32_t n,
@@ -58189,25 +58246,8 @@ typedef struct {
     float eps;
 } dflash2_args;
 
-/* Speculative rows: a verify leaves the state before it alone and writes the
- * state after its last row to next; ds4_gpu_qwen4_gdn_advance and _hist_advance
- * then move next back to any earlier row from the verify's kept inputs (out
- * may be NULL then). */
-int ds4_gpu_qwen4_conv_keep_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *history,
-                                   ds4_gpu_tensor *next, const void *model_map, uint64_t model_size, uint64_t weight_offset,
-                                   uint32_t n_tokens, uint32_t n_channels, uint32_t conv_kernel) {
-    struct { uint32_t n_tokens, n_channels, conv_kernel, apply_silu; } args = { n_tokens, n_channels, conv_kernel, 1u };
-    const uint64_t row = (uint64_t)n_channels * sizeof(float);
-    qwen4_bind b[5];
-    if (n_tokens == 0 || conv_kernel < 2 || conv_kernel > 4 || !qwen4_bind_tensor(&b[0], x, n_tokens * row, "conv input") ||
-        !qwen4_bind_tensor(&b[1], history, (conv_kernel - 1u) * row, "conv history") ||
-        !qwen4_bind_weight(&b[2], model_map, model_size, weight_offset, conv_kernel * row, "conv weight") ||
-        !qwen4_bind_tensor(&b[3], out, n_tokens * row, "conv output") ||
-        !qwen4_bind_tensor(&b[4], next, (conv_kernel - 1u) * row, "conv next history")) return 0;
-    return qwen4_dispatch(QWEN4_K_CONV_KEEP, &args, sizeof(args), b, 5, MTLSizeMake((n_channels + 255u) / 256u, 1, 1),
-                          MTLSizeMake(256, 1, 1), 0);
-}
-
+/* Moves a recurrent layer's state (ds4_gpu_qwen4_gdn_advance) or history of raw
+ * rows over the first n_tokens rows of a speculative verify. */
 int ds4_gpu_qwen4_hist_advance_tensor(ds4_gpu_tensor *next, const ds4_gpu_tensor *x, const ds4_gpu_tensor *history,
                                       uint32_t n_tokens, uint32_t n_channels, uint32_t n_hist) {
     struct { uint32_t n_tokens, n_channels, n_hist, pad; } args = { n_tokens, n_channels, n_hist, 0 };
@@ -58220,11 +58260,11 @@ int ds4_gpu_qwen4_hist_advance_tensor(ds4_gpu_tensor *next, const ds4_gpu_tensor
                           MTLSizeMake(64, n_hist, 1), 0);
 }
 
-int ds4_gpu_qwen4_gdn_advance_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *next, ds4_gpu_tensor *state, const ds4_gpu_tensor *qkv,
+int ds4_gpu_qwen4_gdn_advance_tensor(ds4_gpu_tensor *next, ds4_gpu_tensor *state, const ds4_gpu_tensor *qkv,
                                      const ds4_gpu_tensor *ga, const ds4_gpu_tensor *gb, uint32_t n_tokens,
                                      uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim) {
     struct { uint32_t n_tokens, n_k_head, n_v_head, head_dim, snap_tok, snap2_tok, keep_state, no_out; } args =
-        { n_tokens, n_k_head, n_v_head, head_dim, n_tokens - 1u, UINT32_MAX, 1u, out == NULL };
+        { n_tokens, n_k_head, n_v_head, head_dim, n_tokens - 1u, UINT32_MAX, 1u, 1u };
     const uint64_t conv_dim = (uint64_t)(2u * n_k_head + n_v_head) * head_dim, heads = (uint64_t)n_tokens * n_v_head * sizeof(float);
     const uint64_t state_bytes = (uint64_t)n_v_head * head_dim * head_dim * sizeof(float);
     qwen4_bind b[7];
@@ -58232,12 +58272,40 @@ int ds4_gpu_qwen4_gdn_advance_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *next, 
         !qwen4_bind_tensor(&b[0], qkv, n_tokens * conv_dim * sizeof(float), "gdn advance qkv") ||
         !qwen4_bind_tensor(&b[1], ga, heads, "gdn advance g") || !qwen4_bind_tensor(&b[2], gb, heads, "gdn advance beta") ||
         !qwen4_bind_tensor(&b[3], state, state_bytes, "gdn state") ||
-        !qwen4_bind_tensor(&b[5], next, state_bytes, "gdn next state") ||
-        (out && !qwen4_bind_tensor(&b[4], out, heads * head_dim, "gdn advance output"))) return 0;
-    if (!out) b[4] = b[5];
-    b[6] = b[5];
+        !qwen4_bind_tensor(&b[5], next, state_bytes, "gdn next state")) return 0;
+    b[4] = b[6] = b[5];
     return qwen4_dispatch(QWEN4_K_GDN_SCAN_R4, &args, sizeof(args), b, 7, MTLSizeMake(head_dim / 4u, n_v_head, 1),
                           MTLSizeMake(32, 1, 1), 0);
+}
+
+/* kernel_qwen4_gdn_spec: a verify's recurrent layer from its raw projections to
+ * the gated output, the state first moved over the past verify's n_past
+ * accepted rows. */
+int ds4_gpu_qwen4_gdn_spec_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *next_state, ds4_gpu_tensor *next_hist,
+                                  const ds4_gpu_tensor *state, const ds4_gpu_tensor *hist, const ds4_gpu_tensor *z,
+                                  const ds4_gpu_qwen4_spec_rows *rows, const ds4_gpu_qwen4_spec_rows *past,
+                                  const void *model_map, uint64_t model_size, uint64_t conv_offset, uint64_t ssm_a_offset,
+                                  uint64_t dt_bias_offset, uint64_t norm_offset, uint32_t n_k_head, uint32_t n_v_head, float eps) {
+    enum { D = 128 };
+    const struct { uint32_t n_tokens, n_past, n_k_head, n_v_head; float eps; } args = { rows->n, past->n, n_k_head, n_v_head, eps };
+    const uint64_t row = (uint64_t)(2u * n_k_head + n_v_head) * D * sizeof(float), head = (uint64_t)n_v_head * sizeof(float);
+    const uint64_t T = rows->n, P = past->n ? past->n : 1u;
+    qwen4_bind b[18];
+    if (T == 0 || T > 8u || P > 8u || n_k_head == 0 || n_v_head < n_k_head ||
+        !qwen4_bind_tensor(&b[0], rows->raw, T * row, "gdn raw") || !qwen4_bind_tensor(&b[1], hist, 3u * row, "conv history") ||
+        !qwen4_bind_weight(&b[2], model_map, model_size, conv_offset, 4u * row, "conv weight") ||
+        !qwen4_bind_weight(&b[3], model_map, model_size, ssm_a_offset, head, "ssm_a") ||
+        !qwen4_bind_weight(&b[4], model_map, model_size, dt_bias_offset, head, "dt_bias") ||
+        !qwen4_bind_tensor(&b[5], state, head * D * D, "gdn state") || !qwen4_bind_tensor(&b[6], z, T * head * D, "gdn gate") ||
+        !qwen4_bind_weight(&b[7], model_map, model_size, norm_offset, D * sizeof(float), "ssm_norm") ||
+        !qwen4_bind_tensor(&b[8], rows->g, T * head, "gdn alpha") || !qwen4_bind_tensor(&b[9], rows->beta, T * head, "gdn beta") ||
+        !qwen4_bind_tensor(&b[10], rows->qkv, T * row, "gdn qkv") || !qwen4_bind_tensor(&b[11], next_hist, 3u * row, "conv next history") ||
+        !qwen4_bind_tensor(&b[12], next_state, head * D * D, "gdn next state") ||
+        !qwen4_bind_tensor(&b[13], out, T * head * D, "gdn out") ||
+        !qwen4_bind_tensor(&b[14], past->raw, P * row, "gdn past raw") || !qwen4_bind_tensor(&b[15], past->qkv, P * row, "gdn past qkv") ||
+        !qwen4_bind_tensor(&b[16], past->g, P * head, "gdn past g") || !qwen4_bind_tensor(&b[17], past->beta, P * head, "gdn past beta")) return 0;
+    return qwen4_dispatch(QWEN4_K_GDN_SPEC, &args, sizeof(args), b, 18, MTLSizeMake(n_v_head, 1, 1), MTLSizeMake(256, 1, 1),
+                          ((8u + 16u + 16u + 8u) * D + 32u) * sizeof(float));
 }
 
 int ds4_gpu_dflash2_available(void) {

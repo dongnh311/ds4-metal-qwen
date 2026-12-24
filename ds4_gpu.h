@@ -199,6 +199,7 @@ int ds4_gpu_tensor_read_after_selected_event(const ds4_gpu_tensor *tensor,
                                              const char *label);
 #endif
 int ds4_gpu_end_commands(void);
+int ds4_gpu_submit_commands(void);   /* Metal */
 int ds4_gpu_synchronize(void);
 /* DS4_METAL_GPU_STAGE_TIMESTAMPS (Metal): commit the batch in flight without
  * waiting and remember it under a stage tag; the report reads the buffers' GPU
@@ -390,15 +391,27 @@ int ds4_gpu_qwen4_few_hc_tensor(ds4_gpu_tensor *mixed, ds4_gpu_tensor *inj, ds4_
                                 ds4_gpu_tensor *lo_act, const ds4_gpu_tensor *xn,
                                 const void *model_map, uint64_t model_size, uint64_t down_offset, uint64_t up_offset,
                                 uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, uint32_t n_rank, uint32_t n_inject);
-/* Speculative rows (Metal): see ds4_metal.m. */
-int ds4_gpu_qwen4_conv_keep_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *history,
-                                   ds4_gpu_tensor *next, const void *model_map, uint64_t model_size, uint64_t weight_offset,
-                                   uint32_t n_tokens, uint32_t n_channels, uint32_t conv_kernel);
+int ds4_gpu_qwen4_few_mm_f32_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+                                    const void *model_map, uint64_t model_size, uint64_t weight_offset,
+                                    uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
+int ds4_gpu_qwen4_few_hc_norm_tensor(ds4_gpu_tensor *xn, ds4_gpu_tensor *R,
+                                     const void *model_map, uint64_t model_size, uint64_t gamma_offset,
+                                     const ds4_gpu_tensor *blk, const ds4_gpu_tensor *inj,
+                                     const ds4_gpu_tensor *dirs, uint32_t layer, float scale,
+                                     uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, float eps);
+/* Speculative rows of a recurrent layer (Metal, see ds4_metal.m): raw
+ * projections, what the scan read of them, decay and beta. */
+typedef struct { ds4_gpu_tensor *raw, *qkv, *g, *beta; uint32_t n; } ds4_gpu_qwen4_spec_rows;
 int ds4_gpu_qwen4_hist_advance_tensor(ds4_gpu_tensor *next, const ds4_gpu_tensor *x, const ds4_gpu_tensor *history,
                                       uint32_t n_tokens, uint32_t n_channels, uint32_t n_hist);
-int ds4_gpu_qwen4_gdn_advance_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *next, ds4_gpu_tensor *state, const ds4_gpu_tensor *qkv,
+int ds4_gpu_qwen4_gdn_advance_tensor(ds4_gpu_tensor *next, ds4_gpu_tensor *state, const ds4_gpu_tensor *qkv,
                                      const ds4_gpu_tensor *ga, const ds4_gpu_tensor *gb, uint32_t n_tokens,
                                      uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim);
+int ds4_gpu_qwen4_gdn_spec_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *next_state, ds4_gpu_tensor *next_hist,
+                                  const ds4_gpu_tensor *state, const ds4_gpu_tensor *hist, const ds4_gpu_tensor *z,
+                                  const ds4_gpu_qwen4_spec_rows *rows, const ds4_gpu_qwen4_spec_rows *past,
+                                  const void *model_map, uint64_t model_size, uint64_t conv_offset, uint64_t ssm_a_offset,
+                                  uint64_t dt_bias_offset, uint64_t norm_offset, uint32_t n_k_head, uint32_t n_v_head, float eps);
 void ds4_gpu_qwen4_set_ple_keep_history(bool on);
 /* The DFlash2 drafter's steps (ds4_dflash2.inc); offsets are bytes into its weights w. */
 int ds4_gpu_dflash2_available(void);

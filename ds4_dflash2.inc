@@ -42,6 +42,7 @@ typedef struct ds4_dflash2_state {
     ds4_gpu_tensor *x, *h, *dyn, *c, *qkv, *q, *k, *v, *a, *o, *rope, *logits, *z;
     uint32_t from, len;      /* the rings hold positions from .. len - 1 */
     int32_t token[DFL_WINDOW];   /* of the rings' rows */
+    int32_t ahead;           /* the anchor whose block was encoded last, for position len; -1: none */
 } ds4_dflash2_state;
 
 static void dfl_free(ds4_dflash2 *d) {
@@ -172,6 +173,7 @@ static ds4_dflash2 *dfl_load(const ds4_model *f, const ds4_model *m, const ds4_w
 
 static ds4_dflash2_state *dfl_state_new(const ds4_dflash2 *d) {
     ds4_dflash2_state *s = xcalloc(1, sizeof(*s));
+    s->ahead = -1;
     const struct { ds4_gpu_tensor **t; uint64_t floats; } all[] = {
         { &s->ring_k, 10ull * DFL_WINDOW * 128u }, { &s->ring_v, 10ull * DFL_WINDOW * 128u },
         { &s->ctx, DFL_CTX_ROWS * DFL_E }, { &s->ctx_n, DFL_CTX_ROWS * DFL_E },
@@ -206,6 +208,7 @@ static void dfl_rope(ds4_gpu_tensor *t, uint32_t pos, uint32_t n) {
  * is before pos. The rope table must not be in flight. */
 static bool dfl_encode_context(const ds4_dflash2 *d, ds4_dflash2_state *s, const ds4_gpu_tensor *taps, const int *tokens,
                                uint32_t pos, uint32_t n) {
+    s->ahead = -1;
     if (n == 0 || n > DFL_WINDOW) return false;
     if (pos > s->len || pos < s->from) s->from = pos;
     dfl_rope(s->ctx_rope, pos, n);
@@ -232,16 +235,20 @@ static bool dfl_encode_context(const ds4_dflash2 *d, ds4_dflash2_state *s, const
 /* The context rows usable at position pos of the transcript tokens: rejected
  * rows are past it, and another transcript's rows differ from it. */
 static uint32_t dfl_context_at(ds4_dflash2_state *s, const int *tokens, uint32_t pos) {
+    const uint32_t len = s->len, from = s->from;
     if (s->len < pos || s->from > pos) s->from = pos;
     s->len = pos;
     uint32_t p = pos;
     while (p > s->from && s->token[(p - 1u) % DFL_WINDOW] == tokens[p - 1u]) p--;
     s->from = p;
+    if (s->len != len || s->from != from) s->ahead = -1;
     return pos - p;
 }
 
-/* Encode the block of the anchor at position s->len. */
-static bool dfl_encode_block(const ds4_dflash2 *d, ds4_dflash2_state *s, const float *anchor_row) {
+/* Encode the block of the anchor at position s->len. The block before must
+ * not be in flight. */
+static bool dfl_encode_block(const ds4_dflash2 *d, ds4_dflash2_state *s, int anchor, const float *anchor_row) {
+    s->ahead = -1;
     if (s->len == s->from) return false;
     float *x = ds4_gpu_tensor_contents(s->x);
     memcpy(x, anchor_row, DFL_E * sizeof(float));
@@ -273,6 +280,7 @@ static bool dfl_encode_block(const ds4_dflash2 *d, ds4_dflash2_state *s, const f
                                                    DFL_PROPOSALS, DFL_E, d->head_rows)) &&
          ds4_gpu_dflash2_mm(s->z, s->h, d->w, d->selector, DFL_PROPOSALS, DFL_E, DFL_RANK);
     ds4_gpu_tensor_free(rows);
+    if (ok) s->ahead = anchor;
     return ok;
 }
 
@@ -352,20 +360,21 @@ static bool qwen4_graph_attach_dflash(ds4_qwen4_gpu_graph *g, const ds4_dflash2 
     bool ok = g->logits && g->dfl && g->dfl_tap && qwen4_graph_ensure_snap0(g);
     for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
         if (!g->layer_lin_state[il]) continue;
-        g->spec_raw[il] = qwen4_graph_alloc_f32((uint64_t)DFL_ROWS * DS4_N_LIN_CONV_DIM);
-        g->spec_qkv[il] = qwen4_graph_alloc_f32((uint64_t)DFL_ROWS * DS4_N_LIN_CONV_DIM);
-        g->spec_ga[il] = qwen4_graph_alloc_f32((uint64_t)DFL_ROWS * DS4_N_LIN_V_HEAD);
-        g->spec_gb[il] = qwen4_graph_alloc_f32((uint64_t)DFL_ROWS * DS4_N_LIN_V_HEAD);
-        ok = g->spec_raw[il] && g->spec_qkv[il] && g->spec_ga[il] && g->spec_gb[il];
+        for (int side = 0; ok && side < 2; side++) {
+            ds4_gpu_qwen4_spec_rows *r = &g->spec[side][il];
+            r->raw = qwen4_graph_alloc_f32((uint64_t)DFL_ROWS * DS4_N_LIN_CONV_DIM);
+            r->qkv = qwen4_graph_alloc_f32((uint64_t)DFL_ROWS * DS4_N_LIN_CONV_DIM);
+            r->g = qwen4_graph_alloc_f32((uint64_t)DFL_ROWS * DS4_N_LIN_V_HEAD);
+            r->beta = qwen4_graph_alloc_f32((uint64_t)DFL_ROWS * DS4_N_LIN_V_HEAD);
+            ok = r->raw && r->qkv && r->g && r->beta;
+        }
     }
     return ok;
 }
 
-#define DFL_SWAP(a_, b_) do { ds4_gpu_tensor *t_ = (a_); (a_) = (b_); (b_) = t_; } while (0)
-
-/* Run toks[0..T) from the live state, which moves to snap0 as it was; the
- * graph then stands after the last row. The rows' logits stay in g->logits.
- * On failure nothing changed. */
+/* Run toks[0..T) from the live state; the graph then stands after the last
+ * row, as far as qwen4_graph_settle's callers can tell. The rows' logits stay
+ * in g->logits. On failure nothing changed. */
 static bool qwen4_graph_spec_verify(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w, const int *toks, uint32_t T) {
     float unused;
     if (!g->dfl || T == 0 || T > DFL_ROWS) return false;
@@ -384,28 +393,22 @@ static bool qwen4_graph_spec_verify(ds4_qwen4_gpu_graph *g, const ds4_model *m, 
         g->mrope_delta = g->snap0_mrope_delta;
         return false;
     }
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        if (!g->spec_raw[il]) continue;
-        DFL_SWAP(g->layer_lin_state[il], g->snap0_lin_state[il]);
-        DFL_SWAP(g->layer_lin_hist[il], g->snap0_lin_hist[il]);
-    }
-    DFL_SWAP(g->ple_hist, g->snap0_ple_hist);
+    qwen4_graph_spec_swap(g);
+    g->spec_side ^= 1u;
+    g->spec_rows = T;
+    ds4_gpu_tensor *t = g->ple_hist;
+    g->ple_hist = g->snap0_ple_hist;
+    g->snap0_ple_hist = t;
     return true;
 }
 
-/* Encode the way back from the last verify's end to its first n rows. */
+/* Go back from the last verify's end to its first n rows, encoding what that
+ * takes; the recurrent layers' rows are applied later (spec_rows). */
 static bool qwen4_graph_spec_commit(ds4_qwen4_gpu_graph *g, const int *toks, uint32_t n) {
-    bool ok = true;
-    for (uint32_t il = 0; ok && il < DS4_N_LAYER; il++) {
-        if (!g->spec_raw[il]) continue;
-        ok = ds4_gpu_qwen4_gdn_advance_tensor(NULL, g->layer_lin_state[il], g->snap0_lin_state[il], g->spec_qkv[il],
-                                              g->spec_ga[il], g->spec_gb[il], n, DS4_N_LIN_K_HEAD, DS4_N_LIN_V_HEAD,
-                                              DS4_N_LIN_HEAD_DIM) &&
-             ds4_gpu_qwen4_hist_advance_tensor(g->layer_lin_hist[il], g->spec_raw[il], g->snap0_lin_hist[il], n,
-                                               DS4_N_LIN_CONV_DIM, DS4_N_LIN_CONV - 1u);
-    }
-    if (ok) ok = ds4_gpu_qwen4_hist_advance_tensor(g->ple_hist, g->ple_normed, g->snap0_ple_hist, n, DS4_N_EMBD * DS4_N_HC,
-                                                   (DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM) != 0;
+    if (n == g->spec_rows) return true;
+    const bool ok = ds4_gpu_qwen4_hist_advance_tensor(g->ple_hist, g->ple_normed, g->snap0_ple_hist, n, DS4_N_EMBD * DS4_N_HC,
+                                                      (DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM) != 0;
+    g->spec_rows = n;
     uint32_t ids[DS4_MAX_PLE_HEADS];
     memcpy(g->ple_prev, g->snap0_ple_prev, sizeof(g->ple_prev));
     for (uint32_t t = 0; t < n; t++) qwen4_ple_step(toks[t], g->ple_prev, ids);

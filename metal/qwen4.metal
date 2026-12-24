@@ -1119,39 +1119,6 @@ kernel void kernel_qwen4_conv_stream(
     for (uint t = 0; t + 1 < K; t++) state[t * C + c] = win[t];
 }
 
-/* kernel_qwen4_conv_stream with its input and history left in place, so that
- * kernel_qwen4_hist_advance can stop at any of the rows afterwards. */
-kernel void kernel_qwen4_conv_keep(
-        constant ds4_metal_args_qwen4_conv_stream & args,
-        device const float *x,        /* [T][C] */
-        device const float *state,    /* [K-1][C] */
-        device const float *weight,   /* [C][K] */
-        device float       *out,      /* [T][C] */
-        device float       *next,     /* [K-1][C], the history after the T rows */
-        uint3 tgpig [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]],
-        ushort3 ntg [[threads_per_threadgroup]]) {
-    const uint c = tgpig.x * ntg.x + tid;
-    if (c >= args.n_channels) return;
-    const uint C = args.n_channels;
-    const uint K = args.conv_kernel;
-
-    float win[3];
-    for (uint t = 0; t + 1 < K; t++) win[t] = state[t * C + c];
-    float taps[4];
-    for (uint t = 0; t < K; t++) taps[t] = weight[c * K + t];
-
-    for (uint tok = 0; tok < args.n_tokens; tok++) {
-        const float raw = x[tok * C + c];
-        float acc = taps[K - 1] * raw;
-        for (uint t = 0; t + 1 < K; t++) acc += taps[t] * win[t];
-        for (uint t = 0; t + 2 < K; t++) win[t] = win[t + 1];
-        win[K - 2] = raw;
-        out[tok * C + c] = args.apply_silu ? qwen4_silu(acc) : acc;
-    }
-    for (uint t = 0; t + 1 < K; t++) next[t * C + c] = win[t];
-}
-
 struct ds4_metal_args_qwen4_hist_advance { uint32_t n_tokens, n_channels, n_hist, pad; };
 
 /* next = the last n_hist rows of history followed by x's first n_tokens. */
@@ -1621,6 +1588,128 @@ kernel void kernel_qwen4_gdn_out(
     const float r = rsqrt(ss / (float)D + args.eps);
     for (uint i = 0; i < npt; i++) {
         o[base + i] = o[base + i] * r * weight[tiisg * npt + i] * qwen4_sigmoid(z[base + i]);
+    }
+}
+
+struct ds4_metal_args_qwen4_gdn_spec {
+    uint32_t n_tokens;     /* 1..8 */
+    uint32_t n_past;       /* 0..8 */
+    uint32_t n_k_head;
+    uint32_t n_v_head;
+    float    eps;
+};
+
+struct qwen4_gdn_spec_shared {
+    float4 q[8][32], k[16][32], v[16][32], o[8][32];   /* k and v: the past rows' first */
+    float  g[16], beta[16];
+};
+
+static inline void qwen4_gdn_advance(thread float4 (&s)[4], float4 k, float4 v, float g, float beta) {
+    float4 u;
+    for (uint i = 0; i < 4; i++) { s[i] *= g; u[i] = dot(s[i], k); }
+    u = simd_sum(u);
+    for (uint i = 0; i < 4; i++) s[i] += k * ((v[i] - u[i]) * beta);
+}
+
+/* A speculative verify's recurrent layer (kernel_qwen4_conv_stream, _gdn_prep,
+ * _gdn_scan_r4 and _gdn_out in one pass).  Which of its rows are accepted is
+ * known only afterwards, so it writes the state before them and leaves what
+ * they scanned in qkv, a and b: the next verify takes the accepted ones as its
+ * past rows and moves the state over them first.  A threadgroup of eight
+ * simdgroups takes one value head all the way, the steps handing over in
+ * threadgroup memory.  Four taps, heads of 128. */
+kernel void kernel_qwen4_gdn_spec(
+        constant ds4_metal_args_qwen4_gdn_spec & args,
+        device const float *x,           /* [T][C] */
+        device const float *hist,        /* [3][C], before the past rows */
+        device const float4 *taps,       /* [C] */
+        device const float *ssm_a,       /* [Hv] */
+        device const float *dt_bias,     /* [Hv] */
+        device const float *state,       /* [Hv][D][D], before the past rows */
+        device const float *z,           /* [T][Hv*D] */
+        device const float *weight,      /* [D] */
+        device float       *a,           /* [T][Hv]: alpha in, g out */
+        device float       *b,           /* [T][Hv]: b in, beta out */
+        device float       *qkv,         /* [T][C]: what the scan read */
+        device float       *next_hist,   /* [3][C], after the past rows */
+        device float       *next_state,  /* [Hv][D][D], after the past rows */
+        device float       *out,         /* [T][Hv*D] */
+        device const float *past_x,      /* [n_past][C] */
+        device const float *past_qkv,    /* [n_past][C] */
+        device const float *past_g,      /* [n_past][Hv] */
+        device const float *past_beta,   /* [n_past][Hv] */
+        threadgroup qwen4_gdn_spec_shared & sh [[threadgroup(0)]],
+        uint h [[threadgroup_position_in_grid]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint D = 128, T = args.n_tokens, P = args.n_past, Hk = args.n_k_head, Hv = args.n_v_head;
+    const uint C = (2 * Hk + Hv) * D, kh = h % Hk;
+    const uint at[3] = { kh * D + lane * 4, (Hk + kh) * D + lane * 4, (2 * Hk + h) * D + lane * 4 };   /* q, k, v */
+    const uint first = h < Hk ? 0u : 2u;   /* the first value head of a key head writes its q and k */
+    /* raw rows in order: the history's three, the past ones, the block's */
+    const auto raw = [&](uint r, uint c) -> float4 {
+        return *(device const float4 *)((r < 3 ? hist + r * C : r < 3 + P ? past_x + (r - 3) * C : x + (r - 3 - P) * C) + c);
+    };
+
+    if (sg < P) {   /* a row a simdgroup */
+        sh.k[sg][lane] = *(device const float4 *)(past_qkv + sg * C + at[1]);
+        sh.v[sg][lane] = *(device const float4 *)(past_qkv + sg * C + at[2]);
+        if (lane == 0) {
+            sh.g[sg] = past_g[sg * Hv + h];
+            sh.beta[sg] = past_beta[sg * Hv + h];
+        }
+    }
+    if (sg < T) {
+        float4 r[3];
+        for (uint i = 0; i < 3; i++) {
+            float4 w[4];
+            for (uint j = 0; j < 4; j++) w[j] = taps[at[i] + j];
+            float4 acc = 0.0f;
+            for (uint t = 0; t < 4; t++) acc += float4(w[0][t], w[1][t], w[2][t], w[3][t]) * raw(P + sg + t, at[i]);
+            for (uint j = 0; j < 4; j++) r[i][j] = qwen4_silu(acc[j]);
+        }
+        const float sq = simd_sum(dot(r[0], r[0])), sk = simd_sum(dot(r[1], r[1]));
+        r[0] *= rsqrt(sq + 1e-6f) * rsqrt((float)D);
+        r[1] *= rsqrt(sk + 1e-6f);
+        sh.q[sg][lane] = r[0];
+        sh.k[8 + sg][lane] = r[1];
+        sh.v[8 + sg][lane] = r[2];
+        for (uint i = first; i < 3; i++) *(device float4 *)(qkv + sg * C + at[i]) = r[i];
+        if (lane == 0) {
+            const uint i = sg * Hv + h;
+            const float g = exp(ssm_a[h] * qwen4_softplus(a[i] + dt_bias[h])), beta = qwen4_sigmoid(b[i]);
+            a[i] = sh.g[8 + sg] = g;
+            b[i] = sh.beta[8 + sg] = beta;
+        }
+    }
+    if (sg < 3)
+        for (uint i = first; i < 3; i++) *(device float4 *)(next_hist + sg * C + at[i]) = raw(P + sg, at[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint dv = sg; dv < 32; dv += 8) {   /* four state rows at a time */
+        const uint base = (h * D + dv * 4) * D + lane * 4;
+        float4 s[4];
+        for (uint i = 0; i < 4; i++) s[i] = *(device const float4 *)(state + base + i * D);
+        for (uint t = 0; t < P; t++) qwen4_gdn_advance(s, sh.k[t][lane], sh.v[t][dv], sh.g[t], sh.beta[t]);
+        for (uint i = 0; i < 4; i++) *(device float4 *)(next_state + base + i * D) = s[i];
+        for (uint t = 0; t < T; t++) {
+            const float4 q = sh.q[t][lane];
+            float4 o;
+            qwen4_gdn_advance(s, sh.k[8 + t][lane], sh.v[8 + t][dv], sh.g[8 + t], sh.beta[8 + t]);
+            for (uint i = 0; i < 4; i++) o[i] = dot(s[i], q);
+            o = simd_sum(o);
+            if (lane == 0) sh.o[t][dv] = o;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < T) {
+        const uint i = (sg * Hv + h) * D + lane * 4;
+        const float4 o = sh.o[sg][lane], gate = *(device const float4 *)(z + i);
+        const float r = rsqrt(simd_sum(dot(o, o)) / (float)D + args.eps);
+        float4 y = o * r * *(device const float4 *)(weight + lane * 4);
+        for (uint j = 0; j < 4; j++) y[j] *= qwen4_sigmoid(gate[j]);
+        *(device float4 *)(out + i) = y;
     }
 }
 
@@ -8060,6 +8149,92 @@ QWEN4_FEW_UNROLL
  * low-rank down product with the inject rows that follow it in the file, its
  * activation, and the up product with the stream mix folded in. */
 struct ds4_metal_args_qwen4_few_hc { uint32_t n_tokens, n_embd, n_hc, n_rank, n_inject, n_planes; };
+
+/* F32 products of up to eight rows, the weights read once: a threadgroup has
+ * eight weight rows, its simdgroups split K and each asks for four blocks at a
+ * time, or the reads' latency bounds it.  x has eight rows, filled or not. */
+kernel void kernel_qwen4_few_mm_f32(
+        constant ds4_metal_args_qwen4_few_mm & args,
+        device const float *w,       /* [out_rows][in_dim] */
+        device const float *x,       /* [8][in_dim], the first T in use */
+        device float       *out,     /* [T][out_rows] */
+        threadgroup float  *parts [[threadgroup(0)]],   /* [nsg][8][8] */
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort3 ntg  [[threads_per_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint r0 = tgpig.x * 8u, nsg = ntg.x / 32u, dim = args.in_dim;
+    if (r0 >= args.out_rows) return;
+    device const float *wr = w + (uint64_t)r0 * dim;
+    simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8>(0.0f), a[4], b[4];
+    for (uint k = (uint)sgitg * 32u; k < dim; k += nsg * 32u) {
+QWEN4_FEW_UNROLL
+        for (ushort i = 0; i < 4; i++) {
+            simdgroup_load(a[i], x + k + 8u * i, dim);
+            simdgroup_load(b[i], wr + k + 8u * i, dim, ulong2(0, 0), true);
+        }
+QWEN4_FEW_UNROLL
+        for (ushort i = 0; i < 4; i++) simdgroup_multiply_accumulate(acc, a[i], b[i], acc);
+    }
+    simdgroup_store(acc, parts + (uint)sgitg * 64u, 8);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint e = (uint)sgitg * 32u + lane;
+    if (e >= args.n_tokens * 8u) return;
+    float v = 0.0f;
+    for (uint sg = 0; sg < nsg; sg++) v += parts[sg * 64u + e];
+    out[(uint64_t)(e / 8u) * args.out_rows + r0 + e % 8u] = v;
+}
+
+struct ds4_metal_args_qwen4_few_hc_norm { uint32_t n_embd, n_hc, combine; float eps, steer; };
+
+/* The grouped norm of the few-row mixer, one threadgroup a stream, after what
+ * the residual still lacks: the block's output by its inject weight, and the
+ * steering projection of the layer before.  Both go back into R. */
+kernel void kernel_qwen4_few_hc_norm(
+        constant ds4_metal_args_qwen4_few_hc_norm & args,
+        device float4       *R,      /* [T][hc][E] */
+        device const float4 *gamma,  /* [hc][E] */
+        device float4       *xn,     /* [T][hc][E] */
+        device const float4 *blk,    /* [T][E] */
+        device const float  *inj,    /* [T][hc*chunks = 32][hc] norm partials */
+        device const float4 *dir,    /* [E], a unit vector */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint s = tgpig.x, tok = tgpig.y, E4 = args.n_embd / 4u, nth = ntg.x, nsg = nth / 32u;
+    const uint n = min(4u, (E4 + nth - 1u - tid) / nth);
+    threadgroup float red[2][32];
+    device float4 *r = R + ((uint64_t)tok * args.n_hc + s) * E4;
+    float4 v[4];
+    for (uint k = 0; k < n; k++) v[k] = r[tid + k * nth];
+    if (args.combine) {
+        const float a = simd_sum(inj[(tok * 32u + lane) * args.n_hc + s]);
+        const float weight = 2.0f * qwen4_sigmoid(a / (float)args.n_hc);
+        for (uint k = 0; k < n; k++) v[k] += weight * blk[(uint64_t)tok * E4 + tid + k * nth];
+    }
+    if (args.steer != 0.0f) {
+        float c = 0.0f;
+        for (uint k = 0; k < n; k++) c += dot(v[k], dir[tid + k * nth]);
+        c = simd_sum(c);
+        if (lane == 0) red[0][sgitg] = c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        c = 0.0f;
+        for (uint q = 0; q < nsg; q++) c += red[0][q];
+        for (uint k = 0; k < n; k++) v[k] -= args.steer * c * dir[tid + k * nth];
+    }
+    if (args.combine || args.steer != 0.0f) for (uint k = 0; k < n; k++) r[tid + k * nth] = v[k];
+    float ss = 0.0f;
+    for (uint k = 0; k < n; k++) ss += dot(v[k], v[k]);
+    ss = simd_sum(ss);
+    if (lane == 0) red[1][sgitg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ss = 0.0f;
+    for (uint q = 0; q < nsg; q++) ss += red[1][q];
+    const float inv = rsqrt(ss / (float)args.n_embd + args.eps);
+    for (uint k = 0; k < n; k++) xn[((uint64_t)tok * args.n_hc + s) * E4 + tid + k * nth] = v[k] * inv * gamma[s * E4 + tid + k * nth];
+}
 
 /* Few rows make few tiles, so K is split over n_planes threadgroups as well;
  * lo keeps their partial sums.  The inject sums go out as the norm kernels

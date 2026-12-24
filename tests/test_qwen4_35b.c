@@ -1512,6 +1512,132 @@ static void test_metal_moe_tiles_35b(void) {
     printf("PASS test_metal_moe_tiles_35b\n");
 }
 
+/* The few-row norm against combine, steering projection and norm one after the
+ * other, and the few-row F32 product against the CPU. */
+static void test_metal_few_norm_35b(void) {
+    enum { E = 2048, HC = 4, PART = HC * DS4_QWEN4_HC_CHUNKS, NE = 256, L = 2 };
+    const uint64_t map_sz = 4ull << 20, gate = HC * E * 4u;
+    assert(ds4_gpu_init() != 0);
+    if (!ds4_gpu_tensor_api_available()) {
+        printf("  few-row norm: no tensor ops on this device, skipped\n");
+        return;
+    }
+    float *base = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(base != MAP_FAILED);
+    for (uint64_t i = 0; i < gate / 4u + (uint64_t)NE * E; i++) base[i] = frand();
+    assert(ds4_gpu_set_model_map(base, map_sz) != 0);
+    enum { RES, XN, BLK, INJ, DIR, MIXED, OUT, N };
+    const uint64_t n[N] = { 8 * HC * E, 8 * HC * E, 8 * E, 8 * PART * HC, L * E, 8 * E, 8 * NE };
+    ds4_gpu_tensor *t[2][N];
+    float *v[N];
+    for (int i = 0; i < N; i++) {
+        assert((v[i] = malloc(n[i] * 4u)) != NULL);
+        for (uint64_t j = 0; j < n[i]; j++) v[i][j] = i == INJ ? 0.2f * frand() : i == DIR ? frand() / 26.0f : frand();
+        for (int w = 0; w < 2; w++) assert((t[w][i] = ds4_gpu_tensor_alloc(n[i] * 4u)) != NULL);
+    }
+    for (uint32_t T = 1; T <= 8; T++) {
+        for (int c = 0; c < 4; c++) {
+            const bool combine = c & 1, steer = c & 2;
+            for (int w = 0; w < 2; w++) {
+                ds4_gpu_tensor **o = t[w];
+                for (int i = 0; i < N; i++) assert(ds4_gpu_tensor_write(o[i], 0, v[i], n[i] * 4u));
+                assert(ds4_gpu_begin_commands());
+                if (w) assert(ds4_gpu_qwen4_few_hc_norm_tensor(o[XN], o[RES], base, map_sz, 0, combine ? o[BLK] : NULL, o[INJ],
+                                                               steer ? o[DIR] : NULL, 1u, 0.7f, T, E, HC, 1e-6f));
+                else assert((!combine || ds4_gpu_qwen4_hc_combine_tensor(o[RES], o[BLK], o[INJ], T, E, HC)) &&
+                            (!steer || ds4_gpu_directional_steering_project_tensor(o[RES], o[DIR], 1u, E, T * HC, 0.7f)) &&
+                            ds4_gpu_qwen4_hc_norm_tensor(o[XN], o[INJ], o[RES], base, map_sz, 0, 0, 0u, T, E, HC, 0u, 1e-6f));
+                assert(ds4_gpu_end_commands());
+            }
+            for (int i = RES; i <= XN; i++) {
+                const float *a = ds4_gpu_tensor_contents(t[0][i]), *b = ds4_gpu_tensor_contents(t[1][i]);
+                double num = 0.0, den = 0.0;
+                for (uint64_t j = 0; j < n[i]; j++) { const double e = (double)a[j] - b[j]; num += e * e; den += (double)a[j] * a[j]; }
+                const double e = sqrt(num / den);
+                if (T == 8u) printf("  few-row norm T=%u combine %d steering %d: rel %s %.1e\n", T, combine, steer, i == RES ? "residual" : "xn", e);
+                assert(den > 0.0 && e < 1e-6);
+            }
+        }
+        assert(ds4_gpu_begin_commands() && ds4_gpu_qwen4_few_mm_f32_tensor(t[1][OUT], t[1][MIXED], base, map_sz, gate, T, E, NE) &&
+               ds4_gpu_end_commands());
+        double num = 0.0, den = 0.0, e = 0.0;
+        const float *y = ds4_gpu_tensor_contents(t[1][OUT]);
+        for (uint32_t r = 0; r < T; r++) e = rows_rel_err(y + (uint64_t)r * NE, base + gate / 4u, NULL, v[MIXED] + (uint64_t)r * E, E, NE, &num, &den);
+        if (T == 8u) printf("  few-row F32 product T=%u: rel=%.2e\n", T, e);
+        assert(e < 1e-6);
+    }
+    for (int i = 0; i < N; i++) {
+        free(v[i]);
+        for (int w = 0; w < 2; w++) ds4_gpu_tensor_free(t[w][i]);
+    }
+    /* base stays mapped, as above */
+    printf("PASS test_metal_few_norm_35b\n");
+}
+
+/* A verify's recurrent layer in one pass, after 0..8 rows of the verify before
+ * it, against the kernels that take the same rows one step at a time. */
+static void test_metal_gdn_spec_35b(void) {
+    enum { HK = 16, HV = 32, D = 128, C = (2 * HK + HV) * D, O = HV * D };
+    const uint64_t map_sz = 1ull << 20, conv = 0, ssm_a = C * 16u, dt = ssm_a + HV * 4u, norm = dt + HV * 4u;
+    assert(ds4_gpu_init() != 0);
+    float *base = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(base != MAP_FAILED);
+    for (uint64_t i = 0; i < norm / 4u + D; i++) base[i] = frand();
+    for (uint32_t i = 0; i < HV; i++) base[ssm_a / 4u + i] = -0.1f - fabsf(base[ssm_a / 4u + i]);
+    assert(ds4_gpu_set_model_map(base, map_sz) != 0);
+    enum { STATE, HIST, Z, RAW, QKV, G, BETA, PRAW, PQKV, PG, PBETA, OUT, STATE1, HIST1, N };
+    const uint64_t n[N] = { HV * D * D, 3 * C, 8 * O, 8 * C, 8 * C, 8 * HV, 8 * HV, 8 * C, 8 * C, 8 * HV, 8 * HV, 8 * O, HV * D * D, 3 * C };
+    static const struct { int at; const char *name; } cmp[6] = { { OUT, "out" }, { STATE1, "state" }, { HIST1, "hist" }, { QKV, "qkv" }, { G, "g" }, { BETA, "beta" } };
+    ds4_gpu_tensor *t[2][N];
+    float *v[N];
+    for (int i = 0; i < N; i++) {
+        assert((v[i] = malloc(n[i] * 4u)) != NULL);
+        for (uint64_t j = 0; j < n[i]; j++) v[i][j] = i == PG || i == PBETA ? 0.5f + 0.25f * frand() : i == PQKV ? 0.1f * frand() : frand();
+        for (int w = 0; w < 2; w++) assert((t[w][i] = ds4_gpu_tensor_alloc(n[i] * 4u)) != NULL);
+    }
+    for (uint32_t c = 0; c < 10; c++) {
+        const uint32_t T = c < 8 ? c + 1u : c == 8 ? 8u : 3u, P = c < 8 ? (c * 3u) % 9u : c == 8 ? 8u : 1u;
+        for (int w = 0; w < 2; w++) {
+            ds4_gpu_tensor **o = t[w];
+            for (int i = 0; i < N; i++) assert(ds4_gpu_tensor_write(o[i], 0, v[i], n[i] * 4u));
+            assert(ds4_gpu_begin_commands());
+            if (w) {
+                const ds4_gpu_qwen4_spec_rows rows = { o[RAW], o[QKV], o[G], o[BETA], T }, past = { o[PRAW], o[PQKV], o[PG], o[PBETA], P };
+                assert(ds4_gpu_qwen4_gdn_spec_tensor(o[OUT], o[STATE1], o[HIST1], o[STATE], o[HIST], o[Z], &rows, &past, base, map_sz,
+                                                     conv, ssm_a, dt, norm, HK, HV, 1e-6f));
+            } else {
+                if (P) assert(ds4_gpu_qwen4_gdn_advance_tensor(o[STATE1], o[STATE], o[PQKV], o[PG], o[PBETA], P, HK, HV, D) &&
+                              ds4_gpu_qwen4_hist_advance_tensor(o[HIST1], o[PRAW], o[HIST], P, C, 3u));
+                else assert(ds4_gpu_tensor_copy(o[STATE1], 0, o[STATE], 0, n[STATE] * 4u) && ds4_gpu_tensor_copy(o[HIST1], 0, o[HIST], 0, n[HIST] * 4u));
+                assert(ds4_gpu_tensor_copy(o[STATE], 0, o[STATE1], 0, n[STATE] * 4u) && ds4_gpu_tensor_copy(o[HIST], 0, o[HIST1], 0, n[HIST] * 4u) &&
+                       ds4_gpu_tensor_copy(o[QKV], 0, o[RAW], 0, (uint64_t)T * C * 4u) &&
+                       ds4_gpu_qwen4_conv_stream_tensor(o[QKV], o[HIST], base, map_sz, conv, T, C, 4u, true) &&
+                       ds4_gpu_qwen4_gdn_prep_tensor(o[QKV], o[G], o[BETA], base, map_sz, ssm_a, dt, T, HK, HV, D) &&
+                       ds4_gpu_qwen4_gdn_scan_tensor(o[OUT], o[STATE], o[QKV], o[G], o[BETA], T, HK, HV, D, NULL, 0u, NULL, 0u) &&
+                       ds4_gpu_qwen4_gdn_out_tensor(o[OUT], o[Z], base, map_sz, norm, T, HV, D, 1e-6f));
+            }
+            assert(ds4_gpu_end_commands());
+        }
+        printf("  recurrent layer in one pass, %u rows after %u: rel", T, P);
+        for (int i = 0; i < 6; i++) {
+            const float *a = ds4_gpu_tensor_contents(t[0][cmp[i].at]), *b = ds4_gpu_tensor_contents(t[1][cmp[i].at]);
+            double num = 0.0, den = 0.0;
+            for (uint64_t j = 0; j < n[cmp[i].at]; j++) { const double e = (double)a[j] - b[j]; num += e * e; den += (double)a[j] * a[j]; }
+            const double e = sqrt(num / den);
+            printf(" %s %.1e", cmp[i].name, e);
+            assert(den > 0.0 && e < 1e-6);
+        }
+        printf("\n");
+        assert(memcmp(ds4_gpu_tensor_contents(t[1][STATE]), v[STATE], n[STATE] * 4u) == 0);   /* a verify may be dropped */
+    }
+    for (int i = 0; i < N; i++) {
+        free(v[i]);
+        for (int w = 0; w < 2; w++) ds4_gpu_tensor_free(t[w][i]);
+    }
+    /* base stays mapped, as above */
+    printf("PASS test_metal_gdn_spec_35b\n");
+}
+
 int main(void) {
     test_q5_1_dequant();
     test_metal_hc_q5k_35b();
@@ -1519,6 +1645,8 @@ int main(void) {
     test_metal_moe_35b_kernels();
     test_metal_few_rows_35b();
     test_metal_few_dense_35b();
+    test_metal_few_norm_35b();
+    test_metal_gdn_spec_35b();
     test_metal_moe_tiles_35b();
     test_end_to_end_fused_split2();
     test_qwen4_35b_metadata_and_chat();

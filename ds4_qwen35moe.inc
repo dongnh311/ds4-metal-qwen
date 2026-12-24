@@ -1193,6 +1193,8 @@ static bool qwen35_graph_rw_ensure(ds4_qwen4_gpu_graph *g) {
  * survives a restore, so the same prompt can be re-sent any number of times. */
 static bool qwen35_graph_rw_copy(ds4_qwen4_gpu_graph *g, bool save) {
     if (!g->rw_ready) return false;
+    if (!save) g->spec_rows = 0;
+    else if (!qwen4_graph_settle(g)) return false;
     const uint64_t conv_dim = DS4_N_LIN_CONV_DIM;
     const uint64_t v_dim = (uint64_t)DS4_N_LIN_V_HEAD * DS4_N_LIN_HEAD_DIM;
     const uint64_t state_bytes = v_dim * DS4_N_LIN_HEAD_DIM * sizeof(float);
