@@ -1177,6 +1177,14 @@ static bool ds4_model_is_qwen4_35b(void) {
     return DS4_MODEL_VARIANT == DS4_VARIANT_QWEN4_35B;
 }
 
+#define QWEN4_FEW_ROWS 8u   /* rows of a speculative verify the few-row kernels take */
+
+/* Rows the attention merge scratch holds in a graph of cap_tokens. */
+static uint32_t qwen4_attn_part_rows(uint64_t cap_tokens) {
+    if (!ds4_model_is_qwen4_35b() || cap_tokens <= 3u) return 3u;
+    return cap_tokens < QWEN4_FEW_ROWS ? (uint32_t)cap_tokens : QWEN4_FEW_ROWS;
+}
+
 static bool ds4_model_is_inkling2(void) {
     return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_INKLING2;
 }
@@ -41423,7 +41431,7 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(
         /* attn_part (decode2/decode3 merge scratch, whichever is larger) and
          * attn_flash_part (the key-split scratch of both flash kernels, scanned the same way
          * the graph itself sizes it -- see ds4_qwen35moe.inc's alloc). */
-        const uint64_t attn_part_decode2 = ds4_gpu_qwen4_attn_part_floats(3u, DS4_N_HEAD, DS4_N_HEAD_DIM);
+        const uint64_t attn_part_decode2 = ds4_gpu_qwen4_attn_part_floats(qwen4_attn_part_rows(T), DS4_N_HEAD, DS4_N_HEAD_DIM);
         const uint64_t attn_part_decode3 = ds4_gpu_qwen35_attn_part3_floats(2u, DS4_N_HEAD, DS4_N_HEAD_DIM);
         m.scratch_bytes += (attn_part_decode2 > attn_part_decode3 ? attn_part_decode2 : attn_part_decode3) * sizeof(float);
         if (T > 8u) {
@@ -61494,7 +61502,7 @@ static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_weights *w, uint
         const char *pd = getenv("DS4_QWEN4_PLD");
         const char *pe = getenv("DS4_QWEN4_PLD_SPAN");
         if ((pd && pd[0] && pd[0] != '0') || (pe && pe[0])) {
-            long n = (pe && pe[0]) ? strtol(pe, NULL, 10) : 8;
+            long n = (pe && pe[0]) ? strtol(pe, NULL, 10) : ds4_model_is_qwen4_35b() ? (long)QWEN4_FEW_ROWS - 1 : 8;
             if (n < 3) n = 3; if (n > 16) n = 16;
             if ((uint32_t)(n + 1) > g->n_logit_rows) g->n_logit_rows = (uint32_t)(n + 1); }
     }
@@ -61551,7 +61559,7 @@ static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_weights *w, uint
     QWEN4_ALLOC(vp, T * kv_dim);
     QWEN4_ALLOC(iq, T * iq_dim);
     QWEN4_ALLOC(ik, T * DS4_N_INDEXER_HEAD_DIM);
-    QWEN4_ALLOC(attn_part, ds4_gpu_qwen4_attn_part_floats(3u, DS4_N_HEAD, DS4_N_HEAD_DIM));
+    QWEN4_ALLOC(attn_part, ds4_gpu_qwen4_attn_part_floats(qwen4_attn_part_rows(T), DS4_N_HEAD, DS4_N_HEAD_DIM));
     QWEN4_ALLOC(q, T * q_dim);
     QWEN4_ALLOC(gate, T * q_dim);
     QWEN4_ALLOC(iqn, T * iq_dim);
@@ -61790,6 +61798,10 @@ static bool qwen4_gemv_rows(ds4_gpu_tensor *out, const ds4_model *m, const ds4_t
                                            (uint32_t)in_dim, (uint32_t)out_dim);
         if (rc) return true;
     }
+    /* a verify's Q8 rows on the tensor ops; below four rows the gemv wins */
+    if (w->type == DS4_TENSOR_Q8_0 && n_tok >= 4u && ds4_gpu_qwen4_few_rows() &&
+        ds4_gpu_qwen4_few_mm_q8_tensor(out, x, m->map, m->size, w->abs_offset, n_tok, (uint32_t)in_dim, (uint32_t)out_dim))
+        return true;
     /* Q8 decode batches of 8 or 16 rows on fp32 simdgroup matrices: the
      * per-token kernel reads the matrix once per four rows and streams x
      * once per four weight rows; this reads the weights once and x once per
@@ -61991,7 +62003,8 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
     ok = ok && qwen4_gemv(g->lo, m, down, g->xn, T);
     sub_seal(SUB_HC_DOWN);
     if (!qwen4_hc_fast_type(up->type) || (T > 8u && up->type != DS4_TENSOR_Q8_0) ||
-        (T >= 32u && up->type == DS4_TENSOR_Q8_0)) {
+        (T >= 32u && up->type == DS4_TENSOR_Q8_0) ||
+        (T >= 4u && up->type == DS4_TENSOR_Q8_0 && ds4_gpu_qwen4_few_rows())) {
         /* unfused up projection over activated low-rank rows */
         ok = ok && ds4_gpu_qwen4_hc_lo_act_tensor(g->hc_lo_act, g->lo, T, DS4_N_HC, DS4_N_HC_LOWRANK) &&
              qwen4_gemv(g->hc_u, m, up, g->hc_lo_act, T) &&
@@ -62319,6 +62332,8 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
                                        ds4_gpu_tensor *iqn_rows, ds4_gpu_tensor *o_rows,
                                        uint32_t n_blocks_after, uint32_t cpos0, uint32_t cT) {
     const uint32_t ratio = 4u;
+    /* rows the decode kernels take in one dispatch */
+    const uint32_t few = ds4_gpu_qwen4_few_rows() ? QWEN4_FEW_ROWS : 2u;
     const uint32_t q_dim = DS4_N_HEAD * DS4_N_HEAD_DIM;
     const float scale = 1.0f / sqrtf((float)DS4_N_HEAD_DIM);
     const uint32_t sparse_pos = (g->k_blocks + 1u) * ratio - 1u;
@@ -62327,7 +62342,7 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
     if (n_dense > 0) {
         qsa_pf_begin();
         const bool dok = ds4_gpu_qwen4_attn_decode_tensor(o_rows, q_rows, gate_rows, qwen4_kcache(g, il), qwen4_vcache(g, il),
-                                          g->sel_tokens, g->n_sel, cT <= 2u ? g->attn_part : NULL, n_dense,
+                                          g->sel_tokens, g->n_sel, cT <= few ? g->attn_part : NULL, n_dense,
                                           DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, cpos0, 0u, g->sel_stride,
                                           scale,
                                           g->layer_k_cache_fp8[il], g->layer_v_cache_fp8[il],
@@ -62351,14 +62366,14 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
     bool ok = q && gate && o && iqn;
     if (ok) {
         qsa_pf_begin();
-        ok = ds4_gpu_qwen4_idx_score_tensor(g->score, n_sparse <= 2u ? g->tile_max : NULL, iqn,
+        ok = ds4_gpu_qwen4_idx_score_tensor(g->score, n_sparse <= few ? g->tile_max : NULL, iqn,
                                        g->layer_block_key[il], n_sparse, n_blocks_after,
                                        DS4_N_INDEXER_HEAD, DS4_N_INDEXER_HEAD_DIM, sp0, ratio);
         qsa_pf_end(QSA_PF_SCORE);
     }
     if (ok) {
         qsa_pf_begin();
-        ok = qwen4_idx_select(g->sel_blocks, g->score, n_sparse <= 2u ? g->tile_max : NULL,
+        ok = qwen4_idx_select(g->sel_blocks, g->score, n_sparse <= few ? g->tile_max : NULL,
                          n_blocks_after, n_sparse, g->k_blocks);
         qsa_pf_end(QSA_PF_SELECT);
     }
@@ -62384,7 +62399,7 @@ static bool qwen4_graph_attention_core(ds4_qwen4_gpu_graph *g, uint32_t il,
         ok = ds4_gpu_qwen4_attn_decode_tensor(o, q, gate,
                                          qsa_gather ? g->kc_g : qwen4_kcache(g, il),
                                          qsa_gather ? g->vc_g : qwen4_vcache(g, il),
-                                         g->sel_tokens, g->n_sel, cT <= 2u ? g->attn_part : NULL, n_sparse,
+                                         g->sel_tokens, g->n_sel, cT <= few ? g->attn_part : NULL, n_sparse,
                                          DS4_N_HEAD, DS4_N_HEAD_KV, DS4_N_HEAD_DIM, sp0,
                                          qsa_gather ? 2u : 1u, g->sel_stride,
                                          scale,
@@ -62441,7 +62456,7 @@ static bool qwen4_graph_attention_tail(ds4_qwen4_gpu_graph *g, const ds4_model *
         qsa_pf_end(QSA_PF_BLOCK_KEY);
         if (!bk_ok) return false;
     }
-    if (T > 2u && g->verify_rows_exact) {
+    if (T > 2u && g->verify_rows_exact && !ds4_gpu_qwen4_few_rows()) {
         /* speculative verify: run the attention core as <=2-row sub-batches so
          * every dispatch keeps the exact T <= 2 kernel paths (prefill tails keep
          * their own kernel selection). Generalized from 3 to N rows for PLD span. */
@@ -62633,7 +62648,11 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
      * verify rows keep the slot, unless the shared gate and up differ in type:
      * the slot kernels take one type for both (GSQ-RCO files mix them). */
 #ifdef DS4_HAS_QWEN4_METAL
-    const bool shared_dense = (T > 8u || l->ffn_gate_shexp->type != l->ffn_up_shexp->type) &&
+    const uint32_t gate_t = l->ffn_gate_exps->type, down_t = l->ffn_down_exps->type;
+    const bool few = ds4_gpu_qwen4_few_rows() && l->ffn_up_exps->type == gate_t &&   /* else the per-row kernels */
+        (gate_t == DS4_TENSOR_Q4_K || gate_t == DS4_TENSOR_Q5_K || gate_t == DS4_TENSOR_IQ4_XS) &&
+        (down_t == DS4_TENSOR_Q5_K || down_t == DS4_TENSOR_Q6_K);
+    const bool shared_dense = (T > 8u || few || l->ffn_gate_shexp->type != l->ffn_up_shexp->type) &&
         qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
         qwen4_graph_dense_ok(l->ffn_down_shexp);
 #else
@@ -62650,20 +62669,26 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
      * chose it instead of once per row, each row's arithmetic unchanged.
      * DS4_QWEN4_MOE_NO_GROUP=1 keeps the per-row kernels for A/B. */
 #ifdef DS4_HAS_QWEN4_METAL
-    const bool grouped = shared_dense && !ds4_gpu_ssd_streaming_enabled() && l->ffn_gate_exps->type == DS4_TENSOR_Q4_K &&
-        l->ffn_up_exps->type == DS4_TENSOR_Q4_K && l->ffn_down_exps->type == DS4_TENSOR_MXFP4 &&
+    const bool grouped = shared_dense && !ds4_gpu_ssd_streaming_enabled() &&
+        (few || (gate_t == DS4_TENSOR_Q4_K && l->ffn_up_exps->type == DS4_TENSOR_Q4_K && down_t == DS4_TENSOR_MXFP4)) &&
         getenv("DS4_QWEN4_MOE_NO_GROUP") == NULL;
     if (ok && grouped) {
+        mts_seal(MTS_ROUTER);   /* the dense shared expert */
         ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
-                                                  DS4_N_EXPERT, g->cap_tokens) &&
+                                                  DS4_N_EXPERT, g->cap_tokens);
+        mts_seal(MTS_TOPK);
+        ok = ok &&
              ds4_gpu_qwen4_moe_mid_grouped_tensor(g->mid, g->mixed, g->selected, g->moe_lists, g->moe_counts,
                                                   g->cap_tokens, m->map, m->size, l->ffn_gate_exps->abs_offset,
                                                   l->ffn_up_exps->abs_offset, l->ffn_gate_exps->type, DS4_N_EXPERT, T,
-                                                  DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP) &&
+                                                  DS4_N_EXPERT_USED, DS4_N_EMBD, DS4_N_FF_EXP);
+        mts_seal(MTS_MID);
+        ok = ok &&
              ds4_gpu_qwen4_moe_down_grouped_tensor(g->part, g->mid, g->selected, g->moe_lists, g->moe_counts,
                                                    g->cap_tokens, m->map, m->size, l->ffn_down_exps->abs_offset,
                                                    l->ffn_down_exps->type, DS4_N_EXPERT, T, DS4_N_EXPERT_USED,
                                                    DS4_N_FF_EXP, DS4_N_EMBD);
+        mts_seal(MTS_DOWN);
     } else
 #endif
     if (ok) {
@@ -62808,7 +62833,7 @@ static bool qwen4_graph_stage_inputs(ds4_qwen4_gpu_graph *g, const ds4_model *m,
  * everything is causal by construction because the recurrent kernels walk
  * tokens in order and attention reads the caches written for the same
  * chunk.  g->R keeps the pre-mixer streams of every row afterwards. */
-static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+static bool qwen4_graph_forward_tokens_run(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
                                        const int *tokens, uint32_t T, float *logits_out, bool all_rows) {
     if (!g || T == 0 || T > g->cap_tokens || g->pos + T > g->alloc_cap) return false;
     if (all_rows && T > g->n_logit_rows) return false;
@@ -63007,6 +63032,21 @@ static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *
         g->snap2_valid = ok;
         g->snap_after_second = false;
     }
+    return ok;
+}
+
+/* The forward above; a speculative verify of 2..8 rows of Qwen4-35B runs it on
+ * the few-row kernels (experts read once for all rows that chose them, Q8
+ * projections on the tensor ops, one attention pass).  Their rows match the
+ * one-token kernels to rounding.  DS4_QWEN4_FEW_ROWS=0 keeps the old ones. */
+static bool qwen4_graph_forward_tokens(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w,
+                                       const int *tokens, uint32_t T, float *logits_out, bool all_rows) {
+    static int off = -1;
+    if (off < 0) { const char *env = getenv("DS4_QWEN4_FEW_ROWS"); off = env && env[0] == '0'; }
+    ds4_gpu_qwen4_set_few_rows(!off && ds4_model_is_qwen4_35b() && T >= 2u && T <= QWEN4_FEW_ROWS &&
+                               !ds4_gpu_ssd_streaming_enabled() && (g->verify_rows_exact || g->snap_after_first));
+    const bool ok = qwen4_graph_forward_tokens_run(g, m, w, tokens, T, logits_out, all_rows);
+    ds4_gpu_qwen4_set_few_rows(false);
     return ok;
 }
 
@@ -79458,6 +79498,30 @@ static int qwen4_span_verify(ds4_session *s, int first_token, const int *span, i
     return k + 1;
 }
 
+/* Bench/test hook: one all-rows forward of toks[0..T) from the current state,
+ * which is restored afterwards.  rows (T x vocab) may be NULL.  Returns the
+ * wall time in ms, or a negative value. */
+double ds4_test_qwen4_verify_ms(ds4_session *s, const int *toks, uint32_t T, bool exact, float *rows) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    char err[128] = "";
+    if (qwen4_session_replay_if_stale(s, err, sizeof(err)) != 0 || T == 0 || T > g->cap_tokens || T > g->n_logit_rows ||
+        g->pos + T > g->alloc_cap) return -1.0;
+    g->snap_valid = g->snap2_valid = g->snap0_valid = g->span_snap_valid = false;
+    if (!qwen4_graph_ensure_snap0(g) || !qwen4_graph_state_copy0(g, true)) return -2.0;
+    g->snap_after_first = g->snap_after_second = false;
+    float *out = rows ? rows : xmalloc((size_t)T * DS4_N_VOCAB * sizeof(float));
+    g->verify_rows_exact = exact;
+    ds4_gpu_qwen4_set_verify_rows_exact(exact);
+    const double t0 = now_sec();
+    const bool ok = qwen4_graph_forward_tokens(g, &s->engine->model, &s->engine->weights, toks, T, out, true);
+    const double ms = 1000.0 * (now_sec() - t0);
+    g->verify_rows_exact = false;
+    ds4_gpu_qwen4_set_verify_rows_exact(false);
+    if (!rows) free(out);
+    if (!qwen4_graph_state_copy0(g, false)) return -3.0;
+    return ok ? ms : -4.0;
+}
+
 /* Make s->qwen4_graph hold at least need positions (clamped to -c), and
  * re-read the scratch it borrows from the engine arena, which another
  * session may have resized.  Call only between forwards (see
@@ -79516,7 +79580,9 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
         int span[18];
         int ns = (maxspan >= 3) ? qwen4_pld_span2(s->checkpoint.v, s->checkpoint.len, first_token, maxspan, span) : 0;
         static int min_span = -1;
-        if (min_span < 0) { const char *e = getenv("DS4_QWEN4_PLD_MINSPAN"); min_span = (e && e[0]) ? atoi(e) : 8; if (min_span < 2) min_span = 2; }
+        if (min_span < 0) { const char *e = getenv("DS4_QWEN4_PLD_MINSPAN"); min_span = (e && e[0]) ? atoi(e)
+            : ds4_model_is_qwen4_35b() ? (int)QWEN4_FEW_ROWS - 1 : 8;   /* the default span itself */
+                            if (min_span < 2) min_span = 2; }
         if (ns >= min_span) {
             int r = qwen4_span_verify(s, first_token, span, ns, accepted, accepted_cap, err, errlen);
             if (r != -2) return r;   /* -2 = snapshot unavailable, fall through to nextn path */

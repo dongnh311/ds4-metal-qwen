@@ -223,6 +223,16 @@ tests/test_qwen4_moe_mm_specialize: tests/test_qwen4_moe_mm_specialize.o $(CORE_
 test-qwen4-moe-mm-specialize: tests/test_qwen4_moe_mm_specialize
 	./tests/test_qwen4_moe_mm_specialize
 
+tests/bench_qwen4_verify.o: tests/bench_qwen4_verify.c ds4.h
+	$(CC) $(CFLAGS) -I. -c -o $@ $<
+
+tests/bench_qwen4_verify: tests/bench_qwen4_verify.o $(CORE_OBJS)
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+.PHONY: bench-qwen4-verify
+bench-qwen4-verify: tests/bench_qwen4_verify
+	./tests/bench_qwen4_verify $(ARGS)
+
 tests/bench_qwen4_moe_mm.o: tests/bench_qwen4_moe_mm.c ds4_gpu.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
 

@@ -1217,11 +1217,114 @@ static void test_metal_moe_35b_kernels(void) {
     printf("PASS test_metal_moe_35b_kernels (Q4_K/Q5_K/IQ4_XS mid + Q5_K/Q6_K down + HC down Q8_0/F16 + Router F32, T=1..3)\n");
 }
 
+/* Few-row verify kernels against double references: experts grouped over rows
+ * that share them, and Q8_0 products on the tensor ops, with activation
+ * outliers (they expose rounded weights). */
+static void test_metal_few_rows_35b(void) {
+    enum { E = 2048, F = 512, NE = 12, K = 8 };
+    const struct { uint32_t type; bool down; } cases[] = { {12u, false}, {13u, false}, {23u, false}, {13u, true}, {14u, true} };
+    assert(ds4_gpu_init() != 0);
+    /* one map for every case: the GPU keeps its views of a map that is unmapped,
+     * and the next mmap may return the same address */
+    const uint64_t map_sz = 96ull << 20;
+    uint64_t used = 0;
+    uint8_t *base = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(base != MAP_FAILED && ds4_gpu_set_model_map(base, map_sz) != 0);
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const bool down = cases[c].down;
+        const uint32_t wt = cases[c].type, in = down ? F : E, out = down ? E : F, nw = down ? 1u : 2u;
+        uint32_t bs, bb;
+        assert(ds4_gguf_type_block(wt, &bs, &bb) == 0);
+        const uint64_t rb = (uint64_t)(in / bs) * bb, eb = rb * out, off = used;
+        uint8_t *map = base + off;
+        used += eb * NE * nw;
+        assert(used <= map_sz);
+        float *w = malloc((size_t)NE * nw * out * in * sizeof(float));
+        for (uint64_t r = 0; r < (uint64_t)NE * nw * out; r++) {
+            fill_quant_row(map + r * rb, wt, in);
+            dequant_row_ref(wt, map + r * rb, in, w + r * in);
+        }
+        for (uint32_t T = 2; T <= 8; T += 3) {
+            const uint64_t nx = (uint64_t)T * (down ? K : 1u) * in, ny = (uint64_t)T * K * out;
+            int32_t sel[64];
+            for (uint32_t i = 0; i < T * K; i++) sel[i] = (int32_t)((i % K + (i / K) * (i / K)) % NE);   /* distinct in a row */
+            float *x = malloc(nx * sizeof(float)), *got = malloc(ny * sizeof(float));
+            for (uint64_t i = 0; i < nx; i++) x[i] = 0.25f * frand();
+            ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc(nx * 4u), *gs = ds4_gpu_tensor_alloc((uint64_t)T * K * 4u);
+            ds4_gpu_tensor *gl = ds4_gpu_tensor_alloc((uint64_t)NE * 64u * 4u), *gc = ds4_gpu_tensor_alloc((uint64_t)NE * 4u);
+            ds4_gpu_tensor *gy = ds4_gpu_tensor_alloc(ny * 4u);
+            assert(gx && gs && gl && gc && gy && ds4_gpu_tensor_write(gx, 0, x, nx * 4u) && ds4_gpu_tensor_write(gs, 0, sel, (uint64_t)T * K * 4u));
+            assert(ds4_gpu_begin_commands() && ds4_gpu_qwen4_moe_build_lists_tensor(gl, gc, gs, T, K, NE, 64u));
+            assert(down ? ds4_gpu_qwen4_moe_down_grouped_tensor(gy, gx, gs, gl, gc, 64u, base, map_sz, off, wt, NE, T, K, F, E)
+                        : ds4_gpu_qwen4_moe_mid_grouped_tensor(gy, gx, gs, gl, gc, 64u, base, map_sz, off, off + eb * NE, wt, NE, T, K, E, F));
+            assert(ds4_gpu_end_commands() && ds4_gpu_tensor_read(gy, 0, got, ny * 4u));
+            double num = 0.0, den = 0.0;
+            for (uint32_t p = 0; p < T * K; p++) {
+                const float *xp = x + (uint64_t)(down ? p : p / K) * in;
+                for (uint32_t r = 0; r < out; r++) {
+                    double s[2] = { 0.0, 0.0 };
+                    for (uint32_t h = 0; h < nw; h++) {
+                        const float *wr = w + (((uint64_t)h * NE + (uint64_t)sel[p]) * out + r) * in;
+                        for (uint32_t j = 0; j < in; j++) s[h] += (double)wr[j] * xp[j];
+                    }
+                    const double ref = down ? s[0] : silu_d(s[0]) * s[1], d = got[(uint64_t)p * out + r] - ref;
+                    num += d * d; den += ref * ref;
+                }
+            }
+            const double rel = sqrt(num / den);
+            printf("  grouped %s type=%u T=%u: rel=%.2e\n", down ? "down" : "mid", wt, T, rel);
+            assert(rel < 2e-6);
+            free(x); free(got);
+            ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(gs); ds4_gpu_tensor_free(gl); ds4_gpu_tensor_free(gc); ds4_gpu_tensor_free(gy);
+        }
+        free(w);
+    }
+    const uint32_t shapes[][2] = { {2048, 512}, {4096, 2048}, {8192, 260}, {256, 8192}, {512, 2048} };
+    for (size_t c = 0; c < sizeof(shapes) / sizeof(shapes[0]); c++) {
+        const uint32_t in = shapes[c][0], out = shapes[c][1];
+        const uint64_t rb = (uint64_t)(in / 32u) * 34u, off = used;
+        uint8_t *map = base + off;
+        used += rb * out;
+        assert(used <= map_sz);
+        float *w = malloc((size_t)out * in * sizeof(float));
+        for (uint32_t r = 0; r < out; r++) { fill_quant_row(map + r * rb, 8u, in); dequant_row_ref(8u, map + r * rb, in, w + (uint64_t)r * in); }
+        for (uint32_t T = 3; T <= 8; T += 5) {
+            float *x = malloc((size_t)T * in * sizeof(float)), *got = malloc((size_t)T * out * sizeof(float));
+            for (uint32_t i = 0; i < T * in; i++) x[i] = 0.25f * frand();
+            for (uint32_t t = 0; t < T; t++) x[t * in + 37u * (t + 1u) % in] = 3000.0f;   /* an outlier per row */
+            ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc((uint64_t)T * in * 4u), *gy = ds4_gpu_tensor_alloc((uint64_t)T * out * 4u);
+            assert(gx && gy && ds4_gpu_tensor_write(gx, 0, x, (uint64_t)T * in * 4u));
+            if (!ds4_gpu_qwen4_few_mm_q8_tensor(gy, gx, base, map_sz, off, T, in, out)) {
+                printf("  few-row Q8 products: no tensor ops on this device, skipped\n");
+            } else {
+                assert(ds4_gpu_tensor_read(gy, 0, got, (uint64_t)T * out * 4u));
+                double worst = 0.0, scale = 0.0;
+                for (uint32_t t = 0; t < T; t++)
+                    for (uint32_t r = 0; r < out; r++) {
+                        double s = 0.0;
+                        for (uint32_t j = 0; j < in; j++) s += (double)w[(uint64_t)r * in + j] * x[t * in + j];
+                        const double d = fabs(got[(uint64_t)t * out + r] - s);
+                        if (d > worst) worst = d;
+                        if (fabs(s) > scale) scale = fabs(s);
+                    }
+                printf("  few-row Q8 %ux%u T=%u: max|d|/max|y|=%.2e\n", in, out, T, worst / scale);
+                assert(worst < 2e-6 * scale);
+            }
+            free(x); free(got);
+            ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(gy);
+        }
+        free(w);
+    }
+    /* base stays mapped: the views above outlive this test */
+    printf("PASS test_metal_few_rows_35b\n");
+}
+
 int main(void) {
     test_q5_1_dequant();
     test_metal_hc_q5k_35b();
     test_metal_hc_q8_35b();
     test_metal_moe_35b_kernels();
+    test_metal_few_rows_35b();
     test_end_to_end_fused_split2();
     test_qwen4_35b_metadata_and_chat();
     puts("ALL Qwen4-35B-A3B tests PASSED!");

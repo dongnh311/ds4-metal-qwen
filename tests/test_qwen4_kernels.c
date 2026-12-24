@@ -2153,6 +2153,7 @@ static void test_down_trim_q2k(arena_t *a, uint32_t F, uint32_t T) {
                                                 NE, T, slots, slots, F, E, T), "q2k trimmed mm down");
     require_ok(ds4_gpu_tensor_read(gpart, 0, got, np * sizeof(float)), "q2k trimmed mm read");
     check_exact_f32("trimmed Q2_K down (prefill GEMM)", got, ref, np);
+    ds4_gpu_qwen4_set_down_trimmed(false);   /* the later tests build padded rows */
     free(ref); free(got); free(mid); free(sel);
     ds4_gpu_tensor_free(glists); ds4_gpu_tensor_free(gcounts);
     ds4_gpu_tensor_free(gmid); ds4_gpu_tensor_free(gsel); ds4_gpu_tensor_free(gpart);
