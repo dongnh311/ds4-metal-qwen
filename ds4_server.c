@@ -875,6 +875,7 @@ typedef struct {
     bool stream;
     bool stream_include_usage;
     bool ignore_eos;
+    bool one_tool_call;     /* the client takes one call per turn */
     int cache_read_tokens;
     int cache_write_tokens;
     ds4_think_mode think_mode;
@@ -1072,6 +1073,22 @@ static ds4_think_mode request_default_reasoning_effort(const request *r) {
 
 static bool parse_ignore_eos_value(const char **p, request *r) {
     return p && r && json_bool(p, &r->ignore_eos);
+}
+
+/* "parallel_tool_calls": false (OpenAI), "disable_parallel_tool_use": true
+ * (Anthropic); null and anything else keep the default. */
+static bool parse_one_tool_call_value(const char **p, request *r, bool when) {
+    json_ws(p);
+    if (**p != 't' && **p != 'f') return json_skip_value(p);
+    bool value = false;
+    if (!json_bool(p, &value)) return false;
+    r->one_tool_call = value == when;
+    return true;
+}
+
+/* Qwen3.8 stays at one call per turn: with several it gave results to the wrong call. */
+static bool request_takes_more_calls(const request *r) {
+    return server_qwen_is_qwen4_35b() && !r->one_tool_call;
 }
 
 static bool request_validate_ignore_eos(const request *r,
@@ -4000,6 +4017,32 @@ static bool qwen_system_stays_in_place(const chat_msgs *msgs, int i) {
     return false;
 }
 
+/* Results of parallel calls carry no id in the prompt, only their order says
+ * which call each one answers.  Put a run of results into the order of the
+ * calls of the last assistant turn when every one of them is found there;
+ * else leave the run alone.  msgs->v[start, end) is the run;
+ * returns the order as message indexes, NULL to keep it. */
+static int *qwen_tool_result_order(const chat_msgs *msgs, int start, int end) {
+    int a = start;
+    while (--a >= 0 && strcmp(msgs->v[a].role, "assistant")) {}
+    if (a < 0 || end - start < 2) return NULL;
+    const tool_calls *calls = &msgs->v[a].calls;
+    int *order = xmalloc((size_t)(end - start) * sizeof(*order));
+    int n = 0;
+    for (int c = 0; c < calls->len; c++) {
+        const char *id = calls->v[c].id;
+        bool repeated = !id;
+        for (int k = 0; k < c && !repeated; k++) repeated = calls->v[k].id && !strcmp(calls->v[k].id, id);
+        for (int i = start; i < end && !repeated; i++) {
+            const char *of = msgs->v[i].tool_call_id;
+            if (of && !strcmp(of, id)) order[n++] = i;
+        }
+    }
+    if (n == end - start) return order;
+    free(order);
+    return NULL;
+}
+
 static void append_qwen_conversation(buf *out, const chat_msgs *msgs, int start,
                                      const tool_schema_orders *tool_orders, bool think) {
     bool pending_assistant = false;
@@ -4022,8 +4065,13 @@ static void append_qwen_conversation(buf *out, const chat_msgs *msgs, int start,
             continue;
         }
         if (chat_msg_is_glm_tool_result(m)) {
+            int end = i + 1;
+            while (end < msgs->len && chat_msg_is_glm_tool_result(&msgs->v[end])) end++;
+            int *order = qwen_tool_result_order(msgs, i, end);
             if (!tool_open) buf_puts(out, "<|im_start|>user");
-            append_qwen_tool_result_message(out, m);
+            for (int k = i; k < end; k++) append_qwen_tool_result_message(out, &msgs->v[order ? order[k - i] : k]);
+            free(order);
+            i = end - 1;
             tool_open = true;
             pending_assistant = true;
             continue;
@@ -5064,6 +5112,11 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "parallel_tool_calls")) {
+            if (!parse_one_tool_call_value(&p, r, false)) {
+                free(key);
+                goto bad;
+            }
         } else if (!strcmp(key, "thinking")) {
             if (!parse_thinking_control_value(&p, &thinking_enabled, &r->think_budget)) {
                 free(key);
@@ -5248,7 +5301,8 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                         }
                         tool_choice_none = !strcmp(choice, "none");
                         free(choice);
-                    } else if (!json_skip_value(&p)) {
+                    } else if (!strcmp(ckey, "disable_parallel_tool_use") ?
+                               !parse_one_tool_call_value(&p, r, true) : !json_skip_value(&p)) {
                         free(ckey);
                         free(key);
                         goto bad;
@@ -6225,6 +6279,11 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
             free(tool_schemas);
             tool_schemas = NULL;
             if (!parse_tools_value(&p, &tool_schemas, &r->tool_orders)) {
+                free(key);
+                goto bad;
+            }
+        } else if (!strcmp(key, "parallel_tool_calls")) {
+            if (!parse_one_tool_call_value(&p, r, false)) {
                 free(key);
                 goto bad;
             }
@@ -8283,6 +8342,7 @@ typedef enum {
     DSML_TRACK_STRUCTURAL,
     DSML_TRACK_STRING_BODY,
     DSML_TRACK_JSON_PARAM,
+    DSML_TRACK_NEXT_CALL,   /* Qwen: a call is complete, another may follow */
     DSML_TRACK_DONE,
 } dsml_track_mode;
 
@@ -8333,6 +8393,7 @@ typedef struct {
     dsml_decode_state decode;
     const dsml_syntax *syn;
     size_t pos;
+    size_t calls_end;       /* end of the last complete call (Qwen) */
     bool json_in_string;
     bool json_escaped;
     server_model_syntax model_syntax;
@@ -8531,6 +8592,24 @@ static void dsml_decode_tracker_update(dsml_decode_tracker *dt,
             return;
         }
 
+        /* DeepSeek writes all calls of a turn into one block; Qwen gives each
+         * its own <tool_call>, so the turn goes on while another one opens. */
+        if (dt->mode == DSML_TRACK_NEXT_CALL) {
+            while (dt->pos < raw_len && isspace((unsigned char)raw[dt->pos])) dt->pos++;
+            dt->decode = DSML_DECODE_OUTSIDE;
+            if (raw_full_lit(raw, raw_len, dt->pos, dt->syn->tool_calls_start)) {
+                dt->pos += strlen(dt->syn->tool_calls_start);
+                dt->mode = DSML_TRACK_STRUCTURAL;
+                dt->decode = DSML_DECODE_STRUCTURAL;
+            } else if (dt->pos < raw_len &&
+                       !raw_partial_lit(raw, raw_len, dt->pos, dt->syn->tool_calls_start)) {
+                dt->mode = DSML_TRACK_DONE;
+                return;
+            } else {
+                return;
+            }
+        }
+
         if (dt->mode == DSML_TRACK_SEARCH) {
             size_t pos = 0;
             const dsml_syntax *syn = NULL;
@@ -8624,10 +8703,12 @@ structural:
             }
 
             if (raw_full_lit(raw, raw_len, dt->pos, dt->syn->tool_calls_end)) {
-                dt->mode = DSML_TRACK_DONE;
                 dt->pos += strlen(dt->syn->tool_calls_end);
+                dt->calls_end = dt->pos;
+                dt->mode = dt->model_syntax == SERVER_MODEL_SYNTAX_QWEN ?
+                    DSML_TRACK_NEXT_CALL : DSML_TRACK_DONE;
                 dt->decode = DSML_DECODE_OUTSIDE;
-                return;
+                break;
             }
             if (raw_full_lit(raw, raw_len, dt->pos, dt->syn->invoke_end)) {
                 dt->pos += strlen(dt->syn->invoke_end);
@@ -8691,7 +8772,8 @@ static void observe_tool_markers(const dsml_decode_tracker *tracker,
                                  const char *scan, bool *saw_start,
                                  bool *saw_end, bool *orphan_end) {
     if (tracker->syn) *saw_start = true;
-    if (tracker->mode == DSML_TRACK_DONE) *saw_end = true;
+    /* a further call that opens takes the end back until it is complete */
+    if (tracker->syn) *saw_end = tracker->mode == DSML_TRACK_DONE || tracker->mode == DSML_TRACK_NEXT_CALL;
     else if (!*saw_start && scan && find_any_tool_end(scan) && orphan_end)
         *orphan_end = true;
 }
@@ -15863,6 +15945,8 @@ decode_again:
     int think_forced_next = 0;
     bool think_budget_pending = false;
     int bias_rejects = 0;
+    int calls_end_pos = 0;  /* session position after the last complete Qwen call */
+    size_t calls_end_len = 0;   /* and the length of the text there */
 
     server_generation_enter(s);
     while (!g_stop_requested && !job_cancelled(j) && completion < max_tokens &&
@@ -16209,9 +16293,15 @@ decode_again:
             }
 
             if (j->req.kind == REQ_CHAT && j->req.has_tools && saw_tool_end) {
-                finish = "tool_calls";
-                stop_decode = true;
-                break;
+                if (dsml_tracker.mode != DSML_TRACK_NEXT_CALL || !request_takes_more_calls(&j->req)) {
+                    finish = "tool_calls";
+                    stop_decode = true;
+                    break;
+                }
+                if (dsml_tracker.calls_end > calls_end_len) {
+                    calls_end_len = text.len;
+                    calls_end_pos = block_start + kept;
+                }
             }
             const bool next_greedy = !thinking.inside &&
                 dsml_decode_state_is_tool(dsml_tracker.decode) &&
@@ -16255,6 +16345,18 @@ decode_again:
             }
         }
         if (stop_decode) break;
+    }
+    /* A Qwen turn with calls ends right after its last complete one.  What was
+     * sampled behind it (a separator, text, a call that the token limit cut
+     * off) belongs to no message and leaves the session too. */
+    if (calls_end_pos > 0 && !client_stop && !job_cancelled(j) && strcmp(finish, "error")) {
+        finish = "tool_calls";
+        saw_tool_end = true;
+        text.len = calls_end_len;
+        text.ptr[text.len] = '\0';
+        if (ds4_session_pos(slot->session) > calls_end_pos &&
+            server_generation_rewind(s, slot, &j->req, calls_end_pos, err, sizeof(err)) != 0)
+            finish = "error";
     }
     server_generation_leave(s);
     ds4_tokens_free(&think_forced);
@@ -17121,6 +17223,7 @@ static void append_model_json_values(buf *b, const char *id, const char *name,
         "\"supported_parameters\":["
             "\"tools\","
             "\"tool_choice\","
+            "\"parallel_tool_calls\","
             "\"max_tokens\","
             "\"temperature\","
             "\"top_p\","
@@ -24177,7 +24280,108 @@ static void test_qwen_decode_tracker_markers(void) {
         TEST_ASSERT(!orphan);
     }
     TEST_ASSERT(start && end);
-    TEST_ASSERT(tracker.mode == DSML_TRACK_DONE);
+    TEST_ASSERT(tracker.mode == DSML_TRACK_NEXT_CALL && tracker.calls_end == len);
+}
+
+/* Several calls in one turn: the end shows after each one, goes away while the
+ * next is open, and is final once something else follows.  GLM and DeepSeek
+ * still end at the first close. */
+static void test_qwen_decode_tracker_several_calls(void) {
+#define TC(v) "<tool_call>\n<function=f>\n<parameter=a>\n" v "\n</parameter>\n</function>\n</tool_call>"
+    static const struct { const char *text; size_t ends; dsml_track_mode mode; int closes; } cases[] = {
+        {TC("1") TC("2"), sizeof(TC("1") TC("2")) - 1, DSML_TRACK_NEXT_CALL, 2},            /* Qwen4-35B */
+        {TC("1") "\n" TC("2") "\n" TC("3"), sizeof(TC("1") "\n" TC("2") "\n" TC("3")) - 1, DSML_TRACK_NEXT_CALL, 3},
+        {TC("1") "\n", sizeof(TC("1")) - 1, DSML_TRACK_NEXT_CALL, 1},
+        {TC("1") "\nDone " TC("2"), sizeof(TC("1")) - 1, DSML_TRACK_DONE, 1},
+        {TC("1") "<tool_x", sizeof(TC("1")) - 1, DSML_TRACK_DONE, 1},
+        {TC("1") TC("</tool_call><tool_call>"), sizeof(TC("1") TC("</tool_call><tool_call>")) - 1, DSML_TRACK_NEXT_CALL, 2},
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        dsml_decode_tracker t;
+        dsml_decode_tracker_init(&t);
+        t.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+        bool start = false, end = false, orphan = false;
+        int closes = 0;
+        for (size_t n = 1; n <= strlen(cases[c].text); n++) {
+            const bool was = end;
+            dsml_decode_tracker_update(&t, cases[c].text, n);
+            observe_tool_markers(&t, "", &start, &end, &orphan);
+            closes += end && !was;
+        }
+        TEST_ASSERT(end && closes == cases[c].closes);
+        TEST_ASSERT(t.mode == cases[c].mode && t.calls_end == cases[c].ends);
+    }
+    /* cut off inside the second call: no end */
+    dsml_decode_tracker t;
+    dsml_decode_tracker_init(&t);
+    t.model_syntax = SERVER_MODEL_SYNTAX_QWEN;
+    bool start = false, end = false, orphan = false;
+    static const char open[] = TC("1") "<tool_call>\n<function=f>";
+    dsml_decode_tracker_update(&t, open, strlen(open));
+    observe_tool_markers(&t, open, &start, &end, &orphan);
+    TEST_ASSERT(start && !end);
+    /* GLM writes the same <tool_call>, and its turn is over after the first */
+    dsml_decode_tracker_init(&t);
+    t.model_syntax = SERVER_MODEL_SYNTAX_GLM;
+    static const char glm[] = "<tool_call>f<arg_key>a</arg_key><arg_value>1</arg_value></tool_call>";
+    dsml_decode_tracker_update(&t, glm, strlen(glm));
+    TEST_ASSERT(t.mode == DSML_TRACK_DONE);
+#undef TC
+}
+
+/* Results arrive in the order the tools finished; the prompt has them in the
+ * order of the calls.  One that answers no known call leaves all in place. */
+static void test_qwen_parallel_results_follow_the_calls(void) {
+    static const struct { const char *ids[3], *first, *second, *third; } cases[] = {
+        {{"a", "b", "c"}, "ra", "rb", "rc"}, {{"c", "a", "b"}, "ra", "rb", "rc"}, {{"c", "x", "a"}, "rc", "rx", "ra"}};
+    const server_qwen_flavor saved = g_server_qwen_flavor;
+    for (int f = 0; f < 2; f++) {
+        g_server_qwen_flavor = f ? SERVER_QWEN_FLAVOR_QWEN4_35B : SERVER_QWEN_FLAVOR_QWEN38;
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            chat_msgs msgs = {0};
+            chat_msg user = {.role = xstrdup("user"), .content = xstrdup("go")};
+            chat_msg turn = {.role = xstrdup("assistant"), .content = xstrdup("")};
+            for (const char *id = "abc"; *id; id++) {
+                tool_call call = {.id = xstrndup(id, 1), .name = xstrdup("f"), .arguments = xstrdup("{}")};
+                tool_calls_push(&turn.calls, call);
+            }
+            chat_msgs_push(&msgs, user);
+            chat_msgs_push(&msgs, turn);
+            for (int k = 0; k < 3; k++) {
+                buf text = {0};
+                buf_printf(&text, "r%s", cases[i].ids[k]);
+                chat_msg result = {.role = xstrdup("tool"), .content = buf_take(&text), .tool_call_id = xstrdup(cases[i].ids[k])};
+                chat_msgs_push(&msgs, result);
+            }
+            buf want = {0};
+            buf_printf(&want, "<|im_start|>user\n<tool_response>\n%s\n</tool_response>\n<tool_response>\n%s\n</tool_response>\n"
+                              "<tool_response>\n%s\n</tool_response><|im_end|>\n", cases[i].first, cases[i].second, cases[i].third);
+            char *prompt = render_qwen_chat_prompt_text(&msgs, NULL, NULL, DS4_THINK_HIGH);
+            TEST_ASSERT(strstr(prompt, want.ptr) != NULL);
+            free(prompt);
+            buf_free(&want);
+            chat_msgs_free(&msgs);
+        }
+    }
+    g_server_qwen_flavor = saved;
+}
+
+static void test_one_tool_call_request(void) {
+    static const struct { const char *value; bool when, want; } cases[] = {
+        {"false", false, true}, {"true", false, false}, {"null", false, false}, {" true", true, true}, {"false", true, false}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        request r = {0};
+        const char *p = cases[i].value;
+        TEST_ASSERT(parse_one_tool_call_value(&p, &r, cases[i].when) && !*p);
+        TEST_ASSERT(r.one_tool_call == cases[i].want);
+    }
+    const server_qwen_flavor saved = g_server_qwen_flavor;
+    const request any = {0}, one = {.one_tool_call = true};
+    g_server_qwen_flavor = SERVER_QWEN_FLAVOR_QWEN38;
+    TEST_ASSERT(!request_takes_more_calls(&any));
+    g_server_qwen_flavor = SERVER_QWEN_FLAVOR_QWEN4_35B;
+    TEST_ASSERT(request_takes_more_calls(&any) && !request_takes_more_calls(&one));
+    g_server_qwen_flavor = saved;
 }
 
 static void test_tool_body_escape_round_trip(void) {
@@ -27536,6 +27740,9 @@ static void ds4_server_unit_tests_run(void) {
     test_glm_thinking_off_answer_visible_prefix();
     test_trace_cache_miss_reason();
     test_qwen_decode_tracker_markers();
+    test_qwen_decode_tracker_several_calls();
+    test_one_tool_call_request();
+    test_qwen_parallel_results_follow_the_calls();
     test_parse_qwen_tool_call_message();
     test_qwen_literal_tool_end_in_argument();
     test_qwen_string_arguments_follow_schema();
