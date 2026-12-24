@@ -1574,8 +1574,46 @@ static void test_metal_few_norm_35b(void) {
     printf("PASS test_metal_few_norm_35b\n");
 }
 
-/* A verify's recurrent layer in one pass, after 0..8 rows of the verify before
- * it, against the kernels that take the same rows one step at a time. */
+/* The rows of the token trees below: row r follows row parent[r]. */
+static const uint8_t tree_parents[][8] = {
+    { 0, 0, 1, 2, 3, 4, 5, 6 },   /* a chain */
+    { 0, 0, 1, 2, 2, 1, 0, 6 },
+    { 0, 0, 0, 0, 0, 4, 5, 5 },
+    { 0, 0, 1, 2, 3, 4, 2, 0 },
+};
+
+static void tree_of(ds4_qwen4_tree *t, const uint8_t *parent, uint32_t n, uint32_t pos0) {
+    memset(t, 0, sizeof(*t));
+    t->n_rows = n;
+    for (uint32_t r = 0; r < n; r++) {
+        uint32_t up = r, d = 0;
+        while (up) { up = parent[up]; d++; }
+        t->depth[r] = (uint8_t)d;
+        for (up = r; ; up = parent[up]) { t->path[r][d] = (uint8_t)up; if (!d--) break; }
+    }
+    for (uint32_t r = 0; r < n; r++) if ((pos0 + t->depth[r] + 1u) % 4u == 0) t->block_row[t->n_blocks++] = (uint8_t)r;
+    for (uint32_t r = 0; r < n; r++) for (uint32_t b = 0; b < t->n_blocks; b++) {
+        const uint32_t e = t->block_row[b];
+        if (t->depth[e] <= t->depth[r] && t->path[r][t->depth[e]] == e) t->seen[r] |= 1u << b;
+    }
+}
+
+static double rel_err(const float *a, const float *b, uint64_t n) {
+    double num = 0.0, den = 0.0;
+    for (uint64_t j = 0; j < n; j++) { const double e = (double)a[j] - b[j]; num += e * e; den += (double)a[j] * a[j]; }
+    assert(den > 0.0);
+    return sqrt(num / den);
+}
+
+static ds4_gpu_tensor *tensor_of(const void *v, uint64_t bytes) {
+    ds4_gpu_tensor *t = ds4_gpu_tensor_alloc(bytes);
+    assert(t != NULL && ds4_gpu_tensor_write(t, 0, v, bytes));
+    return t;
+}
+
+/* The recurrent layer of a verify in one pass against the kernels it stands
+ * for: these first take the accepted rows of the verify before, then each
+ * row's path. */
 static void test_metal_gdn_spec_35b(void) {
     enum { HK = 16, HV = 32, D = 128, C = (2 * HK + HV) * D, O = HV * D };
     const uint64_t map_sz = 1ull << 20, conv = 0, ssm_a = C * 16u, dt = ssm_a + HV * 4u, norm = dt + HV * 4u;
@@ -1587,48 +1625,76 @@ static void test_metal_gdn_spec_35b(void) {
     assert(ds4_gpu_set_model_map(base, map_sz) != 0);
     enum { STATE, HIST, Z, RAW, QKV, G, BETA, PRAW, PQKV, PG, PBETA, OUT, STATE1, HIST1, N };
     const uint64_t n[N] = { HV * D * D, 3 * C, 8 * O, 8 * C, 8 * C, 8 * HV, 8 * HV, 8 * C, 8 * C, 8 * HV, 8 * HV, 8 * O, HV * D * D, 3 * C };
-    static const struct { int at; const char *name; } cmp[6] = { { OUT, "out" }, { STATE1, "state" }, { HIST1, "hist" }, { QKV, "qkv" }, { G, "g" }, { BETA, "beta" } };
     ds4_gpu_tensor *t[2][N];
-    float *v[N];
+    float *v[N], *p[2][N];
     for (int i = 0; i < N; i++) {
         assert((v[i] = malloc(n[i] * 4u)) != NULL);
         for (uint64_t j = 0; j < n[i]; j++) v[i][j] = i == PG || i == PBETA ? 0.5f + 0.25f * frand() : i == PQKV ? 0.1f * frand() : frand();
-        for (int w = 0; w < 2; w++) assert((t[w][i] = ds4_gpu_tensor_alloc(n[i] * 4u)) != NULL);
-    }
-    for (uint32_t c = 0; c < 10; c++) {
-        const uint32_t T = c < 8 ? c + 1u : c == 8 ? 8u : 3u, P = c < 8 ? (c * 3u) % 9u : c == 8 ? 8u : 1u;
         for (int w = 0; w < 2; w++) {
-            ds4_gpu_tensor **o = t[w];
-            for (int i = 0; i < N; i++) assert(ds4_gpu_tensor_write(o[i], 0, v[i], n[i] * 4u));
-            assert(ds4_gpu_begin_commands());
-            if (w) {
-                const ds4_gpu_qwen4_spec_rows rows = { o[RAW], o[QKV], o[G], o[BETA], T }, past = { o[PRAW], o[PQKV], o[PG], o[PBETA], P };
-                assert(ds4_gpu_qwen4_gdn_spec_tensor(o[OUT], o[STATE1], o[HIST1], o[STATE], o[HIST], o[Z], &rows, &past, base, map_sz,
-                                                     conv, ssm_a, dt, norm, HK, HV, 1e-6f));
-            } else {
-                if (P) assert(ds4_gpu_qwen4_gdn_advance_tensor(o[STATE1], o[STATE], o[PQKV], o[PG], o[PBETA], P, HK, HV, D) &&
-                              ds4_gpu_qwen4_hist_advance_tensor(o[HIST1], o[PRAW], o[HIST], P, C, 3u));
-                else assert(ds4_gpu_tensor_copy(o[STATE1], 0, o[STATE], 0, n[STATE] * 4u) && ds4_gpu_tensor_copy(o[HIST1], 0, o[HIST], 0, n[HIST] * 4u));
-                assert(ds4_gpu_tensor_copy(o[STATE], 0, o[STATE1], 0, n[STATE] * 4u) && ds4_gpu_tensor_copy(o[HIST], 0, o[HIST1], 0, n[HIST] * 4u) &&
-                       ds4_gpu_tensor_copy(o[QKV], 0, o[RAW], 0, (uint64_t)T * C * 4u) &&
-                       ds4_gpu_qwen4_conv_stream_tensor(o[QKV], o[HIST], base, map_sz, conv, T, C, 4u, true) &&
-                       ds4_gpu_qwen4_gdn_prep_tensor(o[QKV], o[G], o[BETA], base, map_sz, ssm_a, dt, T, HK, HV, D) &&
-                       ds4_gpu_qwen4_gdn_scan_tensor(o[OUT], o[STATE], o[QKV], o[G], o[BETA], T, HK, HV, D, NULL, 0u, NULL, 0u) &&
-                       ds4_gpu_qwen4_gdn_out_tensor(o[OUT], o[Z], base, map_sz, norm, T, HV, D, 1e-6f));
+            assert((t[w][i] = ds4_gpu_tensor_alloc(n[i] * 4u)) != NULL);
+            p[w][i] = ds4_gpu_tensor_contents(t[w][i]);
+        }
+    }
+    static const struct { uint8_t shape, rows, n_past, past[8]; } cases[] = {
+        { 0, 1, 0, { 0 } }, { 0, 2, 3, { 0, 1, 2 } }, { 0, 3, 6, { 0, 1, 2, 3, 4, 5 } }, { 0, 5, 1, { 0 } }, { 0, 7, 2, { 0, 1 } },
+        { 0, 8, 8, { 0, 1, 2, 3, 4, 5, 6, 7 } }, { 1, 8, 3, { 0, 2, 5 } }, { 2, 8, 2, { 0, 7 } }, { 3, 8, 5, { 0, 1, 2, 4, 6 } },
+        { 1, 5, 0, { 0 } }, { 2, 3, 4, { 0, 1, 6, 7 } }, { 0, 0, 3, { 0, 3, 4 } }, { 0, 0, 2, { 0, 1 } },
+    };
+    for (uint32_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const uint32_t T = cases[c].rows, P = cases[c].n_past;
+        ds4_qwen4_tree tree;
+        tree_of(&tree, tree_parents[cases[c].shape], T, 0);
+        for (int w = 0; w < 2; w++) for (int i = 0; i < N; i++) memcpy(p[w][i], v[i], n[i] * 4u);
+        ds4_gpu_tensor **o = t[1];
+        const ds4_gpu_qwen4_spec_rows rows = { o[RAW], o[QKV], o[G], o[BETA] }, past = { o[PRAW], o[PQKV], o[PG], o[PBETA] };
+        assert(ds4_gpu_begin_commands() &&
+               ds4_gpu_qwen4_gdn_spec_tensor(o[OUT], o[STATE1], o[HIST1], o[STATE], o[HIST], o[Z], &rows, &tree, &past, cases[c].past, P,
+                                             T ? base : NULL, T ? map_sz : 0, conv, ssm_a, dt, norm, HK, HV, 1e-6f) &&
+               ds4_gpu_end_commands());
+        assert(memcmp(p[1][STATE], v[STATE], n[STATE] * 4u) == 0);   /* a verify may be dropped */
+        /* the kernels it stands for, the past rows gathered */
+        o = t[0];
+        for (uint32_t k = 0; k < P; k++) {
+            const uint32_t r = cases[c].past[k];
+            memcpy(p[0][PQKV] + (uint64_t)k * C, v[PQKV] + (uint64_t)r * C, C * 4u);
+            memcpy(p[0][PG] + k * HV, v[PG] + r * HV, HV * 4u);
+            memcpy(p[0][PBETA] + k * HV, v[PBETA] + r * HV, HV * 4u);
+        }
+        if (P) assert(ds4_gpu_begin_commands() &&
+                      ds4_gpu_qwen4_gdn_scan_tensor(o[OUT], o[STATE], o[PQKV], o[PG], o[PBETA], P, HK, HV, D, NULL, 0u, NULL, 0u) &&
+                      ds4_gpu_end_commands());
+        for (uint32_t k = 0; k < 3; k++) {
+            const uint32_t from = k + P;   /* of the history's three and the past rows */
+            memcpy(p[0][HIST1] + (uint64_t)k * C, from < 3 ? v[HIST] + (uint64_t)from * C :
+                                                             v[PRAW] + (uint64_t)cases[c].past[from - 3] * C, C * 4u);
+        }
+        memcpy(p[0][STATE1], p[0][STATE], n[STATE] * 4u);
+        double worst = rel_err(p[0][STATE1], p[1][STATE1], n[STATE]);
+        assert(memcmp(p[0][HIST1], p[1][HIST1], n[HIST] * 4u) == 0);
+        for (uint32_t r = 0; r < T; r++) {
+            const uint32_t len = tree.depth[r] + 1u;
+            memcpy(p[0][STATE], p[0][STATE1], n[STATE] * 4u);
+            memcpy(p[0][HIST], p[0][HIST1], n[HIST] * 4u);
+            for (uint32_t k = 0; k < len; k++) {
+                const uint32_t a = tree.path[r][k];
+                memcpy(p[0][QKV] + (uint64_t)k * C, v[RAW] + (uint64_t)a * C, C * 4u);
+                memcpy(p[0][Z] + (uint64_t)k * O, v[Z] + (uint64_t)a * O, O * 4u);
+                memcpy(p[0][G] + k * HV, v[G] + a * HV, HV * 4u);
+                memcpy(p[0][BETA] + k * HV, v[BETA] + a * HV, HV * 4u);
             }
-            assert(ds4_gpu_end_commands());
+            assert(ds4_gpu_begin_commands() &&
+                   ds4_gpu_qwen4_conv_stream_tensor(o[QKV], o[HIST], base, map_sz, conv, len, C, 4u, true) &&
+                   ds4_gpu_qwen4_gdn_prep_tensor(o[QKV], o[G], o[BETA], base, map_sz, ssm_a, dt, len, HK, HV, D) &&
+                   ds4_gpu_qwen4_gdn_scan_tensor(o[OUT], o[STATE], o[QKV], o[G], o[BETA], len, HK, HV, D, NULL, 0u, NULL, 0u) &&
+                   ds4_gpu_qwen4_gdn_out_tensor(o[OUT], o[Z], base, map_sz, norm, len, HV, D, 1e-6f) && ds4_gpu_end_commands());
+            static const struct { int at; uint32_t row; } cmp[4] = { { OUT, O }, { QKV, C }, { G, HV }, { BETA, HV } };
+            for (int i = 0; i < 4; i++) {
+                const uint64_t w = cmp[i].row;
+                worst = fmax(worst, rel_err(p[0][cmp[i].at] + (len - 1u) * w, p[1][cmp[i].at] + r * w, w));
+            }
         }
-        printf("  recurrent layer in one pass, %u rows after %u: rel", T, P);
-        for (int i = 0; i < 6; i++) {
-            const float *a = ds4_gpu_tensor_contents(t[0][cmp[i].at]), *b = ds4_gpu_tensor_contents(t[1][cmp[i].at]);
-            double num = 0.0, den = 0.0;
-            for (uint64_t j = 0; j < n[cmp[i].at]; j++) { const double e = (double)a[j] - b[j]; num += e * e; den += (double)a[j] * a[j]; }
-            const double e = sqrt(num / den);
-            printf(" %s %.1e", cmp[i].name, e);
-            assert(den > 0.0 && e < 1e-6);
-        }
-        printf("\n");
-        assert(memcmp(ds4_gpu_tensor_contents(t[1][STATE]), v[STATE], n[STATE] * 4u) == 0);   /* a verify may be dropped */
+        printf("  recurrent layer in one pass, %u rows of shape %u after %u: rel %.1e\n", T, cases[c].shape, P, worst);
+        assert(worst < 1e-6);
     }
     for (int i = 0; i < N; i++) {
         free(v[i]);
@@ -1636,6 +1702,127 @@ static void test_metal_gdn_spec_35b(void) {
     }
     /* base stays mapped, as above */
     printf("PASS test_metal_gdn_spec_35b\n");
+}
+
+/* Every row of a tree sees what it would see at the end of its own path: the
+ * n-gram convolution, the history it leaves, the block keys and the dense and
+ * sparse attention, against their kernels on a cache that holds that path. */
+static void test_metal_tree_35b(void) {
+    enum { C = 8192, K = 4, DIL = 3, HISTORY = (K - 1) * DIL, H = 16, KV = 2, D = 256, HI = 4, DI = 128, ROT = 64, CAP = 400, TOP = 16,
+           STRIDE = TOP * 4 + 4, T = 8 };
+    const uint64_t map_sz = 1ull << 20, taps = 0, k_norm = (uint64_t)C * K * 4u;
+    assert(ds4_gpu_init() != 0);
+    float *base = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(base != MAP_FAILED);
+    for (uint64_t i = 0; i < k_norm / 4u + DI; i++) base[i] = frand();
+    assert(ds4_gpu_set_model_map(base, map_sz) != 0);
+#define NEW(name_, type_, n_, value_) \
+    type_ *name_ = malloc((uint64_t)(n_) * sizeof(type_)); assert(name_ != NULL); \
+    for (uint64_t i_ = 0; i_ < (uint64_t)(n_); i_++) name_[i_] = (type_)(value_)
+    NEW(R, float, T * C, frand()); NEW(gated, float, T * C, frand()); NEW(normed, float, T * C, frand());
+    NEW(hist, float, HISTORY * C, frand());
+    NEW(q, float, T * H * D, frand()); NEW(gate, float, T * H * D, frand()); NEW(iq, float, T * HI * DI, frand());
+    NEW(kc, __fp16, CAP * KV * D, frand()); NEW(vc, __fp16, CAP * KV * D, frand()); NEW(ik, float, CAP * DI, frand());
+    NEW(keys, __fp16, CAP / 4 * DI, 0.1f * frand()); NEW(pos3, uint32_t, CAP * 4, i_ % 4 == 3 ? 0 : i_ / 4);
+#undef NEW
+    ds4_gpu_tensor *g_q = tensor_of(q, T * H * D * 4u), *g_gate = tensor_of(gate, T * H * D * 4u), *g_iq = tensor_of(iq, T * HI * DI * 4u);
+    ds4_gpu_tensor *g_gated = tensor_of(gated, T * C * 4u), *g_normed = tensor_of(normed, T * C * 4u), *g_hist = tensor_of(hist, HISTORY * C * 4u);
+    enum { TREE, PATH };
+    ds4_gpu_tensor *g_R[2], *g_kc[2], *g_vc[2], *g_ik[2], *g_keys[2], *g_pos[2], *g_out[2], *g_next[2];
+    for (int w = 0; w < 2; w++) {
+        g_R[w] = tensor_of(R, T * C * 4u); g_kc[w] = tensor_of(kc, CAP * KV * D * 2u); g_vc[w] = tensor_of(vc, CAP * KV * D * 2u);
+        g_ik[w] = tensor_of(ik, CAP * DI * 4u); g_keys[w] = tensor_of(keys, CAP / 4 * DI * 2u); g_pos[w] = tensor_of(pos3, CAP * 16u);
+        g_out[w] = tensor_of(q, T * H * D * 4u); g_next[w] = tensor_of(hist, HISTORY * C * 4u);
+    }
+    ds4_gpu_tensor *score = ds4_gpu_tensor_alloc(T * CAP * 4u), *tiles = ds4_gpu_tensor_alloc(T * CAP * 4u), *part = ds4_gpu_tensor_alloc(
+        ds4_gpu_qwen4_attn_part_floats(T, H, D) * 4u), *blocks = ds4_gpu_tensor_alloc(T * TOP * 4u), *sel = ds4_gpu_tensor_alloc(T * STRIDE * 4u),
+        *n_sel = ds4_gpu_tensor_alloc(T * 4u), *one_q = ds4_gpu_tensor_alloc(H * D * 4u), *one_gate = ds4_gpu_tensor_alloc(H * D * 4u),
+        *one_iq = ds4_gpu_tensor_alloc(HI * DI * 4u);
+    assert(score && tiles && part && blocks && sel && n_sel && one_q && one_gate && one_iq);
+    static const uint32_t starts[] = { 0, 1, 17, 58, 200, 201, 202, 203, 330 };
+    const float scale = 1.0f / 16.0f;
+#define AT(t_, type_, i_) ((type_ *)ds4_gpu_tensor_contents(t_) + (uint64_t)(i_))
+    for (uint32_t c = 0; c < sizeof(starts) / sizeof(starts[0]); c++) for (uint32_t shape = 0; shape < 4; shape++) {
+        const uint32_t pos0 = starts[c];
+        const bool sparse = pos0 >= 4u * (TOP + 1u) - 1u;
+        ds4_qwen4_tree tree;
+        tree_of(&tree, tree_parents[shape], T, pos0);
+        /* a tree's rows lie at the slots from pos0 on, each with its own position */
+        memcpy(AT(g_pos[TREE], uint32_t, 0), pos3, CAP * 16u);
+        memcpy(AT(g_keys[TREE], __fp16, 0), keys, CAP / 4 * DI * 2u);
+        for (uint32_t r = 0; r < T; r++) for (uint32_t i = 0; i < 3; i++) AT(g_pos[TREE], uint32_t, (pos0 + r) * 4u)[i] = pos0 + tree.depth[r];
+        memcpy(AT(g_R[TREE], float, 0), R, T * C * 4u);
+        const uint32_t n_blocks = pos0 / 4u + tree.n_blocks;
+        assert(ds4_gpu_begin_commands() &&
+               ds4_gpu_qwen4_ple_conv_tree_tensor(g_R[TREE], g_gated, g_normed, g_hist, base, map_sz, taps, 0u, &tree, C, K, DIL) &&
+               (tree.n_blocks == 0 ||
+                ds4_gpu_qwen4_idx_block_key_tree_tensor(g_keys[TREE], g_ik[TREE], g_pos[TREE], base, map_sz, k_norm, &tree, pos0, 4u, DI, ROT,
+                                                        1e6f, 1e-6f, 0u)));
+        if (sparse) assert(ds4_gpu_qwen4_idx_score_tree_tensor(score, tiles, g_iq, g_keys[TREE], &tree, n_blocks, HI, DI, pos0, 4u) &&
+                           ds4_gpu_qwen4_idx_select_tensor(blocks, score, tiles, n_blocks, T, TOP) &&
+                           ds4_gpu_qwen4_idx_expand_tree_tensor(sel, n_sel, blocks, &tree, TOP, 4u, pos0, STRIDE) &&
+                           ds4_gpu_qwen4_attn_decode_tensor(g_out[TREE], g_q, g_gate, g_kc[TREE], g_vc[TREE], sel, n_sel, part, T, H, KV, D,
+                                                            pos0, 1u, STRIDE, scale, NULL, NULL, NULL, NULL, 0u));
+        else assert(ds4_gpu_qwen4_attn_decode_tree_tensor(g_out[TREE], g_q, g_gate, g_kc[TREE], g_vc[TREE], part, &tree, H, KV, D, pos0, scale,
+                                                          NULL, NULL, NULL, NULL, 0u));
+        assert(ds4_gpu_end_commands());
+        double worst = 0.0;
+        for (uint32_t r = 0; r < T; r++) {
+            const uint32_t len = tree.depth[r] + 1u, pos = pos0 + len - 1u;
+            memcpy(AT(g_kc[PATH], __fp16, 0), kc, CAP * KV * D * 2u);
+            memcpy(AT(g_vc[PATH], __fp16, 0), vc, CAP * KV * D * 2u);
+            memcpy(AT(g_ik[PATH], float, 0), ik, CAP * DI * 4u);
+            memcpy(AT(g_keys[PATH], __fp16, 0), keys, CAP / 4 * DI * 2u);
+            memcpy(AT(g_next[TREE], float, 0), hist, HISTORY * C * 4u);
+            ds4_gpu_tensor *row_gated = ds4_gpu_tensor_alloc(len * C * 4u), *row_normed = ds4_gpu_tensor_alloc(len * C * 4u);
+            assert(row_gated && row_normed);
+            for (uint32_t k = 0; k < len; k++) {
+                const uint32_t a = tree.path[r][k];
+                memcpy(AT(g_kc[PATH], __fp16, (pos0 + k) * KV * D), kc + (uint64_t)(pos0 + a) * KV * D, KV * D * 2u);
+                memcpy(AT(g_vc[PATH], __fp16, (pos0 + k) * KV * D), vc + (uint64_t)(pos0 + a) * KV * D, KV * D * 2u);
+                memcpy(AT(g_ik[PATH], float, (pos0 + k) * DI), ik + (uint64_t)(pos0 + a) * DI, DI * 4u);
+                memcpy(AT(row_gated, float, k * C), gated + (uint64_t)a * C, C * 4u);
+                memcpy(AT(row_normed, float, k * C), normed + (uint64_t)a * C, C * 4u);
+                memcpy(AT(g_R[PATH], float, k * C), R + (uint64_t)a * C, C * 4u);
+            }
+            memcpy(AT(one_q, float, 0), q + r * H * D, H * D * 4u);
+            memcpy(AT(one_gate, float, 0), gate + r * H * D, H * D * 4u);
+            memcpy(AT(one_iq, float, 0), iq + r * HI * DI, HI * DI * 4u);
+            const uint32_t first = pos0 / 4u, after = (pos + 1u) / 4u;
+            assert(ds4_gpu_begin_commands() &&
+                   ds4_gpu_qwen4_hist_advance_tensor(g_next[PATH], g_normed, g_hist, tree.path[r], len, C, HISTORY) &&
+                   ds4_gpu_qwen4_ple_conv_tensor(g_R[PATH], row_gated, row_normed, g_next[TREE], base, map_sz, taps, 0u, len, C, K, DIL,
+                                                 NULL, 0u, NULL, 0u) &&
+                   (after == first || ds4_gpu_qwen4_idx_block_key_tensor(g_keys[PATH], g_ik[PATH], g_pos[PATH], base, map_sz, k_norm, first,
+                                                                         after - first, 4u, DI, ROT, 1e6f, 1e-6f, 0u)));
+            if (sparse) assert(ds4_gpu_qwen4_idx_score_tensor(score, tiles, one_iq, g_keys[PATH], 1u, after, HI, DI, pos, 4u) &&
+                               ds4_gpu_qwen4_idx_select_tensor(blocks, score, tiles, after, 1u, TOP) &&
+                               ds4_gpu_qwen4_idx_expand_tensor(sel, n_sel, blocks, 1u, TOP, 4u, pos, STRIDE));
+            assert(ds4_gpu_qwen4_attn_decode_tensor(g_out[PATH], one_q, one_gate, g_kc[PATH], g_vc[PATH], sel, n_sel, part, 1u, H, KV, D, pos,
+                                                    sparse, STRIDE, scale, NULL, NULL, NULL, NULL, 0u) && ds4_gpu_end_commands());
+            worst = fmax(worst, rel_err(AT(g_out[PATH], float, 0), AT(g_out[TREE], float, r * H * D), H * D));
+            worst = fmax(worst, rel_err(AT(g_R[PATH], float, (len - 1u) * C), AT(g_R[TREE], float, r * C), C));
+            assert(memcmp(AT(g_next[PATH], float, 0), AT(g_next[TREE], float, 0), HISTORY * C * 4u) == 0);
+            for (uint32_t b = 0, on = first; b < tree.n_blocks; b++) {
+                if (!(tree.seen[r] >> b & 1u)) continue;
+                assert(memcmp(AT(g_keys[PATH], __fp16, on++ * DI), AT(g_keys[TREE], __fp16, (first + b) * DI), DI * 2u) == 0);
+            }
+            ds4_gpu_tensor_free(row_gated);
+            ds4_gpu_tensor_free(row_normed);
+        }
+        printf("  tree of shape %u at %u: convolution and %s attention rel %.1e\n", shape, pos0, sparse ? "sparse" : "dense", worst);
+        assert(worst < 1e-5);
+    }
+#undef AT
+    ds4_gpu_tensor *all[] = { g_q, g_gate, g_iq, g_gated, g_normed, g_hist, score, tiles, part, blocks, sel, n_sel, one_q, one_gate, one_iq };
+    for (uint32_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) ds4_gpu_tensor_free(all[i]);
+    for (int w = 0; w < 2; w++) {
+        ds4_gpu_tensor *both[] = { g_R[w], g_kc[w], g_vc[w], g_ik[w], g_keys[w], g_pos[w], g_out[w], g_next[w] };
+        for (uint32_t i = 0; i < sizeof(both) / sizeof(both[0]); i++) ds4_gpu_tensor_free(both[i]);
+    }
+    free(R); free(gated); free(normed); free(hist); free(q); free(gate); free(iq); free(kc); free(vc); free(ik); free(keys); free(pos3);
+    /* base stays mapped, as above */
+    printf("PASS test_metal_tree_35b\n");
 }
 
 int main(void) {
@@ -1647,6 +1834,7 @@ int main(void) {
     test_metal_few_dense_35b();
     test_metal_few_norm_35b();
     test_metal_gdn_spec_35b();
+    test_metal_tree_35b();
     test_metal_moe_tiles_35b();
     test_end_to_end_fused_split2();
     test_qwen4_35b_metadata_and_chat();

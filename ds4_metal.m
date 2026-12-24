@@ -52061,17 +52061,23 @@ enum {
     QWEN4_K_GDN_OUT,
     QWEN4_K_PLE_GATE,
     QWEN4_K_PLE_CONV,
+    QWEN4_K_PLE_CONV_TREE,
     QWEN4_K_ROUTER,
     QWEN4_K_ATTN_PREP,
     QWEN4_K_IDX_BLOCK_KEY,
+    QWEN4_K_IDX_BLOCK_KEY_TREE,
     QWEN4_K_IDX_SCORE,
     QWEN4_K_IDX_SCORE_VEC,
     QWEN4_K_IDX_SELECT,
     QWEN4_K_IDX_SELECT_PRE,
     QWEN4_K_IDX_SCORE_MM,
     QWEN4_K_IDX_EXPAND,
+    QWEN4_K_IDX_EXPAND_TREE,
     QWEN4_K_KV_GATHER,
     QWEN4_K_ATTN_DECODE_NPT8,
+    QWEN4_K_ATTN_DECODE_TREE_NPT1,
+    QWEN4_K_ATTN_DECODE_TREE_NPT4,
+    QWEN4_K_ATTN_DECODE_TREE_NPT8,
     QWEN4_K_ATTN_DECODE_NPT4,
     QWEN4_K_ATTN_DECODE_NPT1,
     QWEN4_K_ATTN_MERGE_NPT8,
@@ -52277,17 +52283,23 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_gdn_out",
     "kernel_qwen4_ple_gate",
     "kernel_qwen4_ple_conv",
+    "kernel_qwen4_ple_conv_tree",
     "kernel_qwen4_router_topk",
     "kernel_qwen4_attn_prep",
     "kernel_qwen4_idx_block_key",
+    "kernel_qwen4_idx_block_key_tree",
     "kernel_qwen4_idx_score",
     "kernel_qwen4_idx_score_vec",
     "kernel_qwen4_idx_select",
     "kernel_qwen4_idx_select_pre",
     "kernel_qwen4_idx_score_mm",
     "kernel_qwen4_idx_expand",
+    "kernel_qwen4_idx_expand_tree",
     "kernel_qwen4_kv_gather",
     "kernel_qwen4_attn_decode_npt8",
+    "kernel_qwen4_attn_decode_tree_npt1",
+    "kernel_qwen4_attn_decode_tree_npt4",
+    "kernel_qwen4_attn_decode_tree_npt8",
     "kernel_qwen4_attn_decode_npt4",
     "kernel_qwen4_attn_decode_npt1",
     "kernel_qwen4_attn_merge_npt8",
@@ -53298,8 +53310,6 @@ int ds4_gpu_qwen4_ple_gate_tensor(
 }
 
 /* The next PLE convolutions leave their history alone; the snapshot takes the new one. */
-static uint32_t g_qwen4_ple_keep_history;
-void ds4_gpu_qwen4_set_ple_keep_history(bool on) { g_qwen4_ple_keep_history = on; }
 
 int ds4_gpu_qwen4_ple_conv_tensor(
         ds4_gpu_tensor *R, const ds4_gpu_tensor *gated, const ds4_gpu_tensor *normed,
@@ -53308,9 +53318,9 @@ int ds4_gpu_qwen4_ple_conv_tensor(
         ds4_gpu_tensor *snap_history, uint32_t snap_tok,
         ds4_gpu_tensor *snap2_history, uint32_t snap2_tok) {
     const uint32_t wsize = weight_type == 1u ? 2u : weight_type == 0u ? 4u : 0u;
-    struct { uint32_t n_tokens, n_channels, conv_kernel, dilation, weight_f16, snap_tok, snap2_tok, keep_history; } args =
+    struct { uint32_t n_tokens, n_channels, conv_kernel, dilation, weight_f16, snap_tok, snap2_tok, pad0; } args =
         { n_tokens, n_channels, conv_kernel, dilation, weight_type == 1u ? 1u : 0u,
-          snap_history ? snap_tok : UINT32_MAX, snap2_history ? snap2_tok : UINT32_MAX, g_qwen4_ple_keep_history };
+          snap_history ? snap_tok : UINT32_MAX, snap2_history ? snap2_tok : UINT32_MAX, 0 };
     if (wsize == 0) return 0;
     const uint64_t rows = (uint64_t)n_tokens * n_channels * sizeof(float);
     const uint32_t hist = (conv_kernel - 1u) * dilation;
@@ -53342,6 +53352,24 @@ int ds4_gpu_qwen4_ple_conv_tensor(
     }
     return qwen4_dispatch(QWEN4_K_PLE_CONV, &args, sizeof(args), b, 7,
                           MTLSizeMake((n_channels + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1), 0);
+}
+
+int ds4_gpu_qwen4_ple_conv_tree_tensor(ds4_gpu_tensor *R, const ds4_gpu_tensor *gated, const ds4_gpu_tensor *normed,
+                                       const ds4_gpu_tensor *history, const void *model_map, uint64_t model_size,
+                                       uint64_t weight_offset, uint32_t weight_type, const ds4_qwen4_tree *tree,
+                                       uint32_t n_channels, uint32_t conv_kernel, uint32_t dilation) {
+    const struct { uint32_t n_channels, conv_kernel, dilation, weight_f16; ds4_qwen4_tree tree; } args =
+        { n_channels, conv_kernel, dilation, weight_type == 1u, *tree };
+    const uint64_t row = (uint64_t)n_channels * sizeof(float), T = tree->n_rows;
+    qwen4_bind b[5];
+    if (T == 0 || weight_type > 1u || conv_kernel < 2 || dilation == 0 || (n_channels % 256u) != 0 ||
+        !qwen4_bind_tensor(&b[0], R, T * row, "ple residual") || !qwen4_bind_tensor(&b[1], gated, T * row, "ple gated") ||
+        !qwen4_bind_tensor(&b[2], normed, T * row, "ple normed") ||
+        !qwen4_bind_tensor(&b[3], history, (uint64_t)(conv_kernel - 1u) * dilation * row, "ple history") ||
+        !qwen4_bind_weight(&b[4], model_map, model_size, weight_offset, (uint64_t)n_channels * conv_kernel * (weight_type ? 2u : 4u),
+                           "ple conv weight")) return 0;
+    return qwen4_dispatch(QWEN4_K_PLE_CONV_TREE, &args, sizeof(args), b, 5, MTLSizeMake(n_channels / 256u, T, 1),
+                          MTLSizeMake(256, 1, 1), 0);
 }
 
 int ds4_gpu_qwen4_router_topk_tensor(
@@ -53557,12 +53585,38 @@ int ds4_gpu_qwen4_idx_block_key_tensor(
                           MTLSizeMake(n_blocks, 1, 1), MTLSizeMake(32, 1, 1), 0);
 }
 
-int ds4_gpu_qwen4_idx_score_tensor(
+/* The keys of the blocks that end at a tree's rows, from the first block that
+ * pos0 leaves open on (kernel_qwen4_idx_block_key_tree). */
+int ds4_gpu_qwen4_idx_block_key_tree_tensor(ds4_gpu_tensor *block_key, const ds4_gpu_tensor *ik_cache, const ds4_gpu_tensor *pos3,
+                                            const void *model_map, uint64_t model_size, uint64_t g_ik_offset,
+                                            const ds4_qwen4_tree *tree, uint32_t pos0, uint32_t ratio, uint32_t idx_dim,
+                                            uint32_t n_rot, float rope_base, float eps, uint32_t ik_ring) {
+    struct { uint32_t block0, n_blocks, ratio, idx_dim, n_rot; float rope_base, eps; uint32_t ik_ring;
+             float rope_mscale; float rope_freq[32]; uint32_t pos0, pad; ds4_qwen4_tree tree; } args =
+        { pos0 / ratio, tree->n_blocks, ratio, idx_dim, n_rot, rope_base, eps, ik_ring, 1.0f, { 0 }, pos0, 0, *tree };
+    qwen4_rope_fill(args.rope_freq, &args.rope_mscale, n_rot, rope_base);
+    const uint64_t slots = (uint64_t)pos0 + tree->n_rows;
+    qwen4_bind b[4];
+    if (tree->n_blocks == 0 || (ik_ring && tree->n_rows + 2u * ratio > ik_ring) || idx_dim < 32 || idx_dim > 128 ||
+        (idx_dim % 32) != 0 || n_rot > idx_dim ||
+        !qwen4_bind_tensor(&b[0], ik_cache, (ik_ring ? ik_ring : slots) * idx_dim * sizeof(float), "indexer k cache") ||
+        !qwen4_bind_weight(&b[1], model_map, model_size, g_ik_offset, (uint64_t)idx_dim * sizeof(float), "indexer k_norm") ||
+        !qwen4_bind_tensor(&b[2], pos3, slots * 16u, "rope positions") ||
+        !qwen4_bind_tensor(&b[3], block_key, ((uint64_t)args.block0 + tree->n_blocks) * idx_dim * 2u, "block keys")) return 0;
+    return qwen4_dispatch(QWEN4_K_IDX_BLOCK_KEY_TREE, &args, sizeof(args), b, 4, MTLSizeMake(tree->n_blocks, 1, 1),
+                          MTLSizeMake(32, 1, 1), 0);
+}
+
+typedef struct {
+    uint32_t n_tokens, n_blocks, n_idx_head, idx_dim, pos0, ratio, tree, pad1, seen[DS4_QWEN4_TREE_ROWS];
+} qwen4_idx_score_args;
+
+static int qwen4_idx_score(
         ds4_gpu_tensor *score, ds4_gpu_tensor *tile_max, const ds4_gpu_tensor *iq, const ds4_gpu_tensor *block_key,
         uint32_t n_tokens, uint32_t n_blocks, uint32_t n_idx_head, uint32_t idx_dim,
-        uint32_t pos0, uint32_t ratio) {
-    struct { uint32_t n_tokens, n_blocks, n_idx_head, idx_dim, pos0, ratio, pad0, pad1; } args =
-        { n_tokens, n_blocks, n_idx_head, idx_dim, pos0, ratio, 0, 0 };
+        uint32_t pos0, uint32_t ratio, const ds4_qwen4_tree *tree) {
+    qwen4_idx_score_args args = { n_tokens, n_blocks, n_idx_head, idx_dim, pos0, ratio, tree != NULL, 0, { 0 } };
+    if (tree) memcpy(args.seen, tree->seen, sizeof(args.seen));
     qwen4_bind b[4];
     if (n_tokens == 0 || n_blocks == 0 || ratio == 0 ||
         !qwen4_bind_tensor(&b[0], iq, (uint64_t)n_tokens * n_idx_head * idx_dim * sizeof(float), "indexer q") ||
@@ -53570,7 +53624,7 @@ int ds4_gpu_qwen4_idx_score_tensor(
         !qwen4_bind_tensor(&b[2], score, (uint64_t)n_tokens * n_blocks * sizeof(float), "indexer scores")) {
         return 0;
     }
-    if (n_tokens > 2u && !(tile_max && n_tokens <= 8u) && n_idx_head == 4u && idx_dim == 128u) {
+    if (!tree && n_tokens > 2u && !(tile_max && n_tokens <= 8u) && n_idx_head == 4u && idx_dim == 128u) {
         return qwen4_dispatch(QWEN4_K_IDX_SCORE_MM, &args, sizeof(args), b, 3,
                               MTLSizeMake((n_blocks + 63) / 64, (n_tokens + 15) / 16, 1), MTLSizeMake(128, 1, 1), 0);
     }
@@ -53588,6 +53642,21 @@ int ds4_gpu_qwen4_idx_score_tensor(
     }
     return qwen4_dispatch(QWEN4_K_IDX_SCORE, &args, sizeof(args), b, 3,
                           MTLSizeMake((n_blocks + 127) / 128, n_tokens, 1), MTLSizeMake(128, 1, 1), 0);
+}
+
+int ds4_gpu_qwen4_idx_score_tensor(
+        ds4_gpu_tensor *score, ds4_gpu_tensor *tile_max, const ds4_gpu_tensor *iq, const ds4_gpu_tensor *block_key,
+        uint32_t n_tokens, uint32_t n_blocks, uint32_t n_idx_head, uint32_t idx_dim,
+        uint32_t pos0, uint32_t ratio) {
+    return qwen4_idx_score(score, tile_max, iq, block_key, n_tokens, n_blocks, n_idx_head, idx_dim, pos0, ratio, NULL);
+}
+
+/* The rows of a tree; n_blocks counts its own blocks too. */
+int ds4_gpu_qwen4_idx_score_tree_tensor(
+        ds4_gpu_tensor *score, ds4_gpu_tensor *tile_max, const ds4_gpu_tensor *iq, const ds4_gpu_tensor *block_key,
+        const ds4_qwen4_tree *tree, uint32_t n_blocks, uint32_t n_idx_head, uint32_t idx_dim,
+        uint32_t pos0, uint32_t ratio) {
+    return qwen4_idx_score(score, tile_max, iq, block_key, tree->n_rows, n_blocks, n_idx_head, idx_dim, pos0, ratio, tree);
 }
 
 int ds4_gpu_qwen4_idx_select_tensor(
@@ -53635,6 +53704,21 @@ int ds4_gpu_qwen4_idx_expand_tensor(
     }
     return qwen4_dispatch(QWEN4_K_IDX_EXPAND, &args, sizeof(args), b, 3,
                           MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1), 0);
+}
+
+/* The rows' token lists as cache slots (kernel_qwen4_idx_expand_tree). */
+int ds4_gpu_qwen4_idx_expand_tree_tensor(ds4_gpu_tensor *sel_tokens, ds4_gpu_tensor *n_sel, const ds4_gpu_tensor *sel_blocks,
+                                         const ds4_qwen4_tree *tree, uint32_t n_sel_blocks, uint32_t ratio, uint32_t pos0,
+                                         uint32_t sel_stride) {
+    const struct { uint32_t n_sel_blocks, ratio, pos0, sel_stride; ds4_qwen4_tree tree; } args =
+        { n_sel_blocks, ratio, pos0, sel_stride, *tree };
+    const uint64_t T = tree->n_rows;
+    qwen4_bind b[3];
+    if (T == 0 || ratio == 0 || sel_stride < n_sel_blocks * ratio + ratio - 1u ||
+        !qwen4_bind_tensor(&b[0], sel_blocks, T * n_sel_blocks * sizeof(int32_t), "selected blocks") ||
+        !qwen4_bind_tensor(&b[1], sel_tokens, T * sel_stride * sizeof(int32_t), "selected tokens") ||
+        !qwen4_bind_tensor(&b[2], n_sel, T * sizeof(uint32_t), "selected counts")) return 0;
+    return qwen4_dispatch(QWEN4_K_IDX_EXPAND_TREE, &args, sizeof(args), b, 3, MTLSizeMake(T, 1, 1), MTLSizeMake(256, 1, 1), 0);
 }
 
 /* keys per split of the partial-softmax decode path (DS4_QWEN4_ATTN_SPLIT_KEYS overrides) */
@@ -53699,14 +53783,14 @@ int ds4_gpu_qwen4_kv_gather_tensor(
                           MTLSizeMake(sel_stride, n_head_kv, n_tokens), MTLSizeMake(threads, 1, 1), 0);
 }
 
-int ds4_gpu_qwen4_attn_decode_tensor(
+static int qwen4_attn_decode(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *gate,
         const ds4_gpu_tensor *k_cache, const ds4_gpu_tensor *v_cache,
         const ds4_gpu_tensor *sel_tokens, const ds4_gpu_tensor *n_sel, ds4_gpu_tensor *part,
         uint32_t n_tokens, uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
         uint32_t pos0, uint32_t use_sel, uint32_t sel_stride, float scale,
         const ds4_gpu_tensor *k_cache_fp8, const ds4_gpu_tensor *v_cache_fp8,
-        const ds4_gpu_tensor *k_scale, const ds4_gpu_tensor *v_scale, uint32_t fp8) {
+        const ds4_gpu_tensor *k_scale, const ds4_gpu_tensor *v_scale, uint32_t fp8, const ds4_qwen4_tree *tree) {
     const uint32_t n_keys = use_sel ? sel_stride : pos0 + n_tokens;
     uint32_t n_splits = 1;
     if (part) {
@@ -53762,7 +53846,7 @@ int ds4_gpu_qwen4_attn_decode_tensor(
     /* Keep short prefill tails on the decode arithmetic. Rounding queries
      * to half for just a few rows can flip nearly tied expert selections
      * relative to one-token continuation; large prefills retain matrix tiles. */
-    if (n_splits == 1 && n_tokens > 8u && head_dim == 256u && n_head / n_head_kv <= 16u &&
+    if (!tree && n_splits == 1 && n_tokens > 8u && head_dim == 256u && n_head / n_head_kv <= 16u &&
         getenv("DS4_QWEN4_NO_ATTN_MM") == NULL) {
         if (!qwen4_bind_tensor(&b[7], kf, fp8_bytes, "k cache fp8") ||
             !qwen4_bind_tensor(&b[8], vf, fp8_bytes, "v cache fp8") ||
@@ -53783,7 +53867,14 @@ int ds4_gpu_qwen4_attn_decode_tensor(
         !qwen4_bind_tensor(&b[11], vsc, scale_bytes, "v scale")) {
         return 0;
     }
-    if (!qwen4_dispatch(kd, &args, sizeof(args), b, 12,
+    if (tree) {
+        struct { __typeof__(args) one; ds4_qwen4_tree tree; } targs = { args, *tree };
+        const qwen4_bind tb[10] = { b[0], b[1], b[2], b[3], b[6], b[7], b[8], b[9], b[10], b[11] };
+        const int kt = head_dim == 256u ? QWEN4_K_ATTN_DECODE_TREE_NPT8 :
+                       head_dim == 128u ? QWEN4_K_ATTN_DECODE_TREE_NPT4 : QWEN4_K_ATTN_DECODE_TREE_NPT1;
+        if (!qwen4_dispatch(kt, &targs, sizeof(targs), tb, 10,
+                            MTLSizeMake(n_splits, n_head_kv, n_tokens), MTLSizeMake(32 * QWEN4_ATTN_NSG, 1, 1), 0)) return 0;
+    } else if (!qwen4_dispatch(kd, &args, sizeof(args), b, 12,
                         MTLSizeMake(n_splits, n_head_kv, n_tokens), MTLSizeMake(32 * QWEN4_ATTN_NSG, 1, 1), 0)) {
         return 0;
     }
@@ -53799,6 +53890,29 @@ int ds4_gpu_qwen4_attn_decode_tensor(
     }
     return qwen4_dispatch(km, &args, sizeof(args), mb, 3,
                           MTLSizeMake(n_head, n_tokens, 1), MTLSizeMake(32, 1, 1), 0);
+}
+
+int ds4_gpu_qwen4_attn_decode_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *gate,
+        const ds4_gpu_tensor *k_cache, const ds4_gpu_tensor *v_cache,
+        const ds4_gpu_tensor *sel_tokens, const ds4_gpu_tensor *n_sel, ds4_gpu_tensor *part,
+        uint32_t n_tokens, uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim,
+        uint32_t pos0, uint32_t use_sel, uint32_t sel_stride, float scale,
+        const ds4_gpu_tensor *k_cache_fp8, const ds4_gpu_tensor *v_cache_fp8,
+        const ds4_gpu_tensor *k_scale, const ds4_gpu_tensor *v_scale, uint32_t fp8) {
+    return qwen4_attn_decode(out, q, gate, k_cache, v_cache, sel_tokens, n_sel, part, n_tokens, n_head, n_head_kv, head_dim,
+                             pos0, use_sel, sel_stride, scale, k_cache_fp8, v_cache_fp8, k_scale, v_scale, fp8, NULL);
+}
+
+/* Dense attention of a tree's rows. */
+int ds4_gpu_qwen4_attn_decode_tree_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *gate,
+        const ds4_gpu_tensor *k_cache, const ds4_gpu_tensor *v_cache, ds4_gpu_tensor *part,
+        const ds4_qwen4_tree *tree, uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim, uint32_t pos0, float scale,
+        const ds4_gpu_tensor *k_cache_fp8, const ds4_gpu_tensor *v_cache_fp8,
+        const ds4_gpu_tensor *k_scale, const ds4_gpu_tensor *v_scale, uint32_t fp8) {
+    return qwen4_attn_decode(out, q, gate, k_cache, v_cache, NULL, NULL, part, tree->n_rows, n_head, n_head_kv, head_dim,
+                             pos0, 0, 0, scale, k_cache_fp8, v_cache_fp8, k_scale, v_scale, fp8, tree);
 }
 
 /* L12: the shared-KV decode.  rows==1 is a lone decode (used for plain T=1
@@ -54576,8 +54690,7 @@ int ds4_gpu_qwen4_idx_score_rows_tensor(
         ds4_gpu_tensor *score, ds4_gpu_tensor *tile_max, const ds4_gpu_tensor *iq,
         const ds4_gpu_tensor *table, uint64_t entry0, const ds4_gpu_qwen4_attn_row *rows, uint32_t n_rows,
         uint32_t n_block_stride, uint32_t n_idx_head, uint32_t idx_dim, uint32_t ratio) {
-    struct { uint32_t n_tokens, n_blocks, n_idx_head, idx_dim, pos0, ratio, pad0, pad1; } args =
-        { n_rows, n_block_stride, n_idx_head, idx_dim, 0u, ratio, 0, 0 };
+    const qwen4_idx_score_args args = { n_rows, n_block_stride, n_idx_head, idx_dim, 0u, ratio, 0, 0, { 0 } };
     const uint32_t n_tiles = (n_block_stride + 7u) / 8u;
     qwen4_bind b[4], res[QWEN4_ATTN_ROWS_MAX * 9u];
     if (n_rows == 0 || n_rows > QWEN4_ATTN_ROWS_MAX || n_block_stride == 0 || ratio == 0 ||
@@ -58249,61 +58362,49 @@ typedef struct {
 /* Moves a recurrent layer's state (ds4_gpu_qwen4_gdn_advance) or history of raw
  * rows over the first n_tokens rows of a speculative verify. */
 int ds4_gpu_qwen4_hist_advance_tensor(ds4_gpu_tensor *next, const ds4_gpu_tensor *x, const ds4_gpu_tensor *history,
-                                      uint32_t n_tokens, uint32_t n_channels, uint32_t n_hist) {
-    struct { uint32_t n_tokens, n_channels, n_hist, pad; } args = { n_tokens, n_channels, n_hist, 0 };
+                                      const uint8_t *rows, uint32_t n_rows, uint32_t n_channels, uint32_t n_hist) {
+    struct { uint32_t n_tokens, n_channels, n_hist, pad; uint8_t row[DS4_QWEN4_TREE_ROWS]; } args = { n_rows, n_channels, n_hist, 0, { 0 } };
     const uint64_t row = (uint64_t)n_channels * sizeof(float);
     qwen4_bind b[3];
-    if (n_tokens == 0 || (n_channels % 256u) != 0 || !qwen4_bind_tensor(&b[0], x, n_tokens * row, "history rows") ||
+    if (n_rows == 0 || n_rows > DS4_QWEN4_TREE_ROWS || (n_channels % 256u) != 0) return 0;
+    memcpy(args.row, rows, n_rows);
+    if (!qwen4_bind_tensor(&b[0], x, (rows[n_rows - 1u] + 1u) * row, "history rows") ||
         !qwen4_bind_tensor(&b[1], history, n_hist * row, "history") ||
         !qwen4_bind_tensor(&b[2], next, n_hist * row, "next history")) return 0;
     return qwen4_dispatch(QWEN4_K_HIST_ADVANCE, &args, sizeof(args), b, 3, MTLSizeMake(n_channels / 256u, 1, 1),
                           MTLSizeMake(64, n_hist, 1), 0);
 }
 
-int ds4_gpu_qwen4_gdn_advance_tensor(ds4_gpu_tensor *next, ds4_gpu_tensor *state, const ds4_gpu_tensor *qkv,
-                                     const ds4_gpu_tensor *ga, const ds4_gpu_tensor *gb, uint32_t n_tokens,
-                                     uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim) {
-    struct { uint32_t n_tokens, n_k_head, n_v_head, head_dim, snap_tok, snap2_tok, keep_state, no_out; } args =
-        { n_tokens, n_k_head, n_v_head, head_dim, n_tokens - 1u, UINT32_MAX, 1u, 1u };
-    const uint64_t conv_dim = (uint64_t)(2u * n_k_head + n_v_head) * head_dim, heads = (uint64_t)n_tokens * n_v_head * sizeof(float);
-    const uint64_t state_bytes = (uint64_t)n_v_head * head_dim * head_dim * sizeof(float);
-    qwen4_bind b[7];
-    if (n_tokens == 0 || head_dim != 128u || n_k_head == 0 ||
-        !qwen4_bind_tensor(&b[0], qkv, n_tokens * conv_dim * sizeof(float), "gdn advance qkv") ||
-        !qwen4_bind_tensor(&b[1], ga, heads, "gdn advance g") || !qwen4_bind_tensor(&b[2], gb, heads, "gdn advance beta") ||
-        !qwen4_bind_tensor(&b[3], state, state_bytes, "gdn state") ||
-        !qwen4_bind_tensor(&b[5], next, state_bytes, "gdn next state")) return 0;
-    b[4] = b[6] = b[5];
-    return qwen4_dispatch(QWEN4_K_GDN_SCAN_R4, &args, sizeof(args), b, 7, MTLSizeMake(head_dim / 4u, n_v_head, 1),
-                          MTLSizeMake(32, 1, 1), 0);
-}
-
 /* kernel_qwen4_gdn_spec: a verify's recurrent layer from its raw projections to
- * the gated output, the state first moved over the past verify's n_past
- * accepted rows. */
+ * the gated output, the state first moved over n_past accepted rows of the
+ * past verify.  An empty tree does only that and needs no weights. */
 int ds4_gpu_qwen4_gdn_spec_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *next_state, ds4_gpu_tensor *next_hist,
                                   const ds4_gpu_tensor *state, const ds4_gpu_tensor *hist, const ds4_gpu_tensor *z,
-                                  const ds4_gpu_qwen4_spec_rows *rows, const ds4_gpu_qwen4_spec_rows *past,
+                                  const ds4_gpu_qwen4_spec_rows *rows, const ds4_qwen4_tree *tree,
+                                  const ds4_gpu_qwen4_spec_rows *past, const uint8_t *past_rows, uint32_t n_past,
                                   const void *model_map, uint64_t model_size, uint64_t conv_offset, uint64_t ssm_a_offset,
                                   uint64_t dt_bias_offset, uint64_t norm_offset, uint32_t n_k_head, uint32_t n_v_head, float eps) {
-    enum { D = 128 };
-    const struct { uint32_t n_tokens, n_past, n_k_head, n_v_head; float eps; } args = { rows->n, past->n, n_k_head, n_v_head, eps };
+    enum { D = 128, ROWS = 8 };
+    struct { uint32_t n_past, n_k_head, n_v_head; float eps; uint8_t past_row[DS4_QWEN4_TREE_ROWS]; ds4_qwen4_tree tree; } args =
+        { n_past, n_k_head, n_v_head, eps, { 0 }, *tree };
     const uint64_t row = (uint64_t)(2u * n_k_head + n_v_head) * D * sizeof(float), head = (uint64_t)n_v_head * sizeof(float);
-    const uint64_t T = rows->n, P = past->n ? past->n : 1u;
+    const uint64_t T = tree->n_rows ? tree->n_rows : 1u, P = n_past && n_past <= ROWS ? past_rows[n_past - 1u] + 1u : 1u;
     qwen4_bind b[18];
-    if (T == 0 || T > 8u || P > 8u || n_k_head == 0 || n_v_head < n_k_head ||
+    if (T > ROWS || n_past > ROWS || n_k_head == 0 || n_v_head < n_k_head ||
         !qwen4_bind_tensor(&b[0], rows->raw, T * row, "gdn raw") || !qwen4_bind_tensor(&b[1], hist, 3u * row, "conv history") ||
-        !qwen4_bind_weight(&b[2], model_map, model_size, conv_offset, 4u * row, "conv weight") ||
-        !qwen4_bind_weight(&b[3], model_map, model_size, ssm_a_offset, head, "ssm_a") ||
-        !qwen4_bind_weight(&b[4], model_map, model_size, dt_bias_offset, head, "dt_bias") ||
         !qwen4_bind_tensor(&b[5], state, head * D * D, "gdn state") || !qwen4_bind_tensor(&b[6], z, T * head * D, "gdn gate") ||
-        !qwen4_bind_weight(&b[7], model_map, model_size, norm_offset, D * sizeof(float), "ssm_norm") ||
         !qwen4_bind_tensor(&b[8], rows->g, T * head, "gdn alpha") || !qwen4_bind_tensor(&b[9], rows->beta, T * head, "gdn beta") ||
         !qwen4_bind_tensor(&b[10], rows->qkv, T * row, "gdn qkv") || !qwen4_bind_tensor(&b[11], next_hist, 3u * row, "conv next history") ||
         !qwen4_bind_tensor(&b[12], next_state, head * D * D, "gdn next state") ||
         !qwen4_bind_tensor(&b[13], out, T * head * D, "gdn out") ||
         !qwen4_bind_tensor(&b[14], past->raw, P * row, "gdn past raw") || !qwen4_bind_tensor(&b[15], past->qkv, P * row, "gdn past qkv") ||
         !qwen4_bind_tensor(&b[16], past->g, P * head, "gdn past g") || !qwen4_bind_tensor(&b[17], past->beta, P * head, "gdn past beta")) return 0;
+    b[2] = b[3] = b[4] = b[7] = b[1];
+    if (tree->n_rows && (!qwen4_bind_weight(&b[2], model_map, model_size, conv_offset, 4u * row, "conv weight") ||
+                         !qwen4_bind_weight(&b[3], model_map, model_size, ssm_a_offset, head, "ssm_a") ||
+                         !qwen4_bind_weight(&b[4], model_map, model_size, dt_bias_offset, head, "dt_bias") ||
+                         !qwen4_bind_weight(&b[7], model_map, model_size, norm_offset, D * sizeof(float), "ssm_norm"))) return 0;
+    if (n_past) memcpy(args.past_row, past_rows, n_past);
     return qwen4_dispatch(QWEN4_K_GDN_SPEC, &args, sizeof(args), b, 18, MTLSizeMake(n_v_head, 1, 1), MTLSizeMake(256, 1, 1),
                           ((8u + 16u + 16u + 8u) * D + 32u) * sizeof(float));
 }

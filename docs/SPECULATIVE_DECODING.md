@@ -90,9 +90,10 @@ python3 gguf-tools/qwen4_dflash2_gguf.py --help
 
 Any other `--mtp-model` file is refused for this model. The drafter replaces
 the built-in MTP layer, which still drafts where the drafter has no context.
-Each cycle verifies as many drafted tokens as are expected to pay for their
-row. A partly accepted draft is committed from saved layer inputs, without a
-second forward.
+Each cycle verifies a tree of up to eight rows: the likeliest continuations,
+siblings included, as many as are expected to pay for their row. The accepted
+path is committed from saved layer inputs, without a second forward.
+`DS4_QWEN4_DRAFT_TREE=0` keeps the draft a single chain.
 
 `DS4_QWEN4_DFLASH_VOCAB=FILE` (one token id per line) limits the drafter's
 output to a subset of the vocabulary, which makes a draft cheaper; the target

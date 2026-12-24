@@ -399,20 +399,49 @@ int ds4_gpu_qwen4_few_hc_norm_tensor(ds4_gpu_tensor *xn, ds4_gpu_tensor *R,
                                      const ds4_gpu_tensor *blk, const ds4_gpu_tensor *inj,
                                      const ds4_gpu_tensor *dirs, uint32_t layer, float scale,
                                      uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, float eps);
+/* The rows of a speculative verify, a tree: row 0 is the last token taken,
+ * and each other row follows its parent, which comes before it.  Row r lies
+ * at cache slot pos0 + r, its position is pos0 + depth[r]. */
+#define DS4_QWEN4_TREE_ROWS 16u
+typedef struct {
+    uint32_t n_rows;
+    uint32_t n_blocks;                                             /* indexer blocks that end at a row */
+    uint8_t depth[DS4_QWEN4_TREE_ROWS];
+    uint8_t path[DS4_QWEN4_TREE_ROWS][DS4_QWEN4_TREE_ROWS];        /* [r][d]: r's ancestor at depth d, r at its own */
+    uint8_t block_row[DS4_QWEN4_TREE_ROWS];                        /* those rows, in order */
+    uint32_t seen[DS4_QWEN4_TREE_ROWS];                            /* [r]: which of the blocks end on r's path */
+} ds4_qwen4_tree;
 /* Speculative rows of a recurrent layer (Metal, see ds4_metal.m): raw
  * projections, what the scan read of them, decay and beta. */
-typedef struct { ds4_gpu_tensor *raw, *qkv, *g, *beta; uint32_t n; } ds4_gpu_qwen4_spec_rows;
+typedef struct { ds4_gpu_tensor *raw, *qkv, *g, *beta; } ds4_gpu_qwen4_spec_rows;
 int ds4_gpu_qwen4_hist_advance_tensor(ds4_gpu_tensor *next, const ds4_gpu_tensor *x, const ds4_gpu_tensor *history,
-                                      uint32_t n_tokens, uint32_t n_channels, uint32_t n_hist);
-int ds4_gpu_qwen4_gdn_advance_tensor(ds4_gpu_tensor *next, ds4_gpu_tensor *state, const ds4_gpu_tensor *qkv,
-                                     const ds4_gpu_tensor *ga, const ds4_gpu_tensor *gb, uint32_t n_tokens,
-                                     uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim);
+                                      const uint8_t *rows, uint32_t n_rows, uint32_t n_channels, uint32_t n_hist);
 int ds4_gpu_qwen4_gdn_spec_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *next_state, ds4_gpu_tensor *next_hist,
                                   const ds4_gpu_tensor *state, const ds4_gpu_tensor *hist, const ds4_gpu_tensor *z,
-                                  const ds4_gpu_qwen4_spec_rows *rows, const ds4_gpu_qwen4_spec_rows *past,
+                                  const ds4_gpu_qwen4_spec_rows *rows, const ds4_qwen4_tree *tree,
+                                  const ds4_gpu_qwen4_spec_rows *past, const uint8_t *past_rows, uint32_t n_past,
                                   const void *model_map, uint64_t model_size, uint64_t conv_offset, uint64_t ssm_a_offset,
                                   uint64_t dt_bias_offset, uint64_t norm_offset, uint32_t n_k_head, uint32_t n_v_head, float eps);
-void ds4_gpu_qwen4_set_ple_keep_history(bool on);
+int ds4_gpu_qwen4_ple_conv_tree_tensor(ds4_gpu_tensor *R, const ds4_gpu_tensor *gated, const ds4_gpu_tensor *normed,
+                                       const ds4_gpu_tensor *history, const void *model_map, uint64_t model_size,
+                                       uint64_t weight_offset, uint32_t weight_type, const ds4_qwen4_tree *tree,
+                                       uint32_t n_channels, uint32_t conv_kernel, uint32_t dilation);
+int ds4_gpu_qwen4_idx_block_key_tree_tensor(ds4_gpu_tensor *block_key, const ds4_gpu_tensor *ik_cache, const ds4_gpu_tensor *pos3,
+                                            const void *model_map, uint64_t model_size, uint64_t g_ik_offset,
+                                            const ds4_qwen4_tree *tree, uint32_t pos0, uint32_t ratio, uint32_t idx_dim,
+                                            uint32_t n_rot, float rope_base, float eps, uint32_t ik_ring);
+int ds4_gpu_qwen4_idx_score_tree_tensor(ds4_gpu_tensor *score, ds4_gpu_tensor *tile_max, const ds4_gpu_tensor *iq,
+                                        const ds4_gpu_tensor *block_key, const ds4_qwen4_tree *tree, uint32_t n_blocks,
+                                        uint32_t n_idx_head, uint32_t idx_dim, uint32_t pos0, uint32_t ratio);
+int ds4_gpu_qwen4_attn_decode_tree_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *gate,
+        const ds4_gpu_tensor *k_cache, const ds4_gpu_tensor *v_cache, ds4_gpu_tensor *part,
+        const ds4_qwen4_tree *tree, uint32_t n_head, uint32_t n_head_kv, uint32_t head_dim, uint32_t pos0, float scale,
+        const ds4_gpu_tensor *k_cache_fp8, const ds4_gpu_tensor *v_cache_fp8,
+        const ds4_gpu_tensor *k_scale, const ds4_gpu_tensor *v_scale, uint32_t fp8);
+int ds4_gpu_qwen4_idx_expand_tree_tensor(ds4_gpu_tensor *sel_tokens, ds4_gpu_tensor *n_sel, const ds4_gpu_tensor *sel_blocks,
+                                         const ds4_qwen4_tree *tree, uint32_t n_sel_blocks, uint32_t ratio, uint32_t pos0,
+                                         uint32_t sel_stride);
 /* The DFlash2 drafter's steps (ds4_dflash2.inc); offsets are bytes into its weights w. */
 int ds4_gpu_dflash2_available(void);
 int ds4_gpu_dflash2_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, uint64_t off,

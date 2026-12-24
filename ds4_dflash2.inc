@@ -310,34 +310,130 @@ static void dfl_top(const float *x, uint32_t n, uint32_t *id) {
 
 static inline float dfl_bf16(uint16_t b) { union { uint32_t u; float f; } c = { (uint32_t)b << 16 }; return c.f; }
 
-/* After the commands ran: the greedy chain of up to `want` proposals and the
- * selector's probability of each. */
-static uint32_t dfl_select(const ds4_dflash2 *d, const ds4_dflash2_state *s, int anchor, uint32_t want, int *out, float *prob) {
-    const float *logits = ds4_gpu_tensor_contents(s->logits), *z = ds4_gpu_tensor_contents(s->z);
-    int prev = anchor;
-    if (want > DFL_PROPOSALS) want = DFL_PROPOSALS;
-    for (uint32_t r = 0; r < want; r++) {
-        const float *row = logits + (uint64_t)r * d->head_rows;
-        uint32_t id[DFL_TOPK];
-        dfl_top(row, d->head_rows, id);
-        float by[DFL_RANK], score[DFL_TOPK], sum = 0;
-        const uint16_t *p = d->pred + (uint64_t)prev * DFL_RANK;
-        for (uint32_t i = 0; i < DFL_RANK; i++) by[i] = dfl_bf16(p[i]) * z[r * DFL_RANK + i];
-        uint32_t best = 0;
-        for (uint32_t c = 0; c < DFL_TOPK; c++) {
-            const int token = d->head_ids ? d->head_ids[id[c]] : (int)id[c];
-            const uint16_t *q = d->succ + (uint64_t)token * DFL_RANK;
-            float t = row[id[c]];
-            for (uint32_t i = 0; i < DFL_RANK; i++) t += by[i] * dfl_bf16(q[i]);
-            score[c] = t;
-            if (t > score[best]) best = c;
-        }
-        for (uint32_t c = 0; c < DFL_TOPK; c++) sum += expf(score[c] - score[best]);
-        prev = d->head_ids ? d->head_ids[id[best]] : (int)id[best];
-        out[r] = prev;
-        if (prob) prob[r] = 1.0f / sum;
+/* After the commands ran: the 16 likeliest tokens of each position, and what
+ * the selector makes of them after a given token. */
+typedef struct {
+    const ds4_dflash2 *d;
+    const float *logits, *z;
+    uint32_t id[DFL_PROPOSALS][DFL_TOPK], known;
+} dfl_choice;
+
+static dfl_choice dfl_choice_of(const ds4_dflash2 *d, const ds4_dflash2_state *s) {
+    return (dfl_choice){ .d = d, .logits = ds4_gpu_tensor_contents(s->logits), .z = ds4_gpu_tensor_contents(s->z) };
+}
+
+static int dfl_token(const dfl_choice *c, uint32_t r, uint32_t k) {
+    return c->d->head_ids ? c->d->head_ids[c->id[r][k]] : (int)c->id[r][k];
+}
+
+/* prob: of each of position r's 16 after token prev. */
+static void dfl_probs(dfl_choice *c, uint32_t r, int prev, float *prob) {
+    const float *row = c->logits + (uint64_t)r * c->d->head_rows;
+    if (!(c->known >> r & 1u)) {
+        dfl_top(row, c->d->head_rows, c->id[r]);
+        c->known |= 1u << r;
     }
-    return want;
+    float by[DFL_RANK], best = 0, sum = 0;
+    const uint16_t *p = c->d->pred + (uint64_t)prev * DFL_RANK;
+    for (uint32_t i = 0; i < DFL_RANK; i++) by[i] = dfl_bf16(p[i]) * c->z[r * DFL_RANK + i];
+    for (uint32_t k = 0; k < DFL_TOPK; k++) {
+        const uint16_t *q = c->d->succ + (uint64_t)dfl_token(c, r, k) * DFL_RANK;
+        float t = row[c->id[r][k]];
+        for (uint32_t i = 0; i < DFL_RANK; i++) t += by[i] * dfl_bf16(q[i]);
+        prob[k] = t;
+        if (k == 0 || t > best) best = t;
+    }
+    for (uint32_t k = 0; k < DFL_TOPK; k++) sum += prob[k] = expf(prob[k] - best);
+    for (uint32_t k = 0; k < DFL_TOPK; k++) prob[k] /= sum;
+}
+
+/* The likeliest one not taken yet, or DFL_TOPK. */
+static uint32_t dfl_best(const float *prob, uint32_t taken) {
+    uint32_t best = DFL_TOPK;
+    for (uint32_t k = 0; k < DFL_TOPK; k++) if (!(taken >> k & 1u) && (best == DFL_TOPK || prob[k] > prob[best])) best = k;
+    return best;
+}
+
+/* The greedy chain of `want` proposals and the selector's probability of each. */
+static void dfl_select(const ds4_dflash2 *d, const ds4_dflash2_state *s, int anchor, uint32_t want, int *out, float *prob) {
+    dfl_choice c = dfl_choice_of(d, s);
+    for (uint32_t r = 0; r < want; r++) {
+        float p[DFL_TOPK];
+        dfl_probs(&c, r, r ? out[r - 1u] : anchor, p);
+        const uint32_t k = dfl_best(p, 0);
+        out[r] = dfl_token(&c, r, k);
+        if (prob) prob[r] = p[k];
+    }
+}
+
+/* How often the target takes a proposal at depth r whose elders it took: the
+ * selector is too sure of itself.  Fitted on 43 texts. */
+static float dfl_calibrate(float q, uint32_t r) {
+    static const float slope = 0.84f, bias[DFL_PROPOSALS] = { -0.60f, -0.74f, -0.63f, -0.68f, -0.61f, -0.66f, -0.73f };
+    q = fminf(fmaxf(q, 1e-6f), 1.0f - 1e-6f);
+    return 1.0f / (1.0f + expf(-(slope * logf(q / (1.0f - q)) + bias[r])));
+}
+
+/* The proposals that give the most tokens a millisecond, cycle_ms[t] being the
+ * cost of t rows: a tree under toks[0], grown by the likeliest row, of up to
+ * `rows` rows and `cap` on one path; without `branch` a chain.  toks[r]
+ * follows toks[parent[r]], and the likeliest path comes first.  Returns the
+ * number of rows. */
+static uint32_t dfl_select_tree(const ds4_dflash2 *d, const ds4_dflash2_state *s, bool branch, uint32_t rows, uint32_t cap,
+                                const float *cycle_ms, int *toks, uint8_t *parent) {
+    enum { CHILDREN = 4 };
+    dfl_choice c = dfl_choice_of(d, s);
+    struct {
+        float prob[DFL_TOPK], reach;      /* of its children; that the target gets here */
+        float next, used;                 /* reach of its likeliest child left, sum of those it has */
+        uint32_t taken, best;
+        uint32_t depth, parent, children;
+        int token;
+    } row[DFL_ROWS];
+    uint32_t n = 0, T = 1;
+    float expect = 0, most = 0;
+    for (uint32_t from = 0, k = 0; ; ) {
+        /* the new row: child k of row `from` */
+        row[n].token = n ? dfl_token(&c, row[from].depth, k) : toks[0];
+        row[n].parent = from;
+        row[n].depth = n ? row[from].depth + 1u : 0;
+        row[n].reach = n ? row[from].next : 1.0f;
+        row[n].taken = row[n].children = 0;
+        row[n].used = row[n].next = 0;
+        if (n) {
+            row[from].taken |= 1u << k;
+            row[from].used += row[from].next / row[from].reach;
+            row[from].children++;
+        }
+        expect += row[n].reach;
+        if (row[n].depth + 1u < cap) dfl_probs(&c, row[n].depth, row[n].token, row[n].prob);
+        const uint32_t grown[2] = { n++, from };
+        if (n > 1u && expect / cycle_ms[n] > most) { most = expect / cycle_ms[n]; T = n; }
+        if (n == rows) break;
+        for (int i = 0; i < 2; i++) {
+            const uint32_t r = grown[i];
+            row[r].next = 0;
+            if (row[r].depth + 1u >= cap || row[r].children >= (branch ? CHILDREN : 1u)) continue;
+            row[r].best = dfl_best(row[r].prob, row[r].taken);
+            const float left = 1.0f - row[r].used, p = dfl_calibrate(row[r].prob[row[r].best], row[r].depth);
+            row[r].next = row[r].reach * (p < left ? p : left);
+        }
+        from = 0;
+        for (uint32_t r = 1; r < n; r++) if (row[r].next > row[from].next) from = r;
+        if (!(row[from].next > 0)) break;
+        k = row[from].best;
+    }
+    /* parents before children, a row's likeliest child right after it */
+    uint32_t stack[DFL_ROWS], at[DFL_ROWS], top = 0, out = 0;
+    stack[top++] = 0;
+    while (top) {
+        const uint32_t r = stack[--top];
+        at[r] = out;
+        toks[out] = row[r].token;
+        parent[out++] = r ? (uint8_t)at[row[r].parent] : 0;
+        for (uint32_t k = T; k-- > r + 1u; ) if (row[k].parent == r) stack[top++] = k;
+    }
+    return T;
 }
 
 /* Give a session's graph the drafter and the room a speculative verify needs. */
@@ -372,9 +468,9 @@ static bool qwen4_graph_attach_dflash(ds4_qwen4_gpu_graph *g, const ds4_dflash2 
     return ok;
 }
 
-/* Run toks[0..T) from the live state; the graph then stands after the last
- * row, as far as qwen4_graph_settle's callers can tell. The rows' logits stay
- * in g->logits. On failure nothing changed. */
+/* Run the rows of g->spec_tree, toks[0..T), from the live state. Their logits
+ * stay in g->logits, and qwen4_graph_spec_commit has to follow. On failure
+ * nothing changed. */
 static bool qwen4_graph_spec_verify(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w, const int *toks, uint32_t T) {
     float unused;
     if (!g->dfl || T == 0 || T > DFL_ROWS) return false;
@@ -402,12 +498,49 @@ static bool qwen4_graph_spec_verify(ds4_qwen4_gpu_graph *g, const ds4_model *m, 
     return true;
 }
 
-/* Go back from the last verify's end to its first n rows, encoding what that
+/* Bring the accepted rows of a verify, rows[0..n) down one path, to the slots
+ * of their positions.  The GPU is idle. */
+static void qwen4_graph_spec_compact(ds4_qwen4_gpu_graph *g, const uint8_t *rows, uint32_t n) {
+    const uint32_t mode = qwen4_kv_mode(g), pos0 = g->snap0_pos, first = pos0 / 4u;
+    const size_t kv = (size_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM, kv_row = mode == 0 ? kv * 2u : mode == 1u ? kv : kv / 2u;
+    const size_t key = (size_t)DS4_N_INDEXER_HEAD_DIM;
+#define DFL_MOVE(t_, bytes_, to_, from_) do { \
+        char *at_ = ds4_gpu_tensor_contents(t_); \
+        memcpy(at_ + (size_t)(to_) * (bytes_), at_ + (size_t)(from_) * (bytes_), (bytes_)); \
+    } while (0)
+    uint32_t blocks = first;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t to = pos0 + i, from = pos0 + rows[i];
+        uint32_t block = 0;   /* the one that ends at this row */
+        while (block < g->spec_tree.n_blocks && g->spec_tree.block_row[block] != rows[i]) block++;
+        const bool ends = block < g->spec_tree.n_blocks;
+        for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+            if (ds4_qwen4_layer_is_linear(il) || !g->layer_block_key[il]) continue;
+            if (ends && first + block != blocks) DFL_MOVE(g->layer_block_key[il], key * 2u, blocks, first + block);
+            if (from == to) continue;
+            DFL_MOVE(qwen4_kcache(g, il), kv_row, to, from);
+            DFL_MOVE(qwen4_vcache(g, il), kv_row, to, from);
+            if (mode) {
+                DFL_MOVE(g->layer_k_scale[il], kv / 64u * 2u, to, from);
+                DFL_MOVE(g->layer_v_scale[il], kv / 64u * 2u, to, from);
+            }
+            DFL_MOVE(g->layer_ik_cache[il], key * sizeof(float), g->ik_ring ? to % g->ik_ring : to, g->ik_ring ? from % g->ik_ring : from);
+        }
+        if (ends) blocks++;
+        if (from == to) continue;
+        DFL_MOVE(g->pos3, (size_t)16u, to, from);
+        DFL_MOVE(g->dfl_tap, (size_t)DFL_LAYERS * DFL_E * sizeof(float), i, rows[i]);
+    }
+#undef DFL_MOVE
+}
+
+/* Go on from the last verify's rows[0..n), the tokens toks, encoding what that
  * takes; the recurrent layers' rows are applied later (spec_rows). */
-static bool qwen4_graph_spec_commit(ds4_qwen4_gpu_graph *g, const int *toks, uint32_t n) {
-    if (n == g->spec_rows) return true;
-    const bool ok = ds4_gpu_qwen4_hist_advance_tensor(g->ple_hist, g->ple_normed, g->snap0_ple_hist, n, DS4_N_EMBD * DS4_N_HC,
+static bool qwen4_graph_spec_commit(ds4_qwen4_gpu_graph *g, const int *toks, const uint8_t *rows, uint32_t n) {
+    if (rows[n - 1u] != n - 1u) qwen4_graph_spec_compact(g, rows, n);
+    const bool ok = ds4_gpu_qwen4_hist_advance_tensor(g->ple_hist, g->ple_normed, g->snap0_ple_hist, rows, n, DS4_N_EMBD * DS4_N_HC,
                                                       (DS4_N_PLE_CONV - 1u) * DS4_N_PLE_NGRAM) != 0;
+    memcpy(g->spec_path, rows, n);
     g->spec_rows = n;
     uint32_t ids[DS4_MAX_PLE_HEADS];
     memcpy(g->ple_prev, g->snap0_ple_prev, sizeof(g->ple_prev));

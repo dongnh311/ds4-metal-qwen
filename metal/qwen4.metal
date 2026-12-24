@@ -51,6 +51,23 @@ static inline float qwen4_row_dot(device const char *row, device const float *x,
 
 /* --- hyper-connections -------------------------------------------------- */
 
+/* The rows of a speculative verify (ds4_qwen4_tree in ds4_gpu.h): each follows
+ * its ancestors, not the rows before it. */
+#define QWEN4_TREE_ROWS 16
+struct ds4_metal_qwen4_tree {
+    uint32_t n_rows;
+    uint32_t n_blocks;                             /* indexer blocks that end at a row */
+    uchar    depth[QWEN4_TREE_ROWS];               /* steps from the block's first position */
+    uchar    path[QWEN4_TREE_ROWS][QWEN4_TREE_ROWS];   /* [r][d]: r's ancestor at depth d, r at its own */
+    uchar    block_row[QWEN4_TREE_ROWS];           /* those rows */
+    uint32_t seen[QWEN4_TREE_ROWS];                /* [r]: which of the blocks end on r's path */
+};
+
+/* Where position p of row's path lies: row r of the tree is at slot pos0 + r. */
+static inline uint qwen4_tree_slot(constant ds4_metal_qwen4_tree &tree, uint pos0, uint row, uint p) {
+    return p < pos0 ? p : pos0 + tree.path[row][p - pos0];
+}
+
 struct ds4_metal_args_qwen4_hc_norm {
     uint32_t n_tokens;
     uint32_t n_embd;
@@ -1119,9 +1136,37 @@ kernel void kernel_qwen4_conv_stream(
     for (uint t = 0; t + 1 < K; t++) state[t * C + c] = win[t];
 }
 
-struct ds4_metal_args_qwen4_hist_advance { uint32_t n_tokens, n_channels, n_hist, pad; };
+struct ds4_metal_args_qwen4_hist_advance { uint32_t n_tokens, n_channels, n_hist, pad;     uchar row[QWEN4_TREE_ROWS];   /* which rows of x */
+};
 
-/* next = the last n_hist rows of history followed by x's first n_tokens. */
+struct ds4_metal_args_qwen4_ple_conv_tree {
+    uint32_t n_channels, conv_kernel, dilation, weight_f16;
+    ds4_metal_qwen4_tree tree;
+};
+
+/* kernel_qwen4_ple_conv for the rows of a tree, each after its own path; the
+ * history is left as it was. */
+kernel void kernel_qwen4_ple_conv_tree(
+        constant ds4_metal_args_qwen4_ple_conv_tree & args,
+        device float       *R,          /* [T][C] */
+        device const float *gated,      /* [T][C] */
+        device const float *normed,     /* [T][C] */
+        device const float *history,    /* [(K-1)*dil][C] */
+        device const char  *weight,     /* [C][K] taps, f32 or f16 */
+        uint2 p [[thread_position_in_grid]]) {
+    const uint c = p.x, tok = p.y, C = args.n_channels, K = args.conv_kernel;
+    const int H = (int)((K - 1) * args.dilation), depth = args.tree.depth[tok];
+    float acc = 0.0f;
+    for (uint i = 0; i < K; i++) {   /* the row itself first, as above */
+        const uint k = i ? i - 1 : K - 1;
+        const int d = depth - (int)((K - 1 - k) * args.dilation);
+        const float tap = args.weight_f16 ? (float)((device const half *)weight)[c * K + k] : ((device const float *)weight)[c * K + k];
+        acc += tap * (d < 0 ? history[(uint)(H + d) * C + c] : normed[args.tree.path[tok][d] * C + c]);
+    }
+    R[tok * C + c] += gated[tok * C + c] + qwen4_silu(acc);
+}
+
+/* next = the last n_hist rows of history followed by n_tokens rows of x. */
 kernel void kernel_qwen4_hist_advance(
         constant ds4_metal_args_qwen4_hist_advance & args,
         device const float *x,
@@ -1130,7 +1175,7 @@ kernel void kernel_qwen4_hist_advance(
         uint2 p [[thread_position_in_grid]]) {
     const uint n4 = args.n_channels / 4, from = args.n_tokens + p.y;
     ((device float4 *)next)[p.y * n4 + p.x] = from < args.n_hist ? ((device const float4 *)history)[from * n4 + p.x]
-                                                                 : ((device const float4 *)x)[(from - args.n_hist) * n4 + p.x];
+                                                                 : ((device const float4 *)x)[args.row[from - args.n_hist] * n4 + p.x];
 }
 
 struct ds4_metal_args_qwen4_conv_stream_rows {
@@ -1592,11 +1637,12 @@ kernel void kernel_qwen4_gdn_out(
 }
 
 struct ds4_metal_args_qwen4_gdn_spec {
-    uint32_t n_tokens;     /* 1..8 */
     uint32_t n_past;       /* 0..8 */
     uint32_t n_k_head;
     uint32_t n_v_head;
     float    eps;
+    uchar    past_row[QWEN4_TREE_ROWS];   /* the accepted rows of the past block */
+    ds4_metal_qwen4_tree tree;            /* the block's 0..8 rows */
 };
 
 struct qwen4_gdn_spec_shared {
@@ -1612,10 +1658,11 @@ static inline void qwen4_gdn_advance(thread float4 (&s)[4], float4 k, float4 v, 
 }
 
 /* A speculative verify's recurrent layer (kernel_qwen4_conv_stream, _gdn_prep,
- * _gdn_scan_r4 and _gdn_out in one pass).  Which of its rows are accepted is
- * known only afterwards, so it writes the state before them and leaves what
- * they scanned in qkv, a and b: the next verify takes the accepted ones as its
- * past rows and moves the state over them first.  A threadgroup of eight
+ * _gdn_scan_r4 and _gdn_out in one pass), each row after its path through the
+ * tree.  Which of its rows are accepted is known only afterwards, so it writes
+ * the state before them and leaves what they scanned in qkv, a and b: the next
+ * verify takes the accepted ones as its past rows and moves the state over
+ * them first.  Without rows of its own it does just that.  A threadgroup of eight
  * simdgroups takes one value head all the way, the steps handing over in
  * threadgroup memory.  Four taps, heads of 128. */
 kernel void kernel_qwen4_gdn_spec(
@@ -1634,38 +1681,46 @@ kernel void kernel_qwen4_gdn_spec(
         device float       *next_hist,   /* [3][C], after the past rows */
         device float       *next_state,  /* [Hv][D][D], after the past rows */
         device float       *out,         /* [T][Hv*D] */
-        device const float *past_x,      /* [n_past][C] */
-        device const float *past_qkv,    /* [n_past][C] */
-        device const float *past_g,      /* [n_past][Hv] */
-        device const float *past_beta,   /* [n_past][Hv] */
+        device const float *past_x,      /* the past block's x, [..][C] */
+        device const float *past_qkv,    /* its qkv, [..][C] */
+        device const float *past_g,      /* its a and b, [..][Hv] */
+        device const float *past_beta,
         threadgroup qwen4_gdn_spec_shared & sh [[threadgroup(0)]],
         uint h [[threadgroup_position_in_grid]],
         ushort sg [[simdgroup_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]]) {
-    const uint D = 128, T = args.n_tokens, P = args.n_past, Hk = args.n_k_head, Hv = args.n_v_head;
+    constant ds4_metal_qwen4_tree &tree = args.tree;
+    const uint D = 128, T = tree.n_rows, P = args.n_past, Hk = args.n_k_head, Hv = args.n_v_head;
     const uint C = (2 * Hk + Hv) * D, kh = h % Hk;
     const uint at[3] = { kh * D + lane * 4, (Hk + kh) * D + lane * 4, (2 * Hk + h) * D + lane * 4 };   /* q, k, v */
     const uint first = h < Hk ? 0u : 2u;   /* the first value head of a key head writes its q and k */
-    /* raw rows in order: the history's three, the past ones, the block's */
-    const auto raw = [&](uint r, uint c) -> float4 {
-        return *(device const float4 *)((r < 3 ? hist + r * C : r < 3 + P ? past_x + (r - 3) * C : x + (r - 3 - P) * C) + c);
+    /* the raw row i steps after the last one before the block, i <= 0 */
+    const auto before = [&](int i, uint c) -> float4 {
+        i += (int)P - 1;
+        return *(device const float4 *)((i < 0 ? hist + (3 + i) * C : past_x + args.past_row[i] * C) + c);
     };
 
     if (sg < P) {   /* a row a simdgroup */
-        sh.k[sg][lane] = *(device const float4 *)(past_qkv + sg * C + at[1]);
-        sh.v[sg][lane] = *(device const float4 *)(past_qkv + sg * C + at[2]);
+        const uint r = args.past_row[sg];
+        sh.k[sg][lane] = *(device const float4 *)(past_qkv + r * C + at[1]);
+        sh.v[sg][lane] = *(device const float4 *)(past_qkv + r * C + at[2]);
         if (lane == 0) {
-            sh.g[sg] = past_g[sg * Hv + h];
-            sh.beta[sg] = past_beta[sg * Hv + h];
+            sh.g[sg] = past_g[r * Hv + h];
+            sh.beta[sg] = past_beta[r * Hv + h];
         }
     }
     if (sg < T) {
+        const int depth = tree.depth[sg];
         float4 r[3];
         for (uint i = 0; i < 3; i++) {
             float4 w[4];
             for (uint j = 0; j < 4; j++) w[j] = taps[at[i] + j];
             float4 acc = 0.0f;
-            for (uint t = 0; t < 4; t++) acc += float4(w[0][t], w[1][t], w[2][t], w[3][t]) * raw(P + sg + t, at[i]);
+            for (int t = 0; t < 4; t++) {
+                const int d = depth - 3 + t;
+                acc += float4(w[0][t], w[1][t], w[2][t], w[3][t]) *
+                       (d < 0 ? before(d + 1, at[i]) : *(device const float4 *)(x + tree.path[sg][d] * C + at[i]));
+            }
             for (uint j = 0; j < 4; j++) r[i][j] = qwen4_silu(acc[j]);
         }
         const float sq = simd_sum(dot(r[0], r[0])), sk = simd_sum(dot(r[1], r[1]));
@@ -1683,7 +1738,7 @@ kernel void kernel_qwen4_gdn_spec(
         }
     }
     if (sg < 3)
-        for (uint i = first; i < 3; i++) *(device float4 *)(next_hist + sg * C + at[i]) = raw(P + sg, at[i]);
+        for (uint i = first; i < 3; i++) *(device float4 *)(next_hist + sg * C + at[i]) = before((int)sg - 2, at[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint dv = sg; dv < 32; dv += 8) {   /* four state rows at a time */
@@ -1692,10 +1747,20 @@ kernel void kernel_qwen4_gdn_spec(
         for (uint i = 0; i < 4; i++) s[i] = *(device const float4 *)(state + base + i * D);
         for (uint t = 0; t < P; t++) qwen4_gdn_advance(s, sh.k[t][lane], sh.v[t][dv], sh.g[t], sh.beta[t]);
         for (uint i = 0; i < 4; i++) *(device float4 *)(next_state + base + i * D) = s[i];
+        const float4 root[4] = { s[0], s[1], s[2], s[3] };
         for (uint t = 0; t < T; t++) {
             const float4 q = sh.q[t][lane];
             float4 o;
-            qwen4_gdn_advance(s, sh.k[8 + t][lane], sh.v[8 + t][dv], sh.g[8 + t], sh.beta[8 + t]);
+            const uint depth = tree.depth[t];
+            uint d = depth;
+            if (t > 0 && (depth == 0 || tree.path[t][depth - 1] != t - 1)) {   /* a branch: its way again from the root */
+                for (uint i = 0; i < 4; i++) s[i] = root[i];
+                d = 0;
+            }
+            for (; d <= depth; d++) {
+                const uint r = tree.path[t][d];
+                qwen4_gdn_advance(s, sh.k[8 + r][lane], sh.v[8 + r][dv], sh.g[8 + r], sh.beta[8 + r]);
+            }
             for (uint i = 0; i < 4; i++) o[i] = dot(s[i], q);
             o = simd_sum(o);
             if (lane == 0) sh.o[t][dv] = o;
@@ -1807,7 +1872,7 @@ struct ds4_metal_args_qwen4_ple_conv {
     uint32_t weight_f16;   /* taps stored as half */
     uint32_t snap_tok;     /* copy the history after this token into snap_history */
     uint32_t snap2_tok;    /* second snapshot point for 3-row MTP verifies */
-    uint32_t keep_history; /* leave history as it was */
+    uint32_t pad0;
 };
 
 /* R += gated + silu(dilated depthwise conv of normed).  history holds the
@@ -1851,7 +1916,6 @@ kernel void kernel_qwen4_ple_conv(
             for (uint t = 0; t < H; t++) snap2_history[t * C + c] = hist[t];
         }
     }
-    if (args.keep_history) return;
     for (uint t = 0; t < H; t++) history[t * C + c] = hist[t];
 }
 
@@ -2328,10 +2392,18 @@ struct ds4_metal_args_qwen4_idx_block {
     float    rope_freq[32];
 };
 
+struct ds4_metal_args_qwen4_idx_block_tree {
+    ds4_metal_args_qwen4_idx_block one;
+    uint32_t pos0, pad;
+    ds4_metal_qwen4_tree tree;
+};
+
 /* Block key b: mean of its ratio raw indexer keys, RMSNorm (gamma), NeoX
  * rope at the block's first token position.  One simdgroup per block. */
-static inline void qwen4_idx_block_key_one(
-        constant ds4_metal_args_qwen4_idx_block &args, uint b,
+/* b: the key's place; slot(t): where the block's token t lies in the cache. */
+template <typename F>
+static inline void qwen4_idx_block_key_at(
+        constant ds4_metal_args_qwen4_idx_block &args, uint b, F slot,
         device const float *ik_cache, device const float *g_ik, device const uint4 *pos3,
         device half *block_key, threadgroup float *row, ushort tiisg) {
     const uint Di = args.idx_dim;
@@ -2341,7 +2413,7 @@ static inline void qwen4_idx_block_key_one(
     for (uint i = 0; i < npt; i++) {
         float acc = 0.0f;
         for (uint t = 0; t < args.ratio; t++) {
-            const uint key = b * args.ratio + t;
+            const uint key = slot(t);
             acc += ik_cache[(uint64_t)(args.ik_ring ? key % args.ik_ring : key) * Di + tiisg * npt + i];
         }
         v[i] = acc / (float)args.ratio;
@@ -2354,12 +2426,38 @@ static inline void qwen4_idx_block_key_one(
     simdgroup_barrier(mem_flags::mem_threadgroup);
     if (tiisg == 0) {
         for (uint i = 0; i < args.n_rot; i++) tmp[i] = row[i];
-        qwen4_rope_neox(tmp, args.n_rot, pos3[b * args.ratio], args.rope_freq, args.rope_mscale);
+        qwen4_rope_neox(tmp, args.n_rot, pos3[slot(0)], args.rope_freq, args.rope_mscale);
         for (uint i = 0; i < args.n_rot; i++) row[i] = tmp[i];
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     device half *dst = block_key + (uint64_t)b * Di;
     for (uint i = 0; i < npt; i++) dst[tiisg * npt + i] = (half)row[tiisg * npt + i];
+}
+
+static inline void qwen4_idx_block_key_one(
+        constant ds4_metal_args_qwen4_idx_block &args, uint b,
+        device const float *ik_cache, device const float *g_ik, device const uint4 *pos3,
+        device half *block_key, threadgroup float *row, ushort tiisg) {
+    const uint first = b * args.ratio;
+    qwen4_idx_block_key_at(args, b, [first](uint t) { return first + t; }, ik_cache, g_ik, pos3, block_key, row, tiisg);
+}
+
+/* The blocks that end at a tree's rows, one after the other from block0 on. */
+kernel void kernel_qwen4_idx_block_key_tree(
+        constant ds4_metal_args_qwen4_idx_block_tree & args,
+        device const float *ik_cache,   /* [cap][Di] */
+        device const float *g_ik,       /* [Di] */
+        device const uint4 *pos3,       /* [cap] */
+        device half        *block_key,  /* [n_blocks_cap][Di] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    if (tgpig.x >= args.tree.n_blocks) return;
+    threadgroup float buf[128];
+    const uint row = args.tree.block_row[tgpig.x], pos0 = args.pos0, first = pos0 + args.tree.depth[row] + 1 - args.one.ratio;
+    constant ds4_metal_qwen4_tree &tree = args.tree;
+    qwen4_idx_block_key_at(args.one, args.one.block0 + tgpig.x,
+                           [&tree, row, pos0, first](uint t) { return qwen4_tree_slot(tree, pos0, row, first + t); },
+                           ik_cache, g_ik, pos3, block_key, buf, tiisg);
 }
 
 kernel void kernel_qwen4_idx_block_key(
@@ -2400,9 +2498,16 @@ struct ds4_metal_args_qwen4_idx_score {
     uint32_t idx_dim;
     uint32_t pos0;
     uint32_t ratio;
-    uint32_t pad0;
+    uint32_t tree;        /* rows of a token tree: they see every block before pos0 */
     uint32_t pad1;
+    uint32_t seen[QWEN4_TREE_ROWS];   /* and those of the tree's own on their path, a bit each */
 };
+
+static inline bool qwen4_idx_visible(constant ds4_metal_args_qwen4_idx_score &args, uint tok, uint b) {
+    const uint first = args.pos0 / args.ratio;
+    if (args.tree) return b < first || (args.seen[tok] >> (b - first) & 1u) != 0u;
+    return b < (args.pos0 + tok + 1) / args.ratio;
+}
 
 /* score[tok][b] = sum over indexer heads of relu(q_h . key_b); blocks not
  * yet complete for the token's position score -inf.  One lane per block. */
@@ -2418,8 +2523,7 @@ kernel void kernel_qwen4_idx_score(
     const uint tok = tgpig.y;
     if (b >= args.n_blocks || tok >= args.n_tokens) return;
     const uint Di = args.idx_dim;
-    const uint visible = (args.pos0 + tok + 1) / args.ratio;
-    if (b >= visible) {
+    if (!qwen4_idx_visible(args, tok, b)) {
         score[(uint64_t)tok * args.n_blocks + b] = -3.0e38f;
         return;
     }
@@ -2438,14 +2542,14 @@ kernel void kernel_qwen4_idx_score(
  * the block key read as half4 vectors; every dot still adds its 128 terms
  * in index order, so the sums are bit-identical to kernel_qwen4_idx_score. */
 static inline void qwen4_idx_score_vec_row(
-        constant ds4_metal_args_qwen4_idx_score &args, uint b, uint n_blocks, uint visible,
+        constant ds4_metal_args_qwen4_idx_score &args, uint b, uint n_blocks, bool visible,
         device const float *q, device const half *block_key, device float *score, device uint *tile_max,
         threadgroup float *qs, ushort tid, ushort3 ntg, ushort tiisg) {
     const uint Di = args.idx_dim;
     const uint nq = args.n_idx_head * Di;
     for (uint i = tid; i < nq; i += ntg.x) qs[i] = q[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const bool live = b < n_blocks && b < visible;
+    const bool live = b < n_blocks && visible;
     float sum = -3.0e38f;
     if (live) {
         device const half4 *key = (device const half4 *)(block_key + (uint64_t)b * Di);
@@ -2490,7 +2594,8 @@ kernel void kernel_qwen4_idx_score_vec(
     const uint nq = args.n_idx_head * args.idx_dim;
     if (tok >= args.n_tokens || nq > 4u * 128u || (args.idx_dim & 3u) != 0u) return;
     const uint n_tiles = (args.n_blocks + 7u) / 8u;
-    qwen4_idx_score_vec_row(args, tgpig.x * ntg.x + tid, args.n_blocks, (args.pos0 + tok + 1) / args.ratio,
+    const uint b = tgpig.x * ntg.x + tid;
+    qwen4_idx_score_vec_row(args, b, args.n_blocks, qwen4_idx_visible(args, tok, b),
                             iq + (uint64_t)tok * nq, block_key, score + (uint64_t)tok * args.n_blocks,
                             tile_max + (uint64_t)tok * n_tiles, qs, tid, ntg, tiisg);
 }
@@ -2515,7 +2620,8 @@ kernel void kernel_qwen4_idx_score_rows(
     const ds4_metal_qwen4_attn_row e = rows[r];
     if (!e.use_sel) return;
     const uint n_tiles = (args.n_blocks + 7u) / 8u;
-    qwen4_idx_score_vec_row(args, tgpig.x * ntg.x + tid, args.n_blocks, e.n_blocks, iq + (uint64_t)r * nq,
+    const uint b = tgpig.x * ntg.x + tid;
+    qwen4_idx_score_vec_row(args, b, args.n_blocks, b < e.n_blocks, iq + (uint64_t)r * nq,
                             reinterpret_cast<device const half *>(e.block_key), score + (uint64_t)r * args.n_blocks,
                             tile_max + (uint64_t)r * n_tiles, qs, tid, ntg, tiisg);
 }
@@ -2940,6 +3046,41 @@ kernel void kernel_qwen4_idx_expand(
                          sel_tokens + (uint64_t)tok * args.sel_stride, n_sel + tok, tid, ntg);
 }
 
+struct ds4_metal_args_qwen4_idx_tree {
+    uint32_t n_sel_blocks, ratio, pos0, sel_stride;
+    ds4_metal_qwen4_tree tree;
+};
+
+/* The token lists of a tree's rows, as cache slots: row r of the tree lies at
+ * pos0 + r whatever its position. */
+kernel void kernel_qwen4_idx_expand_tree(
+        constant ds4_metal_args_qwen4_idx_tree & args,
+        device const int32_t *sel_blocks,   /* [T][n_sel_blocks] */
+        device int32_t       *sel_tokens,   /* [T][sel_stride] */
+        device uint32_t      *n_sel,        /* [T] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint tok = tgpig.x, ratio = args.ratio, first = args.pos0 / ratio, n = args.n_sel_blocks * ratio;
+    if (tok >= args.tree.n_rows) return;
+    device const int32_t *blk = sel_blocks + (uint64_t)tok * args.n_sel_blocks;
+    device int32_t *dst = sel_tokens + (uint64_t)tok * args.sel_stride;
+    const uint pos = args.pos0 + args.tree.depth[tok], tail = (pos + 1) / ratio * ratio;
+    for (uint i = tid; i < n + pos + 1 - tail; i += ntg.x) {
+        uint row = tok, p = tail + i - n;
+        if (i < n) {
+            uint b = (uint)blk[i / ratio];
+            if (b >= first) {   /* a block of the tree's own, by the row that ends it */
+                row = args.tree.block_row[b - first];
+                b = (args.pos0 + args.tree.depth[row]) / ratio;
+            }
+            p = b * ratio + i % ratio;
+        }
+        dst[i] = (int32_t)qwen4_tree_slot(args.tree, args.pos0, row, p);
+    }
+    if (tid == 0) n_sel[tok] = n + pos + 1 - tail;
+}
+
 /* Decode batch: each sparse row's token list at its own position; n_tokens
  * counts the rows. */
 kernel void kernel_qwen4_idx_expand_rows(
@@ -3017,13 +3158,14 @@ struct ds4_metal_args_qwen4_attn_decode {
 #define QWEN4_ATTN_NSG 4          /* simdgroups per threadgroup, each owning a slice of the q-head group */
 #define QWEN4_ATTN_HPS 3          /* q heads per simdgroup: group <= NSG * HPS */
 
-/* Decode attention for one (key split, kv head, token).  The simdgroups of
+/* Decode attention for one (key split, kv head, token); path: where a tree's
+ * row finds the keys from pos0 on.  The simdgroups of
  * a threadgroup share the K/V rows but own disjoint query heads, so every
  * lane keeps at most HPS heads in registers; lane j owns dims j*NPT..+NPT-1
  * (NPT = D/32 is a template constant so the per-lane arrays stay in
  * registers).  With one split the gated output is written directly;
  * otherwise each head leaves (m, l, acc) partials for the merge kernel. */
-template <uint NPT>
+template <uint NPT, bool TREE = false>
 static inline void qwen4_attn_decode_tile(
         constant ds4_metal_args_qwen4_attn_decode &args, uint split, uint kvh, uint tok,
         uint n, uint n_splits, uint keys_per_split, uint part_splits, uint use_sel,
@@ -3031,7 +3173,7 @@ static inline void qwen4_attn_decode_tile(
         device const half *k_cache, device const half *v_cache, device const int32_t *sel,
         device const uchar *k_cache_fp8, device const uchar *v_cache_fp8,
         device const half *k_scale, device const half *v_scale, uint fp8,
-        device float *out, device float *part, ushort sgitg, ushort tiisg) {
+        device float *out, device float *part, ushort sgitg, ushort tiisg, constant uchar *path = nullptr) {
     const uint H = args.n_head, Hkv = args.n_head_kv;
     constexpr uint D = NPT * 32;
     const uint group = H / Hkv;
@@ -3056,7 +3198,8 @@ static inline void qwen4_attn_decode_tile(
         for (uint i = 0; i < NPT; i++) acc[g][i] = 0.0f;
     }
     for (uint idx = k0; idx < k1; idx++) {
-        const uint p = (use_sel == 1u) ? (uint)sel[idx] : (use_sel == 2u) ? (tok * args.sel_stride + idx) : idx;
+        const uint p = TREE ? (idx < args.pos0 ? idx : args.pos0 + path[idx - args.pos0]) :
+                       (use_sel == 1u) ? (uint)sel[idx] : (use_sel == 2u) ? (tok * args.sel_stride + idx) : idx;
         const uint64_t kvbase = ((uint64_t)p * Hkv + kvh) * D + tiisg * NPT;
         float kv[NPT], vv[NPT];
         if (fp8 == 2u && NPT == 8u) {
@@ -3152,6 +3295,45 @@ kernel void kernel_qwen4_attn_decode(
                                 k_cache_fp8, v_cache_fp8, k_scale, v_scale, args.fp8,
                                 out, part, sgitg, tiisg);
 }
+
+struct ds4_metal_args_qwen4_attn_decode_tree {
+    ds4_metal_args_qwen4_attn_decode one;
+    ds4_metal_qwen4_tree tree;
+};
+
+/* kernel_qwen4_attn_decode, dense, for the rows of a tree. */
+template <uint NPT>
+kernel void kernel_qwen4_attn_decode_tree(
+        constant ds4_metal_args_qwen4_attn_decode_tree & args,
+        device const float   *q,
+        device const float   *gate,
+        device const half    *k_cache,
+        device const half    *v_cache,
+        device float         *out,
+        device float         *part,
+        device const uchar   *k_cache_fp8,
+        device const uchar   *v_cache_fp8,
+        device const half    *k_scale,
+        device const half    *v_scale,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    constant ds4_metal_args_qwen4_attn_decode &one = args.one;
+    const uint split = tgpig.x, kvh = tgpig.y, tok = tgpig.z;
+    if (split >= one.n_splits || kvh >= one.n_head_kv || tok >= one.n_tokens) return;
+    qwen4_attn_decode_tile<NPT, true>(one, split, kvh, tok, one.pos0 + args.tree.depth[tok] + 1, one.n_splits, one.keys_per_split,
+                                      one.n_splits, 0u, q, gate, k_cache, v_cache, (device const int32_t *)q,
+                                      k_cache_fp8, v_cache_fp8, k_scale, v_scale, one.fp8, out, part, sgitg, tiisg,
+                                      args.tree.path[tok]);
+}
+#define QWEN4_ATTN_DECODE_TREE_INST(NPT_) \
+template [[host_name("kernel_qwen4_attn_decode_tree_npt" #NPT_)]] \
+kernel void kernel_qwen4_attn_decode_tree<NPT_>(constant ds4_metal_args_qwen4_attn_decode_tree &, device const float *, \
+        device const float *, device const half *, device const half *, device float *, device float *, device const uchar *, \
+        device const uchar *, device const half *, device const half *, uint3, ushort, ushort);
+QWEN4_ATTN_DECODE_TREE_INST(1)
+QWEN4_ATTN_DECODE_TREE_INST(4)
+QWEN4_ATTN_DECODE_TREE_INST(8)
 
 /* The split count and width the host picks for one row from its key count
  * (keys_per_split is the keys per split before the cap on splits). */
