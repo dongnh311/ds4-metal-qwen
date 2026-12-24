@@ -60861,7 +60861,7 @@ uint32_t ds4_qwen4_kv_shrink_target(uint32_t alloc, uint32_t need, uint32_t init
     X(score) X(tile_max) X(sel_blocks) X(sel_tokens) X(n_sel) X(attn_part) X(attn_flash_part) \
     X(router) X(selected) X(weights) X(mid) X(part) X(sh_gate_logit) \
     X(moe_lists) X(moe_counts) X(moe_tiles) X(sh_gate) X(sh_up) X(sh_mid) X(sh_out) \
-    X(hc_u) X(hc_lo_act) \
+    X(hc_u) X(hc_lo_act) X(hc_lo_planes) \
     X(kc_g) X(vc_g)
 
 typedef struct ds4_qwen4_gpu_graph {
@@ -60894,7 +60894,7 @@ typedef struct ds4_qwen4_gpu_graph {
     ds4_gpu_tensor *attn_flash_part;
     ds4_gpu_tensor *kc_g, *vc_g;  /* P1 gathered selected K/V (contiguous) */
     ds4_gpu_tensor *router, *selected, *weights, *mid, *part, *sh_gate_logit;
-    ds4_gpu_tensor *moe_lists, *moe_counts, *moe_tiles, *sh_gate, *sh_up, *sh_mid, *sh_out, *hc_u, *hc_lo_act;
+    ds4_gpu_tensor *moe_lists, *moe_counts, *moe_tiles, *sh_gate, *sh_up, *sh_mid, *sh_out, *hc_u, *hc_lo_act, *hc_lo_planes;
     ds4_gpu_tensor *logits;
     /* Arena only, grown on demand: one logit row per batch member, the
      * attention rows' cache table (one entry per row and layer) and their
@@ -61643,6 +61643,9 @@ static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_weights *w, uint
     QWEN4_ALLOC(sh_out, T * E);
     QWEN4_ALLOC(hc_u, T * hc_dim);
     QWEN4_ALLOC(hc_lo_act, T * DS4_N_HC_LOWRANK);
+#ifdef DS4_HAS_QWEN4_METAL
+    QWEN4_ALLOC(hc_lo_planes, (uint64_t)DS4_QWEN4_FEW_HC_PLANES * QWEN4_FEW_ROWS * DS4_N_HC_LOWRANK);
+#endif
     g->host_row = xmalloc(T * hc_dim * sizeof(float));
 
 private_state:
@@ -62036,11 +62039,46 @@ static bool qwen4_hc_fast_type(uint32_t type) {
     return type == DS4_TENSOR_F16 || type == DS4_TENSOR_F32 || type == DS4_TENSOR_Q8_0;
 }
 
+#ifdef DS4_HAS_QWEN4_METAL
+/* The verify's merged Q8 passes, on tensor ops only; at two rows the per-row
+ * kernels win. */
+static bool qwen4_few_dense(uint32_t T) {
+    return T >= 3u && ds4_gpu_qwen4_few_rows() && ds4_gpu_tensor_api_available();
+}
+
+/* Up to four Q8_0 products of the verify rows x in one dispatch. */
+static bool qwen4_few_multi(const ds4_model *m, ds4_gpu_tensor *const *out, const ds4_tensor *const *w, uint32_t n,
+                            const ds4_gpu_tensor *x, uint32_t T) {
+    uint64_t off[4];
+    uint32_t rows[4];
+    if (!qwen4_few_dense(T) || n > 4u) return false;
+    for (uint32_t i = 0; i < n; i++) {
+        if (w[i]->type != DS4_TENSOR_Q8_0 || w[i]->dim[0] != w[0]->dim[0]) return false;
+        off[i] = w[i]->abs_offset;
+        rows[i] = (uint32_t)w[i]->dim[1];
+    }
+    return ds4_gpu_qwen4_few_mm_q8_multi_tensor(out, off, rows, n, x, m->map, m->size, T, (uint32_t)w[0]->dim[0]) != 0;
+}
+#endif
+
 /* grouped norm -> low-rank gate -> mixed; inject may be NULL (final mixer) */
 static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
                                const ds4_tensor *norm, const ds4_tensor *down,
                                const ds4_tensor *up, const ds4_tensor *inject, uint32_t T) {
     bool ok;
+#ifdef DS4_HAS_QWEN4_METAL
+    if (qwen4_few_dense(T) && down->type == DS4_TENSOR_Q8_0 && up->type == DS4_TENSOR_Q8_0 &&
+        (!inject || (inject->type == DS4_TENSOR_Q8_0 && inject->abs_offset == down->abs_offset + down->bytes))) {
+        if (!ds4_gpu_qwen4_hc_norm_tensor(g->xn, g->inj, g->R, m->map, m->size, norm->abs_offset, 0, DS4_TENSOR_F32,
+                                          T, DS4_N_EMBD, DS4_N_HC, 0u, DS4_RMS_EPS)) return false;
+        sub_seal(SUB_HC_NORM);
+        ok = ds4_gpu_qwen4_few_hc_tensor(g->mixed, g->inj, g->hc_lo_planes, g->hc_lo_act, g->xn, m->map, m->size,
+                                         down->abs_offset, up->abs_offset, T, DS4_N_EMBD, DS4_N_HC, DS4_N_HC_LOWRANK,
+                                         inject ? DS4_N_HC : 0u) != 0;
+        sub_seal(SUB_HC_MIX);
+        return ok;
+    }
+#endif
     if (inject && !qwen4_hc_fast_type(inject->type)) {
         ok = ds4_gpu_qwen4_hc_norm_tensor(g->xn, g->inj, g->R, m->map, m->size, norm->abs_offset,
                                           0, DS4_TENSOR_F32, T, DS4_N_EMBD, DS4_N_HC, 0u, DS4_RMS_EPS) &&
@@ -62096,11 +62134,19 @@ static bool qwen4_graph_hc_mix(ds4_qwen4_gpu_graph *g, const ds4_model *m,
 static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_layer_weights *l,
                                uint32_t il, uint32_t T) {
     const uint32_t conv_dim = DS4_N_LIN_CONV_DIM;
+    bool projected = false;   /* the four projections of the mixed rows are done */
 #ifdef DS4_HAS_QWEN4_METAL
+    {
+        const ds4_tensor *const w[4] = { l->lin_qkv, l->lin_gate, l->lin_alpha, l->lin_beta };
+        ds4_gpu_tensor *const out[4] = { g->spec_keep ? g->spec_raw[il] : g->qkv, g->z,
+                                         g->spec_keep ? g->spec_ga[il] : g->ga, g->spec_keep ? g->spec_gb[il] : g->gb };
+        projected = qwen4_few_multi(m, out, w, 4u, g->mixed, T);
+    }
     if (g->spec_keep) {   /* the steps below, their inputs kept and the state left as it was */
         ds4_gpu_tensor *raw = g->spec_raw[il], *qkv = g->spec_qkv[il], *ga = g->spec_ga[il], *gb = g->spec_gb[il];
-        return qwen4_gemv(raw, m, l->lin_qkv, g->mixed, T) && qwen4_gemv(g->z, m, l->lin_gate, g->mixed, T) &&
-               qwen4_gemv(ga, m, l->lin_alpha, g->mixed, T) && qwen4_gemv(gb, m, l->lin_beta, g->mixed, T) &&
+        return (projected ||
+                (qwen4_gemv(raw, m, l->lin_qkv, g->mixed, T) && qwen4_gemv(g->z, m, l->lin_gate, g->mixed, T) &&
+                 qwen4_gemv(ga, m, l->lin_alpha, g->mixed, T) && qwen4_gemv(gb, m, l->lin_beta, g->mixed, T))) &&
                ds4_gpu_qwen4_conv_keep_tensor(qkv, raw, g->layer_lin_hist[il], g->snap0_lin_hist[il], m->map, m->size,
                                               l->lin_conv->abs_offset, T, conv_dim, DS4_N_LIN_CONV) &&
                ds4_gpu_qwen4_gdn_prep_tensor(qkv, ga, gb, m->map, m->size, l->lin_a->abs_offset, l->lin_dt_bias->abs_offset,
@@ -62112,7 +62158,7 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
                qwen4_gemv(g->blk, m, l->lin_out, g->lin_o, T);
     }
 #endif
-    bool paired = false;
+    bool paired = projected;
     if (T == 1u && !g->mtp_R && ds4_gpu_qwen4_decode_fusions_enabled() &&
         l->lin_qkv->type == DS4_TENSOR_Q8_0 && l->lin_gate->type == DS4_TENSOR_Q8_0) {
         paired = ds4_gpu_qwen4_q8_pair_tensor(g->qkv, g->z, m->map, m->size,
@@ -62134,8 +62180,8 @@ static bool qwen4_graph_linear(ds4_qwen4_gpu_graph *g, const ds4_model *m, const
                                             DS4_N_EMBD, g->snap_after_first ? g->snap_lin_hist[il] : NULL, 0u,
                                             g->snap_after_second ? g->snap2_lin_hist[il] : NULL, 1u) != 0;
     } else {
-        ok = qwen4_gemv(g->ga, m, l->lin_alpha, g->mixed, T) &&
-             qwen4_gemv(g->gb, m, l->lin_beta, g->mixed, T) &&
+        ok = (projected || (qwen4_gemv(g->ga, m, l->lin_alpha, g->mixed, T) &&
+                            qwen4_gemv(g->gb, m, l->lin_beta, g->mixed, T))) &&
              ds4_gpu_qwen4_conv_stream_tensor(g->qkv, g->layer_lin_hist[il], m->map, m->size, l->lin_conv->abs_offset,
                                               T, conv_dim, DS4_N_LIN_CONV, true) &&
              ds4_gpu_qwen4_gdn_prep_tensor(g->qkv, g->ga, g->gb, m->map, m->size, l->lin_a->abs_offset,
@@ -79849,7 +79895,7 @@ static int qwen4_dflash_cycle(ds4_session *s, int first_token, const qwen4_sampl
     float prob[DFL_PROPOSALS];
     dfl_select(g->dfl_w, g->dfl, first_token, cap - 1u, toks + 1, prob);
     /* ms of a verify of 1..8 rows, and of the rest of a cycle, on an M5 Pro */
-    static const float verify_ms[DFL_ROWS + 1u] = { 0, 15.9f, 17.8f, 20.4f, 23.1f, 24.3f, 25.5f, 26.4f, 27.7f };
+    static const float verify_ms[DFL_ROWS + 1u] = { 0, 15.9f, 17.8f, 19.9f, 22.0f, 23.1f, 24.2f, 25.1f, 26.2f };
     const float rest_ms = 2.8f;
     uint32_t T = 1;
     float best = 1.0f / (verify_ms[1] + rest_ms), expect = 1.0f, path = 1.0f;

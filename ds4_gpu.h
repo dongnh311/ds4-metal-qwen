@@ -382,6 +382,14 @@ bool ds4_gpu_qwen4_few_rows(void);
 int ds4_gpu_qwen4_few_mm_q8_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
                                    const void *model_map, uint64_t model_size, uint64_t weight_offset,
                                    uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
+int ds4_gpu_qwen4_few_mm_q8_multi_tensor(ds4_gpu_tensor *const *out, const uint64_t *weight_offsets,
+                                         const uint32_t *rows, uint32_t n, const ds4_gpu_tensor *x,
+                                         const void *model_map, uint64_t model_size, uint32_t n_tokens, uint32_t in_dim);
+#define DS4_QWEN4_FEW_HC_PLANES 4u
+int ds4_gpu_qwen4_few_hc_tensor(ds4_gpu_tensor *mixed, ds4_gpu_tensor *inj, ds4_gpu_tensor *lo,
+                                ds4_gpu_tensor *lo_act, const ds4_gpu_tensor *xn,
+                                const void *model_map, uint64_t model_size, uint64_t down_offset, uint64_t up_offset,
+                                uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, uint32_t n_rank, uint32_t n_inject);
 /* Speculative rows (Metal): see ds4_metal.m. */
 int ds4_gpu_qwen4_conv_keep_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *history,
                                    ds4_gpu_tensor *next, const void *model_map, uint64_t model_size, uint64_t weight_offset,

@@ -52107,6 +52107,10 @@ enum {
     QWEN4_K_MOE_MID_TILES_IQ4XS,
     QWEN4_K_MOE_DOWN_TILES_Q5K,
     QWEN4_K_MOE_DOWN_TILES_Q6K,
+    QWEN4_K_FEW_MM_Q8_MULTI,
+    QWEN4_K_FEW_HC_DOWN,
+    QWEN4_K_FEW_HC_ACT,
+    QWEN4_K_FEW_HC_UP_MIX,
     QWEN4_K_CONV_KEEP,
     QWEN4_K_HIST_ADVANCE,
     QWEN4_K_DFLASH2_TAP,
@@ -52317,6 +52321,10 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_mid_tiles_iq4xs",
     "kernel_qwen4_moe_down_tiles_q5k",
     "kernel_qwen4_moe_down_tiles_q6k",
+    "kernel_qwen4_few_mm_q8_multi",
+    "kernel_qwen4_few_hc_down",
+    "kernel_qwen4_few_hc_act",
+    "kernel_qwen4_few_hc_up_mix",
     "kernel_qwen4_conv_keep",
     "kernel_qwen4_hist_advance",
     "kernel_dflash2_tap",
@@ -57990,7 +57998,7 @@ static int qwen4_few_mm_q8(qwen4_bind *b, ds4_gpu_tensor *out, const ds4_gpu_ten
         !qwen4_bind_tensor(&b[2], out, (uint64_t)n_tokens * out_rows * sizeof(float), "few mm output")) return 0;
     /* fewer weight tiles leave more simdgroups to split K, at least four blocks each */
     const uint32_t tiles = (out_rows + 31u) / 32u;
-    uint32_t nsg = tiles >= 1024u ? 4u : tiles >= 128u ? 8u : 16u;
+    uint32_t nsg = tiles >= 64u ? 8u : 16u;
     while (nsg > 1u && in_dim / 32u < 4u * nsg) nsg /= 2u;
     return qwen4_dispatch(QWEN4_K_FEW_MM_Q8, &args, sizeof(args), b, 3, MTLSizeMake(tiles, 1, 1),
                           MTLSizeMake(32u * nsg, 1, 1), (NSUInteger)nsg * 8u * 32u * sizeof(float));
@@ -58010,6 +58018,59 @@ int ds4_gpu_qwen4_few_mm_q8_tensor(
            qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, (uint64_t)(in_dim / 32u) * 34u * out_rows,
                              "few mm weight") &&
            qwen4_few_mm_q8(b, out, x, n_tokens, in_dim, out_rows);
+}
+
+/* Up to four products of one input (rows[i] x in_dim, Q8_0) in one dispatch. */
+int ds4_gpu_qwen4_few_mm_q8_multi_tensor(
+        ds4_gpu_tensor *const *out, const uint64_t *weight_offsets, const uint32_t *rows, uint32_t n,
+        const ds4_gpu_tensor *x, const void *model_map, uint64_t model_size, uint32_t n_tokens, uint32_t in_dim) {
+    struct { uint32_t n_tokens, in_dim, row_bytes, pad, rows[4]; } args = { n_tokens, in_dim, in_dim / 32u * 34u, 0, { 0 } };
+    qwen4_bind b[9];
+    uint32_t tiles = 0;
+    if (n == 0 || n > 4u || !qwen4_few_mm_shape_ok(n_tokens, in_dim, 1u) ||
+        !qwen4_bind_tensor(&b[0], x, (uint64_t)n_tokens * in_dim * sizeof(float), "few mm input")) return 0;
+    for (uint32_t i = 0; i < 4u; i++) {
+        if (i >= n) { b[1 + i] = b[1]; b[5 + i] = b[5]; continue; }
+        args.rows[i] = rows[i];
+        tiles += (rows[i] + 31u) / 32u;
+        if (rows[i] == 0 ||
+            !qwen4_bind_weight(&b[1 + i], model_map, model_size, weight_offsets[i], (uint64_t)args.row_bytes * rows[i], "few mm weight") ||
+            !qwen4_bind_tensor(&b[5 + i], out[i], (uint64_t)n_tokens * rows[i] * sizeof(float), "few mm output")) return 0;
+    }
+    uint32_t nsg = 8u;
+    while (nsg > 1u && in_dim / 32u < 4u * nsg) nsg /= 2u;
+    return qwen4_dispatch(QWEN4_K_FEW_MM_Q8_MULTI, &args, sizeof(args), b, 9, MTLSizeMake(tiles, 1, 1),
+                          MTLSizeMake(32u * nsg, 1, 1), (NSUInteger)nsg * 8u * 32u * sizeof(float));
+}
+
+/* The hyper-connection mixer after its norm: down (+ the n_inject rows behind
+ * it), activation, up with the stream mix.  lo holds the down product's
+ * DS4_QWEN4_FEW_HC_PLANES partial sums. */
+int ds4_gpu_qwen4_few_hc_tensor(
+        ds4_gpu_tensor *mixed, ds4_gpu_tensor *inj, ds4_gpu_tensor *lo, ds4_gpu_tensor *lo_act, const ds4_gpu_tensor *xn,
+        const void *model_map, uint64_t model_size, uint64_t down_offset, uint64_t up_offset,
+        uint32_t n_tokens, uint32_t n_embd, uint32_t n_hc, uint32_t n_rank, uint32_t n_inject) {
+    enum { P = DS4_QWEN4_FEW_HC_PLANES };
+    const uint64_t T = n_tokens, dim = (uint64_t)n_embd * n_hc;
+    const struct { uint32_t n_tokens, n_embd, n_hc, n_rank, n_inject, n_planes; } args = { n_tokens, n_embd, n_hc, n_rank, n_inject, P };
+    qwen4_bind w[2], x, bl, ba, bi, bm;
+    if (n_hc != 4u || (n_embd % 256u) != 0 || n_rank == 0 || (n_rank % 32u) != 0 || (n_inject != 0 && n_inject != n_hc) ||
+        !qwen4_few_mm_shape_ok(n_tokens, (uint32_t)dim, n_rank) ||
+        !qwen4_bind_weight(&w[0], model_map, model_size, down_offset, dim / 32u * 34u * (n_rank + n_inject), "hc down") ||
+        !qwen4_bind_weight(&w[1], model_map, model_size, up_offset, (uint64_t)n_rank / 32u * 34u * dim, "hc up") ||
+        !qwen4_bind_tensor(&x, xn, T * dim * sizeof(float), "hc xn") ||
+        !qwen4_bind_tensor(&bl, lo, P * T * n_rank * sizeof(float), "hc lo planes") ||
+        !qwen4_bind_tensor(&ba, lo_act, T * n_rank * sizeof(float), "hc lo act") ||
+        !qwen4_bind_tensor(&bm, mixed, T * n_embd * sizeof(float), "hc mixed") ||
+        !qwen4_bind_tensor(&bi, n_inject ? inj : lo, n_inject ? T * n_hc * DS4_QWEN4_HC_CHUNKS * n_inject * sizeof(float) : 0, "hc inject partials")) return 0;
+    const qwen4_bind down[4] = { w[0], x, bl, bi }, act[2] = { bl, ba }, up[4] = { w[1], ba, x, bm };
+    const uint32_t nsg = 8u, up_nsg = n_rank >= 256u ? 2u : 1u;
+    return qwen4_dispatch(QWEN4_K_FEW_HC_DOWN, &args, sizeof(args), down, 4,
+                          MTLSizeMake((n_rank + n_inject + 31u) / 32u * P, 1, 1), MTLSizeMake(32u * nsg, 1, 1), (NSUInteger)nsg * 256u * sizeof(float)) &&
+           qwen4_dispatch(QWEN4_K_FEW_HC_ACT, &args, sizeof(args), act, 2,
+                          MTLSizeMake((T * n_rank + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1), 0) &&
+           qwen4_dispatch(QWEN4_K_FEW_HC_UP_MIX, &args, sizeof(args), up, 4,
+                          MTLSizeMake(n_embd / 8u, 1, 1), MTLSizeMake(32u * up_nsg, 1, 1), up_nsg * 256u * sizeof(float));
 }
 
 /* The experts of up to eight verify rows, each on the kernel that suits its row
