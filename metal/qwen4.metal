@@ -2955,15 +2955,15 @@ static inline void qwen4_attn_decode_tile(
 
     float qv[QWEN4_ATTN_HPS][NPT];
     float m[QWEN4_ATTN_HPS], l[QWEN4_ATTN_HPS], acc[QWEN4_ATTN_HPS][NPT];
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint g = 0; g < QWEN4_ATTN_HPS; g++) {
         const uint h = kvh * group + g0 + min(g, ng - 1u);
         device const float *qh = q + ((uint64_t)tok * H + h) * D + tiisg * NPT;
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint i = 0; i < NPT; i++) qv[g][i] = qh[i] * args.scale;
         m[g] = -3.0e38f;
         l[g] = 0.0f;
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint i = 0; i < NPT; i++) acc[g][i] = 0.0f;
     }
     for (uint idx = k0; idx < k1; idx++) {
@@ -2977,7 +2977,7 @@ static inline void qwen4_attn_decode_tile(
             const float vsc = (float)v_scale[sidx];
             const uint kw = reinterpret_cast<device const uint *>(k_cache_fp8)[kvbase >> 3];
             const uint vw = reinterpret_cast<device const uint *>(v_cache_fp8)[kvbase >> 3];
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint i = 0; i < NPT; i++) {
                 kv[i] = (float)(half)((float)((int)((kw >> (4u * i)) & 15u) - 8) * ksc);
                 vv[i] = (float)(half)((float)((int)((vw >> (4u * i)) & 15u) - 8) * vsc);
@@ -2987,7 +2987,7 @@ static inline void qwen4_attn_decode_tile(
             const uint64_t sidx = ((uint64_t)p * Hkv + kvh) * (D / 64u) + (tiisg * NPT) / 64u;
             const float ksc = (float)k_scale[sidx];
             const float vsc = (float)v_scale[sidx];
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint i = 0; i < NPT; i++) {
                 kv[i] = (float)(half)(dsv4_e4m3fn_decode(k_cache_fp8[kvbase + i]) * ksc);
                 vv[i] = (float)(half)(dsv4_e4m3fn_decode(v_cache_fp8[kvbase + i]) * vsc);
@@ -2995,27 +2995,27 @@ static inline void qwen4_attn_decode_tile(
         } else {
             device const half *kr = k_cache + kvbase;
             device const half *vr = v_cache + kvbase;
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint i = 0; i < NPT; i++) { kv[i] = (float)kr[i]; vv[i] = (float)vr[i]; }
         }
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint g = 0; g < QWEN4_ATTN_HPS; g++) {
             if (g < ng) {
                 float s = 0.0f;
-#pragma unroll
+#pragma clang loop unroll(full)
                 for (uint i = 0; i < NPT; i++) s += qv[g][i] * kv[i];
                 s = simd_sum(s);
                 const float m_new = max(m[g], s);
                 const float corr = exp(m[g] - m_new);
                 const float w = exp(s - m_new);
                 l[g] = l[g] * corr + w;
-#pragma unroll
+#pragma clang loop unroll(full)
                 for (uint i = 0; i < NPT; i++) acc[g][i] = acc[g][i] * corr + w * vv[i];
                 m[g] = m_new;
             }
         }
     }
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint g = 0; g < QWEN4_ATTN_HPS; g++) {
         if (g >= ng) break;
         const uint h = kvh * group + g0 + g;
@@ -3023,12 +3023,12 @@ static inline void qwen4_attn_decode_tile(
             device float *dst = out + ((uint64_t)tok * H + h) * D + tiisg * NPT;
             device const float *gt = gate + ((uint64_t)tok * H + h) * D + tiisg * NPT;
             const float inv = l[g] > 0.0f ? 1.0f / l[g] : 0.0f;
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint i = 0; i < NPT; i++) dst[i] = acc[g][i] * inv * qwen4_sigmoid(gt[i]);
         } else {
             device float *dst = part + ((((uint64_t)tok * Hkv + kvh) * part_splits + split) * group + g0 + g) * (2u + D);
             if (tiisg == 0) { dst[0] = m[g]; dst[1] = l[g]; }
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint i = 0; i < NPT; i++) dst[2u + tiisg * NPT + i] = acc[g][i];
         }
     }
@@ -3132,19 +3132,19 @@ kernel void kernel_qwen4_attn_merge(
     for (uint s = 0; s < args.n_splits; s++) mm = max(mm, base[s * stride]);
     float ll = 0.0f;
     float o[NPT];
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint i = 0; i < NPT; i++) o[i] = 0.0f;
     for (uint s = 0; s < args.n_splits; s++) {
         device const float *p = base + s * stride;
         const float c = p[1] > 0.0f ? exp(p[0] - mm) : 0.0f;
         ll += p[1] * c;
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint i = 0; i < NPT; i++) o[i] += p[2u + tiisg * NPT + i] * c;
     }
     const float inv = ll > 0.0f ? 1.0f / ll : 0.0f;
     device float *dst = out + ((uint64_t)tok * H + h) * D + tiisg * NPT;
     device const float *gt = gate + ((uint64_t)tok * H + h) * D + tiisg * NPT;
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint i = 0; i < NPT; i++) dst[i] = o[i] * inv * qwen4_sigmoid(gt[i]);
 }
 
@@ -3308,7 +3308,7 @@ kernel void kernel_qwen4_attn_mm(
     simdgroup_float8x8 I;
     simdgroup_load(I, Id, 8, 0, false);
     simdgroup_float8x8 O[16];
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint j = 0; j < 16; j++) O[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     float m_row = -3.0e38f, l_row = 0.0f;
 
@@ -3333,10 +3333,10 @@ kernel void kernel_qwen4_attn_mm(
                 device const uint *vw = reinterpret_cast<device const uint *>(v_cache_fp8) + (row >> 3) + seg * 4u;
                 threadgroup half *kd = Ks + key * D + seg * 32u;
                 threadgroup half *vd = Vs + key * D + seg * 32u;
-#pragma unroll
+#pragma clang loop unroll(full)
                 for (uint w = 0; w < 4u; w++) {
                     const uint ka = p >= 0 ? kw[w] : 0x88888888u, va = p >= 0 ? vw[w] : 0x88888888u;
-#pragma unroll
+#pragma clang loop unroll(full)
                     for (uint b = 0; b < 8u; b++) {
                         kd[w * 8u + b] = (half)((float)((int)((ka >> (4u * b)) & 15u) - 8) * ksc);
                         vd[w * 8u + b] = (half)((float)((int)((va >> (4u * b)) & 15u) - 8) * vsc);
@@ -3351,7 +3351,7 @@ kernel void kernel_qwen4_attn_mm(
                 device const uchar *vb = v_cache_fp8 + row + seg * 32u;
                 threadgroup half *kd = Ks + key * D + seg * 32u;
                 threadgroup half *vd = Vs + key * D + seg * 32u;
-#pragma unroll
+#pragma clang loop unroll(full)
                 for (uint u = 0; u < 32u; u++) {
                     kd[u] = p >= 0 ? (half)(dsv4_e4m3fn_decode(kb[u]) * ksc) : (half)0.0h;
                     vd[u] = p >= 0 ? (half)(dsv4_e4m3fn_decode(vb[u]) * vsc) : (half)0.0h;
@@ -3361,7 +3361,7 @@ kernel void kernel_qwen4_attn_mm(
             device const uint4 *vr = (device const uint4 *)(v_cache + row) + seg * 4;
             threadgroup uint4 *kd = (threadgroup uint4 *)(Ks + key * D) + seg * 4;
             threadgroup uint4 *vd = (threadgroup uint4 *)(Vs + key * D) + seg * 4;
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint u = 0; u < 4; u++) { kd[u] = p >= 0 ? kr[u] : uint4(0u); vd[u] = p >= 0 ? vr[u] : uint4(0u); }
             }
         }
@@ -3369,11 +3369,11 @@ kernel void kernel_qwen4_attn_mm(
 
         /* scores of this row tile against key half dh, four independent chains */
         simdgroup_float8x8 S[4];
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint i = 0; i < 4; i++) S[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint kk = 0; kk < 8; kk++) {
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint i = 0; i < 4; i++) {
                 simdgroup_half8x8 Qt, Kt;
                 simdgroup_load(Qt, Qs + (rt * 8) * D + (kk * 4 + i) * 8, D, 0, false);
@@ -3381,7 +3381,7 @@ kernel void kernel_qwen4_attn_mm(
                 simdgroup_multiply_accumulate(S[i], Qt, Kt, S[i]);
             }
         }
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint i = 1; i < 4; i++) simdgroup_multiply_accumulate(S[0], I, S[i], S[0]);
         simdgroup_store(S[0], Sx[rt][dh], 8, 0, false);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3389,7 +3389,7 @@ kernel void kernel_qwen4_attn_mm(
         float sv[4], pv[4];
         bool valid[4];
         float mx = -3.0e38f;
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint c = 0; c < 4; c++) {
             const uint key = lc + c;
             valid[c] = kpos[key] >= 0;
@@ -3401,7 +3401,7 @@ kernel void kernel_qwen4_attn_mm(
         const float m_new = max(m_row, mx);
         const float corr = exp(m_row - m_new);
         float rs = 0.0f;
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint c = 0; c < 4; c++) {
             pv[c] = valid[c] ? exp(sv[c] - m_new) : 0.0f;
             rs += pv[c];
@@ -3419,13 +3419,13 @@ kernel void kernel_qwen4_attn_mm(
         if (rescale) {
             simdgroup_float8x8 Dm;
             simdgroup_load(Dm, Dg[sgitg], 8, 0, false);
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint j = 0; j < 16; j++) { simdgroup_float8x8 t; simdgroup_multiply(t, Dm, O[j]); O[j] = t; }
         }
         simdgroup_half8x8 P0, P1;
         simdgroup_load(P0, Ps[sgitg], 16, 0, false);
         simdgroup_load(P1, Ps[sgitg] + 8, 16, 0, false);
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint j = 0; j < 16; j++) {
             simdgroup_half8x8 V0, V1;
             simdgroup_load(V0, Vs + dh * 128 + j * 8, D, 0, false);
@@ -3444,7 +3444,7 @@ kernel void kernel_qwen4_attn_mm(
         simdgroup_float8x8 Dm;
         simdgroup_load(Dm, Dg[sgitg], 8, 0, false);
         threadgroup float *Osc = (threadgroup float *)KV + (rt * 8) * D + dh * 128;
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint j = 0; j < 16; j++) {
             simdgroup_float8x8 t;
             simdgroup_multiply(t, Dm, O[j]);
@@ -5085,28 +5085,28 @@ static inline void qwen4_moe_mid_q4k_pass(
         uint64_t ebase, uint row0, uint nb, uint group, uint l, uint shift, ushort tiisg) {
     device const float *xs[NJ];
     uint pairs[NJ];
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint j = 0; j < NJ; j++) {
         pairs[j] = (uint)list[j];
         xs[j] = x + (uint64_t)(pairs[j] / args.n_slots) * args.in_dim;
     }
     float sg_[NJ][NR], su_[NJ][NR];
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint j = 0; j < NJ; j++) {
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint r = 0; r < NR; r++) { sg_[j][r] = 0.0f; su_[j][r] = 0.0f; }
     }
     for (uint ib = 0; ib < nb; ib++) {
         const uint yo = ib * 256 + group * 32 + l;
         float y[NJ][8];
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint j = 0; j < NJ; j++) {
             const float4 ya = *(device const float4 *)(xs[j] + yo);
             const float4 yb = *(device const float4 *)(xs[j] + yo + 4);
             y[j][0] = ya.x; y[j][1] = ya.y; y[j][2] = ya.z; y[j][3] = ya.w;
             y[j][4] = yb.x; y[j][5] = yb.y; y[j][6] = yb.z; y[j][7] = yb.w;
         }
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint r = 0; r < NR; r++) {
             if (row0 + r >= args.out_rows) break;
             const uint64_t off = ebase + (uint64_t)(row0 + r) * args.row_bytes + (uint64_t)ib * 144;
@@ -5134,13 +5134,13 @@ static inline void qwen4_moe_mid_q4k_pass(
 #undef QWEN4_Q4K_SCB
             const float dsg = dg * (float)sg, dmin_g = dmg * (float)mg;
             const float dsu = du * (float)su, dmin_u = dmu * (float)mu;
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint i = 0; i < 8; i++) {
                 const uint qgi = ((i < 4u ? qg2.x : qg2.y) >> (8u * (i & 3u))) & 0xFFu;
                 const uint qui = ((i < 4u ? qu2.x : qu2.y) >> (8u * (i & 3u))) & 0xFFu;
                 const float wg = dsg * (float)((qgi >> shift) & 0xFu) - dmin_g;
                 const float wu = dsu * (float)((qui >> shift) & 0xFu) - dmin_u;
-#pragma unroll
+#pragma clang loop unroll(full)
                 for (uint j = 0; j < NJ; j++) {
                     sg_[j][r] += wg * y[j][i];
                     su_[j][r] += wu * y[j][i];
@@ -5148,10 +5148,10 @@ static inline void qwen4_moe_mid_q4k_pass(
             }
         }
     }
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint r = 0; r < NR; r++) {
         if (row0 + r >= args.out_rows) break;
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint j = 0; j < NJ; j++) {
             const float g = simd_sum(sg_[j][r]);
             const float u = simd_sum(su_[j][r]);
@@ -6115,7 +6115,9 @@ template [[host_name("kernel_qwen4_moe_down_q6k_nr4")]] kernel void kernel_qwen4
  * decoded once per pass instead of once per token.  A lane owns a whole
  * 32-element group of a block, so the group's scale is decoded once, not once
  * per eight elements; the codes stay integers and the scale and offset apply
- * to the group's sums (two halves of 16: Q6_K scales those apart). */
+ * to the group's sums (two halves of 16: Q6_K scales those apart).
+ * Devices with tensor ops take kernel_qwen4_moe_mid_tiles instead, which runs
+ * these passes for the experts of one or two rows. */
 template <uint TYPE> constexpr constant uint qwen4_grp_block = TYPE == 12u ? 144u : TYPE == 13u ? 176u : TYPE == 14u ? 210u : 136u;
 
 /* x: the two halves' scales, m: what the group's activation sum subtracts */
@@ -6145,14 +6147,19 @@ static inline void qwen4_grp_scales(device const uchar *b, uint g, thread float2
     }
 }
 
-/* codes of elements h * 16 + c * 8 .. + 7 of group g */
+/* Codes of elements h * 16 + c * 8 .. + 7 of group g, the even ones in ev and
+ * the odd ones in od.  A K-quant code stays where the masks leave it, in the
+ * low bits of a half: a subnormal worth exactly 2^-24 times the code, which
+ * needs no conversion (the callers' scales carry the 2^24; the trick is
+ * Splash's, github.com/incoai/splash, Apache-2.0).  IQ4_XS gives its values. */
+#define QWEN4_CODE_ONE 0x1p24f
 template <uint TYPE>
-static inline void qwen4_grp_codes(device const uchar *b, uint g, uint h, uint c, thread float4 &qa, thread float4 &qb) {
+static inline void qwen4_grp_codes(device const uchar *b, uint g, uint h, uint c, thread half4 &ev, thread half4 &od) {
     if (TYPE == 23u) {
         const uint2 q = (*(device const uint2 *)(b + 8u + 16u * g + 8u * c) >> (4u * h)) & 0x0F0F0F0Fu;
         const uchar4 u = as_type<uchar4>(q.x), v = as_type<uchar4>(q.y);
-        qa = float4(ds4_metal_kvalues_iq4nl[u.x], ds4_metal_kvalues_iq4nl[u.y], ds4_metal_kvalues_iq4nl[u.z], ds4_metal_kvalues_iq4nl[u.w]);
-        qb = float4(ds4_metal_kvalues_iq4nl[v.x], ds4_metal_kvalues_iq4nl[v.y], ds4_metal_kvalues_iq4nl[v.z], ds4_metal_kvalues_iq4nl[v.w]);
+        ev = half4(ds4_metal_kvalues_iq4nl[u.x], ds4_metal_kvalues_iq4nl[u.z], ds4_metal_kvalues_iq4nl[v.x], ds4_metal_kvalues_iq4nl[v.z]);
+        od = half4(ds4_metal_kvalues_iq4nl[u.y], ds4_metal_kvalues_iq4nl[u.w], ds4_metal_kvalues_iq4nl[v.y], ds4_metal_kvalues_iq4nl[v.w]);
         return;
     }
     const uint l = 16u * h + 8u * c;
@@ -6166,8 +6173,8 @@ static inline void qwen4_grp_codes(device const uchar *b, uint g, uint h, uint c
         q = (*(device const uint2 *)(b + (TYPE == 13u ? 48u : 16u) + 32u * (g >> 1) + l) >> (4u * (g & 1u))) & 0x0F0F0F0Fu;
         if (TYPE == 13u) q |= ((*(device const uint2 *)(b + 16u + l) >> g) & 0x01010101u) << 4;
     }
-    qa = float4(as_type<uchar4>(q.x));
-    qb = float4(as_type<uchar4>(q.y));
+    ev = as_type<half4>(q & 0x00FF00FFu);
+    od = as_type<half4>((q >> 8) & 0x00FF00FFu);
 }
 
 /* NW weight rows (at wr[]) times NJ activation rows (at xs[]) over the lane's
@@ -6177,37 +6184,41 @@ static inline void qwen4_grp_dot(thread device const uchar * const *wr, thread d
                                  uint g, uint nb, uint step, thread float (&acc)[NJ][NW]) {
     for (uint ib = 0; ib < nb; ib += step) {
         float2 sc[NW], m[NW];
-#pragma unroll
-        for (uint r = 0; r < NW; r++) qwen4_grp_scales<TYPE>(wr[r] + ib * qwen4_grp_block<TYPE>, g, sc[r], m[r]);
-#pragma unroll
+#pragma clang loop unroll(full)
+        for (uint r = 0; r < NW; r++) {
+            qwen4_grp_scales<TYPE>(wr[r] + ib * qwen4_grp_block<TYPE>, g, sc[r], m[r]);
+            if (TYPE != 23u) sc[r] *= QWEN4_CODE_ONE;
+        }
+#pragma clang loop unroll(full)
         for (uint h = 0; h < 2u; h++) {
             float sq[NJ][NW], sx[NJ];
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint j = 0; j < NJ; j++) {
                 sx[j] = 0.0f;
-#pragma unroll
+#pragma clang loop unroll(full)
                 for (uint r = 0; r < NW; r++) sq[j][r] = 0.0f;
             }
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint c = 0; c < 2u; c++) {
-                float4 ya[NJ], yb[NJ];
-#pragma unroll
+                float4 xe[NJ], xo[NJ];
+#pragma clang loop unroll(full)
                 for (uint j = 0; j < NJ; j++) {
                     device const float4 *y = (device const float4 *)(xs[j] + ib * 256u + 16u * h + 8u * c);
-                    ya[j] = y[0]; yb[j] = y[1];
-                    if (TYPE != 23u) sx[j] += dot(ya[j], float4(1.0f)) + dot(yb[j], float4(1.0f));
+                    const float4 y0 = y[0], y1 = y[1];
+                    xe[j] = float4(y0.xz, y1.xz); xo[j] = float4(y0.yw, y1.yw);
+                    if (TYPE != 23u) sx[j] += dot(xe[j] + xo[j], float4(1.0f));
                 }
-#pragma unroll
+#pragma clang loop unroll(full)
                 for (uint r = 0; r < NW; r++) {
-                    float4 qa, qb;
-                    qwen4_grp_codes<TYPE>(wr[r] + ib * qwen4_grp_block<TYPE>, g, h, c, qa, qb);
-#pragma unroll
-                    for (uint j = 0; j < NJ; j++) sq[j][r] += dot(qa, ya[j]) + dot(qb, yb[j]);
+                    half4 ev, od;
+                    qwen4_grp_codes<TYPE>(wr[r] + ib * qwen4_grp_block<TYPE>, g, h, c, ev, od);
+#pragma clang loop unroll(full)
+                    for (uint j = 0; j < NJ; j++) sq[j][r] += dot(float4(ev), xe[j]) + dot(float4(od), xo[j]);
                 }
             }
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint j = 0; j < NJ; j++)
-#pragma unroll
+#pragma clang loop unroll(full)
                 for (uint r = 0; r < NW; r++) {
                     acc[j][r] += sc[r][h] * sq[j][r];
                     if (TYPE != 23u) acc[j][r] -= m[r][h] * sx[j];
@@ -6216,32 +6227,32 @@ static inline void qwen4_grp_dot(thread device const uchar * const *wr, thread d
     }
 }
 
-template <uint TYPE, uint NR, uint NJ>
+template <uint TYPE, uint NR, uint NJ, typename ARGS>
 static inline void qwen4_moe_mid_grp_pass(
-        constant ds4_metal_args_qwen4_moe & args, device const char *gate_base, device const char *up_base,
+        constant ARGS & args, device const char *gate_base, device const char *up_base,
         device const float *x, device float *mid, device const int32_t *list, uint64_t ebase, uint row0, ushort lane) {
     device const float *xs[NJ];
     device const uchar *wr[2 * NR];
     uint pairs[NJ];
     float acc[NJ][2 * NR];
     const uint g = lane % 8u, b0 = lane / 8u, nb = args.in_dim / 256u;   /* a multiple of four blocks */
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint j = 0; j < NJ; j++) {
         pairs[j] = (uint)list[j];
         xs[j] = x + (uint64_t)(pairs[j] / args.n_slots) * args.in_dim + b0 * 256u + g * 32u;
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint r = 0; r < 2 * NR; r++) acc[j][r] = 0.0f;
     }
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint r = 0; r < NR; r++) {
         const uint64_t off = ebase + (uint64_t)(row0 + r) * args.row_bytes + b0 * qwen4_grp_block<TYPE>;
         wr[2 * r] = (device const uchar *)(gate_base + off);
         wr[2 * r + 1] = (device const uchar *)(up_base + off);
     }
     qwen4_grp_dot<TYPE, 2 * NR, NJ>(wr, xs, g, nb, 4u, acc);
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint j = 0; j < NJ; j++) {
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint r = 0; r < NR; r++) {
             const float ga = simd_sum(acc[j][2 * r]), u = simd_sum(acc[j][2 * r + 1]);
             if (lane == 0) mid[(uint64_t)pairs[j] * args.out_rows + row0 + r] = qwen4_silu(ga) * u;
@@ -6251,9 +6262,9 @@ static inline void qwen4_moe_mid_grp_pass(
 
 /* K is two blocks here: sixteen lanes hold a row's groups, so the two halves
  * of the simdgroup take NR / 2 rows each and one reduction serves both. */
-template <uint TYPE, uint NR, uint NJ>
+template <uint TYPE, uint NR, uint NJ, typename ARGS>
 static inline void qwen4_moe_down_grp_pass(
-        constant ds4_metal_args_qwen4_moe & args, device const char *down_base,
+        constant ARGS & args, device const char *down_base,
         device const float *mid, device float *part, device const int32_t *list, uint64_t ebase, uint row0, ushort lane) {
     constexpr uint NH = NR / 2;
     device const float *ms[NJ];
@@ -6261,20 +6272,20 @@ static inline void qwen4_moe_down_grp_pass(
     uint pairs[NJ];
     float acc[NJ][NH];
     const uint g = lane % 8u, b0 = (lane / 8u) & 1u, half_row = (lane / 16u) * NH;
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint j = 0; j < NJ; j++) {
         pairs[j] = (uint)list[j];
         ms[j] = mid + (uint64_t)pairs[j] * args.in_dim + b0 * 256u + g * 32u;
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint r = 0; r < NH; r++) acc[j][r] = 0.0f;
     }
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint r = 0; r < NH; r++)
         wr[r] = (device const uchar *)(down_base + ebase + (uint64_t)(row0 + half_row + r) * args.row_bytes + b0 * qwen4_grp_block<TYPE>);
     qwen4_grp_dot<TYPE, NH, NJ>(wr, ms, g, args.in_dim / 256u, 2u, acc);
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint j = 0; j < NJ; j++) {
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint r = 0; r < NH; r++) {
             float v = quad_sum(acc[j][r]);
             v += simd_shuffle_xor(v, 4);
@@ -6470,7 +6481,7 @@ static inline void qwen4_moe_down_mxfp4_pass(
 #pragma clang fp contract(off)
     uint pairs[NJ];
     device const float *ms[NJ];
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint j = 0; j < NJ; j++) {
         pairs[j] = (uint)list[j];
         ms[j] = mid + (uint64_t)pairs[j] * args.in_dim;
@@ -6482,7 +6493,7 @@ static inline void qwen4_moe_down_mxfp4_pass(
     device const uchar *rowa = (device const uchar *)(down_base + ebase + (uint64_t)row0 * args.row_bytes);
     device const uchar *rowb = rowa + (two ? args.row_bytes : 0u);
     float acca[NJ], accb[NJ];
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint j = 0; j < NJ; j++) { acca[j] = 0.0f; accb[j] = 0.0f; }
     uint ib = ix;
     for (; ib + 12u < nb; ib += 16u) {
@@ -6500,7 +6511,7 @@ static inline void qwen4_moe_down_mxfp4_pass(
         const uint pb1 = c1[1 + it * 2u], qb1 = c1[2 + it * 2u];
         const uint pb2 = c2[1 + it * 2u], qb2 = c2[2 + it * 2u];
         const uint pb3 = c3[1 + it * 2u], qb3 = c3[2 + it * 2u];
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint j = 0; j < NJ; j++) {
             device const float *y0 = ms[j] + ib * 32u + it * 2u;
             device const float *y1 = y0 + 128u, *y2 = y0 + 256u, *y3 = y0 + 384u;
@@ -6524,7 +6535,7 @@ static inline void qwen4_moe_down_mxfp4_pass(
         const uchar ea0 = a0[0], eb0 = c0[0];
         const uint pa0 = a0[1 + it * 2u], qa0 = a0[2 + it * 2u];
         const uint pb0 = c0[1 + it * 2u], qb0 = c0[2 + it * 2u];
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint j = 0; j < NJ; j++) {
             device const float *y0 = ms[j] + ib * 32u + it * 2u;
             const float y0a = y0[0], y0b = y0[1], y0c = y0[16], y0d = y0[17];
@@ -6532,7 +6543,7 @@ static inline void qwen4_moe_down_mxfp4_pass(
             QWEN4_MXFP4_PF_ACC_TO(accb[j], eb0, pb0, qb0, y0a, y0b, y0c, y0d);
         }
     }
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint j = 0; j < NJ; j++) {
         const float va = simd_sum(acca[j]);
         const float vb = simd_sum(accb[j]);
@@ -7165,7 +7176,7 @@ static inline qwen4_raw16 qwen4_load_raw16(device const char *row, uint b, uint 
         r.q.x = (uint)blk[34 + 4 * ib32 + q0] | ((uint)blk[34 + 4 * ib32 + q0 + 1] << 8);
     } else {
         device const uchar *blk = (device const uchar *)(row + (uint64_t)b * 17);
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint i = 0; i < 17; i++) r.m[i] = blk[i];
     }
     return r;
@@ -7607,14 +7618,14 @@ kernel void kernel_qwen4_moe_mm_mid_nax_t(
         const uint n_tile = min((uint)NR1, work_count - tile * NR1);
         auto cG = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA_g), float>();
         auto cU = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA_u), float>();
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cG.get_capacity(); ++i) { if (cG.is_valid_element(i)) cG[i] = 0.0f; }
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cU.get_capacity(); ++i) { if (cU.is_valid_element(i)) cU[i] = 0.0f; }
         device const XT *xr[NB];
         threadgroup BT *bdst[NB];
         threadgroup half *rdst[NB];
-#pragma unroll
+#pragma clang loop unroll(full)
         for (int b = 0; b < NB; b++) {
             const uint item = (uint)tid + (uint)b * 128u, tok = item / 4u, kq = item % 4u;
             const int pair = tok < n_tile ? list[t0 + tok] : -1;
@@ -7650,7 +7661,7 @@ kernel void kernel_qwen4_moe_mm_mid_nax_t(
                 if (raw && !skip_w && kb + 1 < nk) { rg = qwen4_load_raw16(grow, kb + 1, aq * 2, type, args.in_dim, down_trimmed); ru = qwen4_load_raw16(urow, kb + 1, aq * 2, type, args.in_dim, down_trimmed); }
             }
             const bool skip_b = (args.skip_mma & 4u) != 0u;
-#pragma unroll
+#pragma clang loop unroll(full)
             for (int b = 0; b < (skip_b ? 0 : NB); b++) {
                 if constexpr (COMP) {
                     /* stage xh and the residual xr: x = xh + xr to ~2^-22 relative */
@@ -7685,7 +7696,7 @@ kernel void kernel_qwen4_moe_mm_mid_nax_t(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cG.get_capacity(); ++i) { if (cG.is_valid_element(i)) cG[i] = qwen4_silu(cG[i]) * cU[i]; }
         {
             auto tC = tensor(Cs, dextents<int32_t, 2>(NR0, NR1));
@@ -7771,13 +7782,13 @@ kernel void kernel_qwen4_moe_mm_down_nax_t(
         const uint t0 = work_start + tile * NR1;
         const uint n_tile = min((uint)NR1, work_count - tile * NR1);
         auto cT = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint16_t i = 0; i < cT.get_capacity(); ++i) { if (cT.is_valid_element(i)) cT[i] = 0.0f; }
         device const XT *mr[NB];
         device const half *rr[NB];
         threadgroup XT *bdst[NB];
         threadgroup half *rdst[NB];
-#pragma unroll
+#pragma clang loop unroll(full)
         for (int b = 0; b < NB; b++) {
             const uint item = (uint)tid + (uint)b * 128u, tok = item / 4u, kq = item % 4u;
             const int pair = tok < n_tile ? list[t0 + tok] : -1;
@@ -7805,7 +7816,7 @@ kernel void kernel_qwen4_moe_mm_down_nax_t(
                 if (raw && !skip_w && kb + 1 < nk) rd = qwen4_load_raw16(drow, kb + 1, aq * 2, type, args.in_dim, down_trimmed);
             }
             const bool skip_b = (args.skip_mma & 4u) != 0u;
-#pragma unroll
+#pragma clang loop unroll(full)
             for (int b = 0; b < (skip_b ? 0 : NB); b++) {
                 if constexpr (COMP) {
                     /* stage the half operand and its residual separately */
@@ -7916,9 +7927,65 @@ QWEN4_DENSE_NAX("q5_0", 6, 22, 2)
  * sums take the row's scale in fp32 before they accumulate: folding the scale
  * into half weights rounds them, and projections with outlier activations
  * (4096 -> 2048) then moved the logits by up to 0.8.  The op takes 16 rows;
- * the upper eight carry what rounding the activations to half dropped. */
+ * the upper eight carry what rounding the activations to half dropped.  The
+ * activations go in divided by 64, so that magnitudes up to 4e6 stay finite
+ * as halves; the scales give the factor back. */
 struct ds4_metal_args_qwen4_few_mm { uint32_t n_tokens, in_dim, out_rows, row_bytes; };
 #define QWEN4_FEW_UNROLL _Pragma("clang loop unroll(full)")
+#define QWEN4_FEW_RES 2048.0f    /* keeps the residuals normal halves */
+#define QWEN4_FEW_SHRINK 64.0f
+/* four activations and their residuals as the op's left operand */
+#define QWEN4_FEW_SET_LEFT(CA_, X_) { \
+    const float4 f_ = (X_) * (1.0f / QWEN4_FEW_SHRINK); \
+    const half4 v_ = half4(f_), d_ = half4((f_ - float4(v_)) * QWEN4_FEW_RES); \
+    QWEN4_FEW_UNROLL for (ushort i_ = 0; i_ < 4; i_++) { CA_[i_] = v_[i_]; CA_[4 + i_] = d_[i_]; } }
+
+/* The lane's place in the operands. */
+#define QWEN4_FEW_COORD \
+    const ushort qid = lane >> 2, cy = (qid & 4) | ((lane >> 1) & 3), cx = ((qid & 2) | (lane & 1)) * 4;
+
+/* A simdgroup's sums over blocks b0, b0 + step, ... of K for the 32 rows from w
+ * on (rows of them exist).  xr is token row cy's activations from column cx on;
+ * acc[i] is row cy's sum for weight row cx + i, acc[4 + i] for 16 + cx + i. */
+static inline void qwen4_few_q8_walk(
+        device const uchar *w, uint row_bytes, uint rows, uint n_block, uint b0, uint step,
+        device const float *xr, ushort cx, ushort cy, thread float (&acc)[8]) {
+    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cc = op.template get_destination_cooperative_tensor<decltype(ca), decltype(cb), float>();
+    device const uchar *wr[4], *sr[8];   /* the lane's operand rows; the rows its sums belong to */
+QWEN4_FEW_UNROLL
+    for (ushort j = 0; j < 4; j++) wr[j] = w + (uint64_t)min(cy + 8u * j, rows - 1u) * row_bytes;
+QWEN4_FEW_UNROLL
+    for (ushort i = 0; i < 8; i++) {
+        sr[i] = w + (uint64_t)min(16u * (i >> 2) + cx + (i & 3u), rows - 1u) * row_bytes;
+        acc[i] = 0.0f;
+    }
+    for (uint ib = b0; ib < n_block; ib += step) {
+QWEN4_FEW_UNROLL
+        for (ushort i = 0; i < 16; i++) cc[i] = 0.0f;
+QWEN4_FEW_UNROLL
+        for (ushort half_block = 0; half_block < 2; half_block++) {
+QWEN4_FEW_UNROLL
+            for (ushort j = 0; j < 4; j++) {
+                const half4 q = half4(char4(*(device const packed_char4 *)(wr[j] + ib * 34u + 2u + 16u * half_block + cx)));
+QWEN4_FEW_UNROLL
+                for (ushort i = 0; i < 4; i++) cb[4 * j + i] = q[i];
+            }
+            QWEN4_FEW_SET_LEFT(ca, *(device const float4 *)(xr + ib * 32u + 16u * half_block))
+            op.run(ca, cb, cc);
+        }
+QWEN4_FEW_UNROLL
+        for (ushort i = 0; i < 8; i++) {
+            const float scale = (float)(*(device const half *)(sr[i] + ib * 34u)) * QWEN4_FEW_SHRINK;
+            const ushort e = i + (i & 4);    /* rows cy; their residuals four on */
+            acc[i] += scale * (cc[e] + cc[e + 4] * (1.0f / QWEN4_FEW_RES));
+        }
+    }
+}
 
 kernel void kernel_qwen4_few_mm_q8(
         constant ds4_metal_args_qwen4_few_mm & args,
@@ -7930,61 +7997,17 @@ kernel void kernel_qwen4_few_mm_q8(
         ushort3 ntg  [[threads_per_threadgroup]],
         ushort lane  [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    constexpr float RES = 2048.0f;       /* keeps the residuals normal halves */
     const uint row0 = tgpig.x * 32u, nsg = ntg.x / 32u, T = args.n_tokens;
     if (row0 >= args.out_rows) return;
-    const ushort qid = lane >> 2;
-    const ushort cy = (qid & 4) | ((lane >> 1) & 3), cx = ((qid & 2) | (lane & 1)) * 4;
-    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
-                                              matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<desc, execution_simdgroup> op;
-    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto cc = op.template get_destination_cooperative_tensor<decltype(ca), decltype(cb), float>();
-    float acc[16];
-QWEN4_FEW_UNROLL
-    for (ushort i = 0; i < 16; i++) acc[i] = 0.0f;
-
-    device const uchar *wr[4], *sr[8];   /* the lane's operand rows; the rows its sums belong to */
-QWEN4_FEW_UNROLL
-    for (ushort j = 0; j < 4; j++)
-        wr[j] = w + (uint64_t)min(row0 + cy + 8u * j, args.out_rows - 1u) * args.row_bytes;
-QWEN4_FEW_UNROLL
-    for (ushort j = 0; j < 8; j++)
-        sr[j] = w + (uint64_t)min(row0 + 16u * (j >> 2) + cx + (j & 3u), args.out_rows - 1u) * args.row_bytes;
-    device const float *xr = x + (uint64_t)min((uint)cy, T - 1u) * args.in_dim + cx;
-
-    const uint nb = args.in_dim / 32u;
-    for (uint ib = sgitg; ib < nb; ib += nsg) {
-QWEN4_FEW_UNROLL
-        for (ushort i = 0; i < 16; i++) cc[i] = 0.0f;
-QWEN4_FEW_UNROLL
-        for (ushort half_block = 0; half_block < 2; half_block++) {
-QWEN4_FEW_UNROLL
-            for (ushort j = 0; j < 4; j++) {
-                const half4 q = half4(char4(*(device const packed_char4 *)(wr[j] + ib * 34u + 2u + 16u * half_block + cx)));
-QWEN4_FEW_UNROLL
-                for (ushort i = 0; i < 4; i++) cb[4 * j + i] = q[i];
-            }
-            const float4 f = *(device const float4 *)(xr + ib * 32u + 16u * half_block);
-            const half4 v = half4(f), d = half4((f - float4(v)) * RES);
-QWEN4_FEW_UNROLL
-            for (ushort i = 0; i < 4; i++) { ca[i] = v[i]; ca[4 + i] = d[i]; }
-            op.run(ca, cb, cc);
-        }
-QWEN4_FEW_UNROLL
-        for (ushort j = 0; j < 8; j++) {
-            const float s = (float)(*(device const half *)(sr[j] + ib * 34u));
-            const ushort e = 8 * (j >> 2) + (j & 3);
-            acc[e] += s * cc[e];
-            acc[e + 4] += s * cc[e + 4];
-        }
-    }
+    QWEN4_FEW_COORD
+    float acc[8];
+    qwen4_few_q8_walk(w + (uint64_t)row0 * args.row_bytes, args.row_bytes, args.out_rows - row0, args.in_dim / 32u, sgitg, nsg,
+                      x + (uint64_t)min((uint)cy, T - 1u) * args.in_dim + cx, cx, cy, acc);
     threadgroup float *own = parts + ((uint)sgitg * 8u + cy) * 32u + cx;
 QWEN4_FEW_UNROLL
     for (ushort i = 0; i < 4; i++) {
-        own[i] = acc[i] + acc[4 + i] * (1.0f / RES);
-        own[16 + i] = acc[8 + i] + acc[12 + i] * (1.0f / RES);
+        own[i] = acc[i];
+        own[16 + i] = acc[4 + i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint e = (uint)sgitg * 32u + lane; e < T * 32u; e += ntg.x) {
@@ -7995,6 +8018,377 @@ QWEN4_FEW_UNROLL
         out[(uint64_t)(e / 32u) * args.out_rows + r] = v;
     }
 }
+
+/* Verify rows over their distinct experts (kernel_qwen4_moe_mid_grp's job) with
+ * each expert on the kernel that suits its row count.  An expert of more than
+ * QWEN4_TILE_ROW_MAX rows runs tensor tiles of 32 weight rows by up to eight
+ * token rows, whose time hardly grows with the token rows; the others keep the
+ * row passes above, which one or two rows leave close to the plain weight read.
+ * Both kinds, and the Q8_0 shared expert, share one dispatch: the list
+ * build orders the tensor experts first and counts the threadgroups there is
+ * work for; the grid is the most the rows can need, and what lies past the
+ * count returns at once. */
+#define QWEN4_TILE_ROW_MAX 2u
+#define QWEN4_TILE_TOKS 8u
+#define QWEN4_TILE_SG 8u          /* simdgroups per threadgroup */
+#define QWEN4_TILE_CHUNKS 4u      /* row experts: stretches of rows a threadgroup takes, so that fewer stay empty */
+
+struct ds4_metal_args_qwen4_moe_tiles {
+    uint32_t n_tokens, n_slots;
+    uint32_t in_dim, out_rows;    /* of the dispatch's matrices; the build takes gate/up's */
+    uint32_t down_rows;           /* build: rows of the down matrices */
+    uint32_t n_total_expert;
+    uint32_t has_shared;          /* the shared expert's Q8_0 tiles run ahead of the routed ones */
+    uint32_t row_bytes;           /* of the routed rows */
+    uint64_t expert_bytes;
+};
+
+struct qwen4_moe_tile { int32_t expert; uint32_t first, count; };   /* expert < 0: rows without a route, zeros */
+
+struct qwen4_moe_tile_table {
+    uint32_t mid_groups, down_groups;   /* threadgroups with work in the two dispatches */
+    uint32_t n_tensor, n;
+    int32_t pairs[QWEN4_TILE_TOKS * QWEN4_ROUTER_MAX_USED];         /* token * n_slots + slot, by expert */
+    qwen4_moe_tile tiles[QWEN4_TILE_TOKS * QWEN4_ROUTER_MAX_USED];
+};
+
+/* The table, and the sums of every 16 activations (what the K types' offsets multiply). */
+kernel void kernel_qwen4_moe_tiles_build(
+        constant ds4_metal_args_qwen4_moe_tiles & args,
+        device const int32_t *selected,          /* [T][n_slots] */
+        device const float *x,                   /* [T][in_dim] */
+        device qwen4_moe_tile_table &table,
+        device float *x_sums,                    /* [T][in_dim / 16] */
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    constexpr uint CAP = QWEN4_TILE_TOKS * QWEN4_ROUTER_MAX_USED;
+    threadgroup int4 sel[CAP / 4];                       /* -1 without a route, -2 past the last pair */
+    threadgroup uchar4 lead_count[CAP / 4];              /* of the pair that comes first for its expert, else 0 */
+    const uint n = min(args.n_tokens * args.n_slots, CAP);
+    for (uint i = tid; i < args.n_tokens * args.in_dim / 16u; i += ntg.x) {
+        device const float4 *v = (device const float4 *)(x + i * 16u);
+        x_sums[i] = dot(v[0] + v[1] + v[2] + v[3], float4(1.0f));
+    }
+    if (tid < CAP) {
+        ((threadgroup int *)sel)[tid] = tid >= n ? -2 : (uint)selected[tid] < args.n_total_expert ? selected[tid] : -1;
+        ((threadgroup uchar *)lead_count)[tid] = 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint words = (n + 3u) / 4u;
+    const int own = tid < n ? ((threadgroup int *)sel)[tid] : -3;
+    uint count = 0, rank = 0;
+    if (tid < n) {
+        for (uint w = 0; w < words; w++) {
+            const uint4 same = select(uint4(0u), uint4(1u), sel[w] == own);
+            count += same.x + same.y + same.z + same.w;
+            const uint4 before = select(uint4(0u), same, w * 4u + uint4(0u, 1u, 2u, 3u) < tid);
+            rank += before.x + before.y + before.z + before.w;
+        }
+        if (rank == 0) ((threadgroup uchar *)lead_count)[tid] = (uchar)count;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid >= n) return;
+    /* most rows first, then by expert; unrouted pairs last, whatever their number */
+    const uint key = own < 0 ? 0u : count;
+    uint tile = 0, first = 0, tiles = 0, tensor = 0;
+    for (uint w = 0; w < words; w++) {
+        const uint4 c = uint4(lead_count[w]), k = select(c, uint4(0u), sel[w] < 0);
+        const uint4 one = select(uint4(0u), uint4(1u), c > 0u);
+        const bool4 ahead = c > 0u && (k > key || (k == key && sel[w] < own));
+        tiles += one.x + one.y + one.z + one.w;
+        const uint4 big = select(uint4(0u), uint4(1u), k > QWEN4_TILE_ROW_MAX), at = select(uint4(0u), uint4(1u), ahead), rows = select(uint4(0u), c, ahead);
+        tensor += big.x + big.y + big.z + big.w;
+        tile += at.x + at.y + at.z + at.w;
+        first += rows.x + rows.y + rows.z + rows.w;
+    }
+    table.pairs[first + rank] = (int32_t)tid;
+    if (rank == 0) table.tiles[tile] = qwen4_moe_tile{ own, first, count };
+    if (tid == 0) {
+        const uint t = tensor + args.has_shared, r = tiles - tensor;
+        table.n_tensor = tensor;
+        table.n = tiles;
+        table.mid_groups = t * (args.out_rows / 32u) + r * (args.out_rows / (QWEN4_TILE_SG * QWEN4_TILE_CHUNKS));
+        table.down_groups = t * (args.down_rows / (32u * QWEN4_TILE_SG)) + r * (args.down_rows / (4u * QWEN4_TILE_SG * QWEN4_TILE_CHUNKS));
+    }
+}
+
+/* Scale and offset of a row's groups (Q6_K: of their halves) in one block; the
+ * scales take back the codes' 2^-24 and the activations' 1/64. */
+#define QWEN4_TILE_ONE (QWEN4_CODE_ONE * QWEN4_FEW_SHRINK)
+template <uint TYPE> constexpr constant uint qwen4_tile_scales = TYPE == 14u ? 16u : 8u;
+template <uint TYPE>
+static inline void qwen4_tile_load_scales(device const uchar *b, thread float2 (&dst)[qwen4_tile_scales<TYPE>]) {
+    if (TYPE == 14u) {
+        const float d = (float)(*(device const half *)(b + 208u)) * QWEN4_TILE_ONE;
+        device const char *v = (device const char *)(b + 192u);
+QWEN4_FEW_UNROLL
+        for (ushort i = 0; i < 16; i++) {
+            const float s = d * (float)v[i];
+            dst[i] = float2(s, s * (32.0f / QWEN4_TILE_ONE));
+        }
+    } else if (TYPE == 23u) {
+        const uint sh = (uint)(*(device const ushort *)(b + 2u)), lo = *(device const uint *)(b + 4u);
+        const float d = (float)(*(device const half *)b) * QWEN4_FEW_SHRINK;
+QWEN4_FEW_UNROLL
+        for (ushort g = 0; g < 8; g++)
+            dst[g] = float2(d * ((float)(((lo >> (4 * g)) & 0xFu) | (((sh >> (2 * g)) & 3u) << 4)) - 32.0f), 0.0f);
+    } else {
+        const uint4 h = *(device const uint4 *)b;
+        const float2 d = float2(as_type<half2>(h.x)) * float2(QWEN4_TILE_ONE, 1.0f);
+QWEN4_FEW_UNROLL
+        for (ushort g = 0; g < 4; g++) {
+            const uint a = h.y >> (8 * g), c = h.z >> (8 * g), n = h.w >> (8 * g);
+            dst[g] = d * float2((float)(a & 63u), (float)(c & 63u));
+            dst[g + 4u] = d * float2((float)((n & 0xFu) | ((a >> 2) & 0x30u)), (float)(((n >> 4) & 0xFu) | ((c >> 2) & 0x30u)));
+        }
+    }
+}
+
+/* A simdgroup's part of a tensor tile: rows w[v] + 0 .. 31 of NW matrices over
+ * blocks b0, b0 + step, ... of K.  Operands lie as in kernel_qwen4_few_mm_q8
+ * (lane rows cy, cy + 8, ...; four columns from cx), xr is token row cy's
+ * activations from column cx on and sr its sums; acc[v] gets the lane's eight
+ * sums, columns cx + i and 16 + cx + i of row cy.  Codes go in bare, a group's
+ * sums take its scale and offset in fp32. */
+template <uint TYPE, uint NW>
+static inline void qwen4_tile_walk(
+        thread device const uchar * const *w, uint row_bytes, uint n_block, uint b0, uint step,
+        device const float *xr, device const float *sr, ushort lane, ushort cx, ushort cy,
+        threadgroup float2 *scales, thread float (&acc)[NW][8]) {
+    constexpr uint BLOCK = qwen4_grp_block<TYPE>;
+    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cc = op.template get_destination_cooperative_tensor<decltype(ca), decltype(cb), float>();
+QWEN4_FEW_UNROLL
+    for (ushort v = 0; v < NW; v++)
+QWEN4_FEW_UNROLL
+        for (ushort i = 0; i < 8; i++) acc[v][i] = 0.0f;
+    for (uint ib = b0; ib < n_block; ib += step) {
+QWEN4_FEW_UNROLL
+        for (ushort v = 0; v < NW; v++) {
+            device const uchar *block = w[v] + ib * BLOCK;
+            float2 sm[qwen4_tile_scales<TYPE>];
+            qwen4_tile_load_scales<TYPE>(block + lane * row_bytes, sm);
+            simdgroup_barrier(mem_flags::mem_threadgroup);   /* the last block's readers are done */
+QWEN4_FEW_UNROLL
+            for (ushort i = 0; i < qwen4_tile_scales<TYPE>; i++) scales[i * 32u + lane] = sm[i];
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            uint hi[2][4];                                   /* Q5_K's fifth bits, one word for all eight groups */
+            if (TYPE == 13u)
+QWEN4_FEW_UNROLL
+                for (ushort h = 0; h < 2; h++)
+QWEN4_FEW_UNROLL
+                    for (ushort j = 0; j < 4; j++) hi[h][j] = *(device const uint *)(block + (cy + 8u * j) * row_bytes + 16u + 16u * h + cx);
+            for (ushort p = 0; p < 4; p++) {
+                /* 32 bytes hold two groups: the K types' in the nibbles, IQ4_XS's one after the other
+                 * with their halves in the nibbles */
+                uint lo[2][4];
+                if (TYPE != 14u)
+QWEN4_FEW_UNROLL
+                    for (ushort h = 0; h < 2; h++)
+QWEN4_FEW_UNROLL
+                        for (ushort j = 0; j < 4; j++)
+                            lo[h][j] = *(device const uint *)(block + (cy + 8u * j) * row_bytes + (TYPE == 23u ? 8u : TYPE == 13u ? 48u : 16u) + 32u * p + 16u * h + cx);
+QWEN4_FEW_UNROLL
+                for (ushort s = 0; s < 2; s++) {
+                    const ushort g = 2 * p + s;
+                    const float2 sx = *(device const float2 *)(sr + ib * 16u + 2u * g);
+QWEN4_FEW_UNROLL
+                    for (ushort h = 0; h < 2; h++) {
+                        if (h == 0 || TYPE == 14u)
+QWEN4_FEW_UNROLL
+                            for (ushort i = 0; i < 16; i++) cc[i] = 0.0f;
+                        QWEN4_FEW_SET_LEFT(ca, *(device const float4 *)(xr + ib * 256u + g * 32u + 16u * h))
+QWEN4_FEW_UNROLL
+                        for (ushort j = 0; j < 4; j++) {
+                            half4 q;
+                            if (TYPE == 23u) {
+                                const uchar4 u = as_type<uchar4>((lo[s][j] >> (4u * h)) & 0x0F0F0F0Fu);
+                                q = half4(ds4_metal_kvalues_iq4nl[u.x], ds4_metal_kvalues_iq4nl[u.y], ds4_metal_kvalues_iq4nl[u.z], ds4_metal_kvalues_iq4nl[u.w]);
+                            } else {
+                                uint c;
+                                if (TYPE == 14u) {
+                                    device const uchar *b = block + (cy + 8u * j) * row_bytes + 16u * h + cx;
+                                    const uint l6 = as_type<uint>(ushort2(*(device const packed_ushort2 *)(b + 64u * (g >> 2) + 32u * (g & 1u))));
+                                    const uint h6 = as_type<uint>(ushort2(*(device const packed_ushort2 *)(b + 128u + 32u * (g >> 2))));
+                                    c = ((l6 >> (4u * ((g >> 1) & 1u))) & 0x0F0F0F0Fu) | (((h6 >> (2u * (g & 3u))) & 0x03030303u) << 4);
+                                } else {
+                                    c = (lo[h][j] >> (4u * s)) & 0x0F0F0F0Fu;
+                                    if (TYPE == 13u) c |= ((hi[h][j] >> g) & 0x01010101u) << 4;
+                                }
+                                const half2 e = as_type<half2>(c & 0x00FF00FFu), o = as_type<half2>((c >> 8) & 0x00FF00FFu);
+                                q = half4(e.x, o.x, e.y, o.y);
+                            }
+QWEN4_FEW_UNROLL
+                            for (ushort i = 0; i < 4; i++) cb[4 * j + i] = q[i];
+                        }
+                        op.run(ca, cb, cc);
+                        if (h == 0 && TYPE != 14u) continue;
+                        const float sum = TYPE == 14u ? sx[h] : sx.x + sx.y;
+                        threadgroup const float2 *own = scales + (TYPE == 14u ? 2u * g + h : g) * 32u + cx;
+QWEN4_FEW_UNROLL
+                        for (ushort i = 0; i < 8; i++) {
+                            const ushort e = i + (i & 4);        /* rows cy; their residuals at e + 4 */
+                            const float2 q = own[(i & 3) + 4 * (i & 4)];
+                            acc[v][i] += q.x * (cc[e] + cc[e + 4] * (1.0f / QWEN4_FEW_RES));
+                            if (TYPE != 23u) acc[v][i] -= q.y * sum;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Rows of a gate/up tile: the simdgroups' (gate, up) sums added, SwiGLU, and
+ * the sums of every 16 outputs for the down tiles (NULL: not needed). */
+static inline void qwen4_tile_swiglu(threadgroup const float2 *parts, uint row0, ushort lane, ushort sg, device float *out, device float *sums) {
+    float2 v = 0.0f;
+QWEN4_FEW_UNROLL
+    for (ushort s = 0; s < QWEN4_TILE_SG; s++) v += parts[(s * QWEN4_TILE_TOKS + sg) * 32u + lane];
+    const float o = qwen4_silu(v.x) * v.y;
+    out[row0 + lane] = o;
+    if (!sums) return;
+    const float s0 = simd_sum(lane < 16 ? o : 0.0f), s1 = simd_sum(lane < 16 ? 0.0f : o);
+    if (lane == 0) *(device float2 *)(sums + row0 / 16u) = float2(s0, s1);
+}
+
+template <uint TYPE>
+kernel void kernel_qwen4_moe_mid_tiles(
+        constant ds4_metal_args_qwen4_moe_tiles & args,
+        device const char *gate_base, device const char *up_base,
+        device const float *x, device float *mid,         /* [T][n_slots][ff_dim] */
+        device const qwen4_moe_tile_table &table,
+        device const float *x_sums, device float *mid_sums,   /* [T][n_slots][ff_dim / 16], tensor experts only */
+        device const char *sh_gate, device const char *sh_up, device float *sh_mid,   /* shared expert, Q8_0; [T][ff_dim] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float2 parts[QWEN4_TILE_SG * QWEN4_TILE_TOKS * 32];
+    threadgroup float2 scales[QWEN4_TILE_SG * qwen4_tile_scales<TYPE> * 32];
+    const uint per = args.out_rows / 32u, n_tensor = table.n_tensor + args.has_shared;
+    uint i = tgpig.x;
+    if (i >= table.mid_groups) return;
+    if (i < n_tensor * per) {
+        QWEN4_FEW_COORD
+        const uint row0 = (i % per) * 32u;
+        float acc[2][8];
+        if (i < args.has_shared * per) {
+            const uint rb = args.in_dim / 32u * 34u;
+            device const float *xr = x + min((uint)cy, args.n_tokens - 1u) * args.in_dim + cx;
+            qwen4_few_q8_walk((device const uchar *)sh_gate + row0 * rb, rb, 32u, args.in_dim / 32u, sg, QWEN4_TILE_SG, xr, cx, cy, acc[0]);
+            qwen4_few_q8_walk((device const uchar *)sh_up + row0 * rb, rb, 32u, args.in_dim / 32u, sg, QWEN4_TILE_SG, xr, cx, cy, acc[1]);
+        } else {
+            device const qwen4_moe_tile &t = table.tiles[i / per - args.has_shared];
+            const uint64_t off = (uint64_t)(uint)t.expert * args.expert_bytes + row0 * args.row_bytes;
+            const uint tok = (uint)table.pairs[t.first + min((uint)cy, t.count - 1u)] / args.n_slots;
+            device const uchar *w[2] = { (device const uchar *)gate_base + off, (device const uchar *)up_base + off };
+            qwen4_tile_walk<TYPE, 2>(w, args.row_bytes, args.in_dim / 256u, sg, QWEN4_TILE_SG, x + tok * args.in_dim + cx,
+                                     x_sums + tok * (args.in_dim / 16u), lane, cx, cy, scales + sg * qwen4_tile_scales<TYPE> * 32u, acc);
+        }
+QWEN4_FEW_UNROLL
+        for (ushort k = 0; k < 8; k++) parts[(sg * QWEN4_TILE_TOKS + cy) * 32u + cx + (k & 3) + 4 * (k & 4)] = float2(acc[0][k], acc[1][k]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        /* a simdgroup finishes one token row */
+        if (i < args.has_shared * per) {
+            if (sg < args.n_tokens) qwen4_tile_swiglu(parts, row0, lane, sg, sh_mid + sg * args.out_rows, nullptr);
+        } else {
+            device const qwen4_moe_tile &t = table.tiles[i / per - args.has_shared];
+            if (sg < t.count) {
+                const uint pair = (uint)table.pairs[t.first + sg];
+                qwen4_tile_swiglu(parts, row0, lane, sg, mid + pair * args.out_rows, mid_sums + pair * (args.out_rows / 16u));
+            }
+        }
+        return;
+    }
+    i -= n_tensor * per;
+    const uint rows = args.out_rows / (QWEN4_TILE_SG * QWEN4_TILE_CHUNKS);
+    device const qwen4_moe_tile &t = table.tiles[table.n_tensor + i / rows];
+    device const int32_t *list = table.pairs + t.first;
+    const uint64_t ebase = (uint64_t)(uint)t.expert * args.expert_bytes;
+    for (uint c = 0; c < QWEN4_TILE_CHUNKS; c++) {
+        const uint row0 = ((i % rows) * QWEN4_TILE_CHUNKS + c) * QWEN4_TILE_SG + sg;
+        if (t.expert < 0) {
+            if (lane == 0) for (uint j = 0; j < t.count; j++) mid[(uint)list[j] * args.out_rows + row0] = 0.0f;
+        } else if (t.count == 1u) {
+            qwen4_moe_mid_grp_pass<TYPE, 1, 1>(args, gate_base, up_base, x, mid, list, ebase, row0, lane);
+        } else {
+            qwen4_moe_mid_grp_pass<TYPE, 1, 2>(args, gate_base, up_base, x, mid, list, ebase, row0, lane);
+        }
+    }
+}
+
+template <uint TYPE>
+kernel void kernel_qwen4_moe_down_tiles(
+        constant ds4_metal_args_qwen4_moe_tiles & args,
+        device const char *down_base,
+        device const float *mid, device float *part,      /* [T][n_slots][ff_dim], [T][n_slots][out_dim] */
+        device const qwen4_moe_tile_table &table, device const float *mid_sums,
+        device const char *sh_down, device const float *sh_mid, device float *sh_out,   /* [T][ff_dim], [T][out_dim] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float2 scales[QWEN4_TILE_SG * qwen4_tile_scales<TYPE> * 32];
+    const uint per = args.out_rows / (32u * QWEN4_TILE_SG), n_tensor = table.n_tensor + args.has_shared;
+    uint i = tgpig.x;
+    if (i >= table.down_groups) return;
+    if (i < n_tensor * per) {
+        QWEN4_FEW_COORD
+        const uint row0 = ((i % per) * QWEN4_TILE_SG + sg) * 32u;
+        float acc[1][8];
+        device float *out;
+        bool live;
+        if (i < args.has_shared * per) {
+            const uint rb = args.in_dim / 32u * 34u, tok = min((uint)cy, args.n_tokens - 1u);
+            qwen4_few_q8_walk((device const uchar *)sh_down + row0 * rb, rb, 32u, args.in_dim / 32u, 0u, 1u, sh_mid + tok * args.in_dim + cx, cx, cy, acc[0]);
+            out = sh_out + tok * args.out_rows;
+            live = cy < args.n_tokens;
+        } else {
+            device const qwen4_moe_tile &t = table.tiles[i / per - args.has_shared];
+            const uint pair = (uint)table.pairs[t.first + min((uint)cy, t.count - 1u)];
+            device const uchar *w[1] = { (device const uchar *)down_base + (uint64_t)(uint)t.expert * args.expert_bytes + row0 * args.row_bytes };
+            qwen4_tile_walk<TYPE, 1>(w, args.row_bytes, args.in_dim / 256u, 0u, 1u, mid + pair * args.in_dim + cx,
+                                     mid_sums + pair * (args.in_dim / 16u), lane, cx, cy, scales + sg * qwen4_tile_scales<TYPE> * 32u, acc);
+            out = part + pair * args.out_rows;
+            live = cy < t.count;
+        }
+        if (!live) return;
+QWEN4_FEW_UNROLL
+        for (ushort k = 0; k < 8; k++) out[row0 + cx + (k & 3) + 4 * (k & 4)] = acc[0][k];
+        return;
+    }
+    i -= n_tensor * per;
+    const uint rows = args.out_rows / (4u * QWEN4_TILE_SG * QWEN4_TILE_CHUNKS);
+    device const qwen4_moe_tile &t = table.tiles[table.n_tensor + i / rows];
+    device const int32_t *list = table.pairs + t.first;
+    const uint64_t ebase = (uint64_t)(uint)t.expert * args.expert_bytes;
+    for (uint c = 0; c < QWEN4_TILE_CHUNKS; c++) {
+        const uint row0 = (((i % rows) * QWEN4_TILE_CHUNKS + c) * QWEN4_TILE_SG + sg) * 4u;
+        if (t.expert < 0) {
+            if (lane < 4) for (uint j = 0; j < t.count; j++) part[(uint)list[j] * args.out_rows + row0 + lane] = 0.0f;
+        } else if (t.count == 1u) {
+            qwen4_moe_down_grp_pass<TYPE, 4, 1>(args, down_base, mid, part, list, ebase, row0, lane);
+        } else {
+            qwen4_moe_down_grp_pass<TYPE, 4, 2>(args, down_base, mid, part, list, ebase, row0, lane);
+        }
+    }
+}
+
+#define QWEN4_TILE_MID_INST(TYPE_, NAME_) \
+template [[host_name(NAME_)]] kernel void kernel_qwen4_moe_mid_tiles<TYPE_>(constant ds4_metal_args_qwen4_moe_tiles &, \
+        device const char *, device const char *, device const float *, device float *, device const qwen4_moe_tile_table &, \
+        device const float *, device float *, device const char *, device const char *, device float *, uint3, ushort, ushort);
+#define QWEN4_TILE_DOWN_INST(TYPE_, NAME_) \
+template [[host_name(NAME_)]] kernel void kernel_qwen4_moe_down_tiles<TYPE_>(constant ds4_metal_args_qwen4_moe_tiles &, \
+        device const char *, device const float *, device float *, device const qwen4_moe_tile_table &, device const float *, \
+        device const char *, device const float *, device float *, uint3, ushort, ushort);
+QWEN4_TILE_MID_INST(12, "kernel_qwen4_moe_mid_tiles_q4k")
+QWEN4_TILE_MID_INST(13, "kernel_qwen4_moe_mid_tiles_q5k")
+QWEN4_TILE_MID_INST(23, "kernel_qwen4_moe_mid_tiles_iq4xs")
+QWEN4_TILE_DOWN_INST(13, "kernel_qwen4_moe_down_tiles_q5k")
+QWEN4_TILE_DOWN_INST(14, "kernel_qwen4_moe_down_tiles_q6k")
+#undef QWEN4_FEW_COORD
 #undef QWEN4_FEW_UNROLL
 #endif /* DS4_METAL_HAS_TENSOR */
 /* --- prefill: dense tiled GEMM for f32/f16/bf16/q8_0 and GSQ-RCO weights - */
@@ -8288,9 +8682,9 @@ kernel void kernel_qwen4_batch_mm_q8(
     /* every matrix index below is a compile-time constant: a dynamically
      * indexed simdgroup matrix leaves the registers */
     simdgroup_float8x8 C[4][NTT];
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint i = 0; i < 4; i++) {
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint j = 0; j < NTT; j++) C[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     }
     device const char *row = w + (uint64_t)(row0 + tiisg) * args.row_bytes;
@@ -8304,7 +8698,7 @@ kernel void kernel_qwen4_batch_mm_q8(
             const float d = (float)(*(device const half *)blk);
             device const ushort *qs16 = (device const ushort *)(blk + 2);
             threadgroup float *dst = A + tiisg * QWEN4_BMM_K;
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint i = 0; i < 16; i++) {
                 const ushort u = qs16[i];
                 dst[2 * i] = ((float)(int8_t)(u & 0xFFu)) * d;
@@ -8312,27 +8706,27 @@ kernel void kernel_qwen4_batch_mm_q8(
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint ks = 0; ks < 4; ks++) {
             simdgroup_float8x8 b[NTT];
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint j = 0; j < NTT; j++) {
                 simdgroup_load(b[j], x + (uint64_t)(j * 8) * args.in_dim + kb * QWEN4_BMM_K + ks * 8, args.in_dim, 0, true);
             }
-#pragma unroll
+#pragma clang loop unroll(full)
             for (uint i = 0; i < 4; i++) {
                 simdgroup_float8x8 a;
                 simdgroup_load(a, A + (i * 8) * QWEN4_BMM_K + ks * 8, QWEN4_BMM_K, 0, false);
-#pragma unroll
+#pragma clang loop unroll(full)
                 for (uint j = 0; j < NTT; j++) simdgroup_multiply_accumulate(C[i][j], a, b[j], C[i][j]);
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     device float *plane = out + (uint64_t)tgpig.z * args.n_tokens * args.out_rows;
-#pragma unroll
+#pragma clang loop unroll(full)
     for (uint i = 0; i < 4; i++) {
-#pragma unroll
+#pragma clang loop unroll(full)
         for (uint j = 0; j < NTT; j++) {
             simdgroup_store(C[i][j], plane + (uint64_t)(j * 8) * args.out_rows + row0 + i * 8, args.out_rows, 0, true);
         }

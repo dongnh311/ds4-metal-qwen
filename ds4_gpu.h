@@ -4335,6 +4335,28 @@ int ds4_gpu_qwen4_moe_down_grouped_tensor(
         const void *model_map, uint64_t model_size, uint64_t down_offset,
         uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
         uint32_t ff_dim, uint32_t out_dim);
+/* The routed experts of up to eight verify rows, and the Q8_0 shared expert if
+ * `shared`, on tensor-op tiles and row kernels by each expert's row count.
+ * Build, then mid, then down, with one scratch; outputs as the grouped kernels'
+ * (mid sums live in the scratch, so down takes the mid of the same build). */
+typedef struct {
+    const void *map;
+    uint64_t map_size;
+    uint64_t gate_offset, up_offset, down_offset;
+    uint64_t shared_gate_offset, shared_up_offset, shared_down_offset;
+    uint32_t gate_up_type, down_type;   /* Q4_K, Q5_K or IQ4_XS; Q5_K or Q6_K */
+    uint32_t n_expert, n_tokens, n_slots, in_dim, ff_dim;
+    bool shared;
+} ds4_gpu_qwen4_moe_tiles;
+bool ds4_gpu_qwen4_moe_tiles_supported(const ds4_gpu_qwen4_moe_tiles *d);   /* no without tensor ops */
+uint64_t ds4_gpu_qwen4_moe_tiles_scratch_bytes(const ds4_gpu_qwen4_moe_tiles *d);
+int ds4_gpu_qwen4_moe_tiles_build(const ds4_gpu_qwen4_moe_tiles *d, ds4_gpu_tensor *scratch,
+                                  const ds4_gpu_tensor *selected, const ds4_gpu_tensor *x);
+int ds4_gpu_qwen4_moe_tiles_mid(const ds4_gpu_qwen4_moe_tiles *d, ds4_gpu_tensor *scratch,
+                                ds4_gpu_tensor *mid, ds4_gpu_tensor *shared_mid, const ds4_gpu_tensor *x);
+int ds4_gpu_qwen4_moe_tiles_down(const ds4_gpu_qwen4_moe_tiles *d, ds4_gpu_tensor *scratch,
+                                 ds4_gpu_tensor *part, ds4_gpu_tensor *shared_out,
+                                 const ds4_gpu_tensor *mid, const ds4_gpu_tensor *shared_mid);
 /* shared_gate NULL: no shared expert; shared NULL: the shared output is part
  * slot n_slots, otherwise `shared` [T][dim] holds it.  part_stride = slots per
  * token in part. */

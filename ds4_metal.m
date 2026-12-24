@@ -52101,6 +52101,12 @@ enum {
     QWEN4_K_MOE_DOWN_GRP_Q5K,
     QWEN4_K_MOE_DOWN_GRP_Q6K,
     QWEN4_K_FEW_MM_Q8,
+    QWEN4_K_MOE_TILES_BUILD,
+    QWEN4_K_MOE_MID_TILES_Q4K,
+    QWEN4_K_MOE_MID_TILES_Q5K,
+    QWEN4_K_MOE_MID_TILES_IQ4XS,
+    QWEN4_K_MOE_DOWN_TILES_Q5K,
+    QWEN4_K_MOE_DOWN_TILES_Q6K,
     QWEN4_K_CONV_KEEP,
     QWEN4_K_HIST_ADVANCE,
     QWEN4_K_DFLASH2_TAP,
@@ -52305,6 +52311,12 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_down_grp_q5k",
     "kernel_qwen4_moe_down_grp_q6k",
     "kernel_qwen4_few_mm_q8",
+    "kernel_qwen4_moe_tiles_build",
+    "kernel_qwen4_moe_mid_tiles_q4k",
+    "kernel_qwen4_moe_mid_tiles_q5k",
+    "kernel_qwen4_moe_mid_tiles_iq4xs",
+    "kernel_qwen4_moe_down_tiles_q5k",
+    "kernel_qwen4_moe_down_tiles_q6k",
     "kernel_qwen4_conv_keep",
     "kernel_qwen4_hist_advance",
     "kernel_dflash2_tap",
@@ -57998,6 +58010,109 @@ int ds4_gpu_qwen4_few_mm_q8_tensor(
            qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, (uint64_t)(in_dim / 32u) * 34u * out_rows,
                              "few mm weight") &&
            qwen4_few_mm_q8(b, out, x, n_tokens, in_dim, out_rows);
+}
+
+/* The experts of up to eight verify rows, each on the kernel that suits its row
+ * count (kernel_qwen4_moe_tiles_build, _mid_tiles, _down_tiles).  The scratch
+ * holds the tile table (qwen4_moe_tile_table), then the sums of every 16
+ * activations of the rows and of the gate/up outputs. */
+typedef struct {
+    uint32_t n_tokens, n_slots, in_dim, out_rows, down_rows, n_total_expert, has_shared, row_bytes;
+    uint64_t expert_bytes;
+} qwen4_moe_tiles_args;
+enum { QWEN4_TILE_TABLE_BYTES = 16u + 128u * 4u + 128u * 12u };
+
+static uint64_t qwen4_moe_tiles_sums(const ds4_gpu_qwen4_moe_tiles *d, bool mid) {
+    return mid ? (uint64_t)d->n_tokens * d->n_slots * (d->ff_dim / 16u) * sizeof(float)
+               : (uint64_t)d->n_tokens * (d->in_dim / 16u) * sizeof(float);
+}
+
+uint64_t ds4_gpu_qwen4_moe_tiles_scratch_bytes(const ds4_gpu_qwen4_moe_tiles *d) {
+    return QWEN4_TILE_TABLE_BYTES + qwen4_moe_tiles_sums(d, false) + qwen4_moe_tiles_sums(d, true);
+}
+
+bool ds4_gpu_qwen4_moe_tiles_supported(const ds4_gpu_qwen4_moe_tiles *d) {
+    return d->n_tokens > 0 && d->n_tokens <= 8u && d->n_slots > 0 && d->n_slots <= 16u && d->n_expert > 0 &&
+           d->in_dim > 0 && (d->in_dim % 2048u) == 0 && d->ff_dim > 0 && (d->ff_dim % 512u) == 0 &&
+           (d->gate_up_type == 12u || d->gate_up_type == 13u || d->gate_up_type == 23u) &&
+           (d->down_type == 13u || d->down_type == 14u) && ds4_gpu_mpp_available() &&
+           ds4_gpu_env_bool("DS4_QWEN4_MOE_TILES") != 0;
+}
+
+/* table, x sums, mid sums: a view of the scratch each */
+static bool qwen4_moe_tiles_bind_scratch(const ds4_gpu_qwen4_moe_tiles *d, const ds4_gpu_tensor *scratch,
+                                         qwen4_bind *table, qwen4_bind *x_sums, qwen4_bind *mid_sums) {
+    qwen4_bind b;
+    if (!qwen4_bind_tensor(&b, scratch, ds4_gpu_qwen4_moe_tiles_scratch_bytes(d), "moe tile scratch")) return false;
+    if (table) *table = b;
+    b.off += QWEN4_TILE_TABLE_BYTES;
+    if (x_sums) *x_sums = b;
+    b.off += (NSUInteger)qwen4_moe_tiles_sums(d, false);
+    if (mid_sums) *mid_sums = b;
+    return true;
+}
+
+static qwen4_moe_tiles_args qwen4_moe_tiles_make_args(const ds4_gpu_qwen4_moe_tiles *d, bool down) {
+    const uint32_t in = down ? d->ff_dim : d->in_dim, out = down ? d->in_dim : d->ff_dim;
+    const uint32_t row_bytes = qwen4_expert_row_bytes(down ? d->down_type : d->gate_up_type, in);
+    return (qwen4_moe_tiles_args){ d->n_tokens, d->n_slots, in, out, d->in_dim, d->n_expert, d->shared ? 1u : 0u,
+                                   row_bytes, (uint64_t)row_bytes * out };
+}
+
+int ds4_gpu_qwen4_moe_tiles_build(const ds4_gpu_qwen4_moe_tiles *d, ds4_gpu_tensor *scratch,
+                                  const ds4_gpu_tensor *selected, const ds4_gpu_tensor *x) {
+    const qwen4_moe_tiles_args args = qwen4_moe_tiles_make_args(d, false);
+    qwen4_bind b[4];
+    return qwen4_bind_tensor(&b[0], selected, (uint64_t)d->n_tokens * d->n_slots * sizeof(int32_t), "moe selected") &&
+           qwen4_bind_tensor(&b[1], x, (uint64_t)d->n_tokens * d->in_dim * sizeof(float), "moe input") &&
+           qwen4_moe_tiles_bind_scratch(d, scratch, &b[2], &b[3], NULL) &&
+           qwen4_dispatch(QWEN4_K_MOE_TILES_BUILD, &args, sizeof(args), b, 4, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1), 0);
+}
+
+/* The most threadgroups a dispatch can need: one expert per pair, each on the
+ * row kernel (rows_per_group matrix rows a threadgroup, QWEN4_TILE_CHUNKS
+ * times a simdgroup's), and the shared expert. */
+static MTLSize qwen4_moe_tiles_grid(const qwen4_moe_tiles_args *a, uint32_t rows_per_group, uint32_t rows_per_tile) {
+    return MTLSizeMake((NSUInteger)a->n_tokens * a->n_slots * (a->out_rows / rows_per_group) +
+                       a->has_shared * (a->out_rows / rows_per_tile), 1, 1);
+}
+
+int ds4_gpu_qwen4_moe_tiles_mid(const ds4_gpu_qwen4_moe_tiles *d, ds4_gpu_tensor *scratch,
+                                ds4_gpu_tensor *mid, ds4_gpu_tensor *shared_mid, const ds4_gpu_tensor *x) {
+    const qwen4_moe_tiles_args args = qwen4_moe_tiles_make_args(d, false);
+    const uint64_t experts = args.expert_bytes * d->n_expert, shared = (uint64_t)(d->in_dim / 32u) * 34u * d->ff_dim;
+    qwen4_bind b[10];
+    if (!qwen4_bind_weight(&b[0], d->map, d->map_size, d->gate_offset, experts, "moe gate experts") ||
+        !qwen4_bind_weight(&b[1], d->map, d->map_size, d->up_offset, experts, "moe up experts") ||
+        !qwen4_bind_tensor(&b[2], x, (uint64_t)d->n_tokens * d->in_dim * sizeof(float), "moe input") ||
+        !qwen4_bind_tensor(&b[3], mid, (uint64_t)d->n_tokens * d->n_slots * d->ff_dim * sizeof(float), "moe mid") ||
+        !qwen4_moe_tiles_bind_scratch(d, scratch, &b[4], &b[5], &b[6])) return 0;
+    b[7] = b[0]; b[8] = b[1]; b[9] = b[3];
+    if (d->shared &&
+        (!qwen4_bind_weight(&b[7], d->map, d->map_size, d->shared_gate_offset, shared, "shared gate") ||
+         !qwen4_bind_weight(&b[8], d->map, d->map_size, d->shared_up_offset, shared, "shared up") ||
+         !qwen4_bind_tensor(&b[9], shared_mid, (uint64_t)d->n_tokens * d->ff_dim * sizeof(float), "shared mid"))) return 0;
+    const int kernel = d->gate_up_type == 12u ? QWEN4_K_MOE_MID_TILES_Q4K :
+                       d->gate_up_type == 13u ? QWEN4_K_MOE_MID_TILES_Q5K : QWEN4_K_MOE_MID_TILES_IQ4XS;
+    return qwen4_dispatch(kernel, &args, sizeof(args), b, 10, qwen4_moe_tiles_grid(&args, 32, 32), MTLSizeMake(256, 1, 1), 0);
+}
+
+int ds4_gpu_qwen4_moe_tiles_down(const ds4_gpu_qwen4_moe_tiles *d, ds4_gpu_tensor *scratch,
+                                 ds4_gpu_tensor *part, ds4_gpu_tensor *shared_out,
+                                 const ds4_gpu_tensor *mid, const ds4_gpu_tensor *shared_mid) {
+    const qwen4_moe_tiles_args args = qwen4_moe_tiles_make_args(d, true);
+    qwen4_bind b[8];
+    if (!qwen4_bind_weight(&b[0], d->map, d->map_size, d->down_offset, args.expert_bytes * d->n_expert, "moe down experts") ||
+        !qwen4_bind_tensor(&b[1], mid, (uint64_t)d->n_tokens * d->n_slots * d->ff_dim * sizeof(float), "moe mid") ||
+        !qwen4_bind_tensor(&b[2], part, (uint64_t)d->n_tokens * d->n_slots * d->in_dim * sizeof(float), "moe partial") ||
+        !qwen4_moe_tiles_bind_scratch(d, scratch, &b[3], NULL, &b[4])) return 0;
+    b[5] = b[0]; b[6] = b[1]; b[7] = b[2];
+    if (d->shared &&
+        (!qwen4_bind_weight(&b[5], d->map, d->map_size, d->shared_down_offset, (uint64_t)(d->ff_dim / 32u) * 34u * d->in_dim, "shared down") ||
+         !qwen4_bind_tensor(&b[6], shared_mid, (uint64_t)d->n_tokens * d->ff_dim * sizeof(float), "shared mid") ||
+         !qwen4_bind_tensor(&b[7], shared_out, (uint64_t)d->n_tokens * d->in_dim * sizeof(float), "shared expert output"))) return 0;
+    return qwen4_dispatch(d->down_type == 13u ? QWEN4_K_MOE_DOWN_TILES_Q5K : QWEN4_K_MOE_DOWN_TILES_Q6K, &args, sizeof(args),
+                          b, 8, qwen4_moe_tiles_grid(&args, 128, 256), MTLSizeMake(256, 1, 1), 0);
 }
 
 /* The DFlash2 drafter (metal/dflash2.metal, ds4_dflash2.inc). w holds its

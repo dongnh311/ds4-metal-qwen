@@ -1291,7 +1291,7 @@ static void test_metal_few_rows_35b(void) {
         for (uint32_t T = 3; T <= 8; T += 5) {
             float *x = malloc((size_t)T * in * sizeof(float)), *got = malloc((size_t)T * out * sizeof(float));
             for (uint32_t i = 0; i < T * in; i++) x[i] = 0.25f * frand();
-            for (uint32_t t = 0; t < T; t++) x[t * in + 37u * (t + 1u) % in] = 3000.0f;   /* an outlier per row */
+            for (uint32_t t = 0; t < T; t++) x[t * in + 37u * (t + 1u) % in] = 200000.0f;   /* an outlier per row, past a half's range */
             ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc((uint64_t)T * in * 4u), *gy = ds4_gpu_tensor_alloc((uint64_t)T * out * 4u);
             assert(gx && gy && ds4_gpu_tensor_write(gx, 0, x, (uint64_t)T * in * 4u));
             if (!ds4_gpu_qwen4_few_mm_q8_tensor(gy, gx, base, map_sz, off, T, in, out)) {
@@ -1319,12 +1319,124 @@ static void test_metal_few_rows_35b(void) {
     printf("PASS test_metal_few_rows_35b\n");
 }
 
+/* rel error of [T * per][out] rows against w . x in double; `swiglu`: silu(w0 . x) * (w1 . x) */
+static double rows_rel_err(const float *got, const float *w0, const float *w1, const float *x, uint32_t in, uint32_t out,
+                           double *num, double *den) {
+    for (uint32_t r = 0; r < out; r++) {
+        double a = 0.0, b = 0.0;
+        for (uint32_t j = 0; j < in; j++) {
+            a += (double)w0[(uint64_t)r * in + j] * x[j];
+            if (w1) b += (double)w1[(uint64_t)r * in + j] * x[j];
+        }
+        const double ref = w1 ? silu_d(a) * b : a, d = got[r] - ref;
+        *num += d * d; *den += ref * ref;
+    }
+    return sqrt(*num / (*den + 1e-300));
+}
+
+/* The verify rows' expert tiles against double references: every pair of
+ * expert types, experts of one to T rows, the shared expert beside them, an
+ * activation outlier per row, and a pair without a route. */
+static void test_metal_moe_tiles_35b(void) {
+    enum { E = 2048, F = 512, NE = 16, K = 8 };
+    const uint32_t pairs[][2] = { {12u, 13u}, {13u, 14u}, {23u, 13u} };
+    assert(ds4_gpu_init() != 0);
+    const uint64_t map_sz = 160ull << 20;
+    uint64_t used = 0;
+    uint8_t *base = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(base != MAP_FAILED && ds4_gpu_set_model_map(base, map_sz) != 0);
+    bool ran = true, past_half = false;
+    for (size_t c = 0; ran && c < sizeof(pairs) / sizeof(pairs[0]); c++) {
+        /* gate, up, down, shared gate, up, down */
+        const uint32_t type[6] = { pairs[c][0], pairs[c][0], pairs[c][1], 8u, 8u, 8u };
+        const uint32_t in[6] = { E, E, F, E, E, F }, out[6] = { F, F, E, F, F, E }, count[6] = { NE, NE, NE, 1, 1, 1 };
+        uint64_t off[6];
+        float *w[6];
+        for (int k = 0; k < 6; k++) {
+            uint32_t bs, bb;
+            assert(ds4_gguf_type_block(type[k], &bs, &bb) == 0);
+            const uint64_t rb = (uint64_t)(in[k] / bs) * bb, n = (uint64_t)count[k] * out[k];
+            off[k] = used;
+            used += rb * n;
+            assert(used <= map_sz && (w[k] = malloc(n * in[k] * sizeof(float))));
+            for (uint64_t r = 0; r < n; r++) {
+                fill_quant_row(base + off[k] + r * rb, type[k], in[k]);
+                dequant_row_ref(type[k], base + off[k] + r * rb, in[k], w[k] + r * in[k]);
+            }
+        }
+        for (uint32_t T = 2; T <= 8; T += 3) {
+            const uint32_t n = T * K;
+            int32_t sel[8 * K];
+            /* expert 0 in every row, 1 in all but the first, ...: row counts T, T - 1, ..., 1 */
+            for (uint32_t t = 0; t < T; t++)
+                for (uint32_t k = 0; k < K; k++) sel[t * K + k] = (int32_t)(k <= t ? k : 8u + (k + 3u * t) % 8u);
+            sel[K + 5u] = 0x7fffffff;   /* the router's sentinel for a row without routes */
+            float *x = malloc((size_t)T * E * sizeof(float)), *mid = malloc((size_t)n * F * sizeof(float));
+            float *part = malloc((size_t)n * E * sizeof(float)), *smid = malloc((size_t)T * F * sizeof(float)), *sout = malloc((size_t)T * E * sizeof(float));
+            for (uint32_t i = 0; i < T * E; i++) x[i] = 0.25f * frand();
+            for (uint32_t t = 0; t < T; t++) x[t * E + 37u * (t + 1u)] = 30.0f;   /* gate/up outputs then pass a half's range */
+            const ds4_gpu_qwen4_moe_tiles d = {
+                .map = base, .map_size = map_sz, .gate_offset = off[0], .up_offset = off[1], .down_offset = off[2],
+                .shared_gate_offset = off[3], .shared_up_offset = off[4], .shared_down_offset = off[5],
+                .gate_up_type = type[0], .down_type = type[2], .n_expert = NE, .n_tokens = T, .n_slots = K, .in_dim = E, .ff_dim = F, .shared = true };
+            if (!ds4_gpu_qwen4_moe_tiles_supported(&d)) {
+                printf("  expert tiles: no tensor ops on this device, skipped\n");
+                ran = false;
+            }
+            ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc((uint64_t)T * E * 4u), *gs = ds4_gpu_tensor_alloc((uint64_t)n * 4u);
+            ds4_gpu_tensor *gm = ds4_gpu_tensor_alloc((uint64_t)n * F * 4u), *gp = ds4_gpu_tensor_alloc((uint64_t)n * E * 4u);
+            ds4_gpu_tensor *gsm = ds4_gpu_tensor_alloc((uint64_t)T * F * 4u), *gso = ds4_gpu_tensor_alloc((uint64_t)T * E * 4u);
+            ds4_gpu_tensor *scratch = ds4_gpu_tensor_alloc(ds4_gpu_qwen4_moe_tiles_scratch_bytes(&d));
+            assert(gx && gs && gm && gp && gsm && gso && scratch);
+            memset(part, 0x7f, (size_t)n * E * sizeof(float));
+            assert(ds4_gpu_tensor_write(gx, 0, x, (uint64_t)T * E * 4u) && ds4_gpu_tensor_write(gs, 0, sel, (uint64_t)n * 4u) &&
+                   ds4_gpu_tensor_write(gm, 0, part, (uint64_t)n * F * 4u) && ds4_gpu_tensor_write(gp, 0, part, (uint64_t)n * E * 4u));
+            if (ran) {
+                assert(ds4_gpu_begin_commands() && ds4_gpu_qwen4_moe_tiles_build(&d, scratch, gs, gx) &&
+                       ds4_gpu_qwen4_moe_tiles_mid(&d, scratch, gm, gsm, gx) && ds4_gpu_qwen4_moe_tiles_down(&d, scratch, gp, gso, gm, gsm) &&
+                       ds4_gpu_end_commands());
+                assert(ds4_gpu_tensor_read(gm, 0, mid, (uint64_t)n * F * 4u) && ds4_gpu_tensor_read(gp, 0, part, (uint64_t)n * E * 4u) &&
+                       ds4_gpu_tensor_read(gsm, 0, smid, (uint64_t)T * F * 4u) && ds4_gpu_tensor_read(gso, 0, sout, (uint64_t)T * E * 4u));
+                double e[4], num[4] = {0}, den[4] = {0};
+                float top = 0.0f;
+                for (uint32_t i = 0; i < n * F; i++) top = fmaxf(top, fabsf(mid[i]));
+                assert(top < 4e6f);
+                past_half |= top > 65504.0f;
+                for (uint32_t p = 0; p < n; p++) {
+                    if (sel[p] >= NE) {
+                        for (uint32_t i = 0; i < E; i++) assert(part[(uint64_t)p * E + i] == 0.0f && (i >= F || mid[(uint64_t)p * F + i] == 0.0f));
+                        continue;
+                    }
+                    const uint64_t we = (uint64_t)sel[p] * E * F;
+                    e[0] = rows_rel_err(mid + (uint64_t)p * F, w[0] + we, w[1] + we, x + (uint64_t)(p / K) * E, E, F, &num[0], &den[0]);
+                    e[1] = rows_rel_err(part + (uint64_t)p * E, w[2] + we, NULL, mid + (uint64_t)p * F, F, E, &num[1], &den[1]);
+                }
+                for (uint32_t t = 0; t < T; t++) {
+                    e[2] = rows_rel_err(smid + (uint64_t)t * F, w[3], w[4], x + (uint64_t)t * E, E, F, &num[2], &den[2]);
+                    e[3] = rows_rel_err(sout + (uint64_t)t * E, w[5], NULL, smid + (uint64_t)t * F, F, E, &num[3], &den[3]);
+                }
+                printf("  expert tiles types %u/%u T=%u: rel gate/up %.2e down %.2e shared %.2e %.2e\n", type[0], type[2], T, e[0], e[1], e[2], e[3]);
+                assert(e[0] < 2e-6 && e[1] < 2e-6 && e[2] < 2e-6 && e[3] < 2e-6);
+            }
+            free(x); free(mid); free(part); free(smid); free(sout);
+            ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(gs); ds4_gpu_tensor_free(gm); ds4_gpu_tensor_free(gp);
+            ds4_gpu_tensor_free(gsm); ds4_gpu_tensor_free(gso); ds4_gpu_tensor_free(scratch);
+            if (!ran) break;
+        }
+        for (int k = 0; k < 6; k++) free(w[k]);
+    }
+    assert(!ran || past_half);   /* the range the activations' scaling is for was exercised */
+    /* base stays mapped, as above */
+    printf("PASS test_metal_moe_tiles_35b\n");
+}
+
 int main(void) {
     test_q5_1_dequant();
     test_metal_hc_q5k_35b();
     test_metal_hc_q8_35b();
     test_metal_moe_35b_kernels();
     test_metal_few_rows_35b();
+    test_metal_moe_tiles_35b();
     test_end_to_end_fused_split2();
     test_qwen4_35b_metadata_and_chat();
     puts("ALL Qwen4-35B-A3B tests PASSED!");

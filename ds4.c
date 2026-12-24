@@ -60860,7 +60860,7 @@ uint32_t ds4_qwen4_kv_shrink_target(uint32_t alloc, uint32_t need, uint32_t init
     X(qg) X(kp) X(vp) X(iq) X(ik) X(q) X(gate) X(iqn) X(attn_o) \
     X(score) X(tile_max) X(sel_blocks) X(sel_tokens) X(n_sel) X(attn_part) X(attn_flash_part) \
     X(router) X(selected) X(weights) X(mid) X(part) X(sh_gate_logit) \
-    X(moe_lists) X(moe_counts) X(sh_gate) X(sh_up) X(sh_mid) X(sh_out) \
+    X(moe_lists) X(moe_counts) X(moe_tiles) X(sh_gate) X(sh_up) X(sh_mid) X(sh_out) \
     X(hc_u) X(hc_lo_act) \
     X(kc_g) X(vc_g)
 
@@ -60894,7 +60894,7 @@ typedef struct ds4_qwen4_gpu_graph {
     ds4_gpu_tensor *attn_flash_part;
     ds4_gpu_tensor *kc_g, *vc_g;  /* P1 gathered selected K/V (contiguous) */
     ds4_gpu_tensor *router, *selected, *weights, *mid, *part, *sh_gate_logit;
-    ds4_gpu_tensor *moe_lists, *moe_counts, *sh_gate, *sh_up, *sh_mid, *sh_out, *hc_u, *hc_lo_act;
+    ds4_gpu_tensor *moe_lists, *moe_counts, *moe_tiles, *sh_gate, *sh_up, *sh_mid, *sh_out, *hc_u, *hc_lo_act;
     ds4_gpu_tensor *logits;
     /* Arena only, grown on demand: one logit row per batch member, the
      * attention rows' cache table (one entry per row and layer) and their
@@ -61631,6 +61631,12 @@ static bool qwen4_graph_alloc(ds4_qwen4_gpu_graph *g, const ds4_weights *w, uint
     QWEN4_ALLOC(sh_gate_logit, T);
     QWEN4_ALLOC(moe_lists, (uint64_t)DS4_N_EXPERT * T);
     QWEN4_ALLOC(moe_counts, DS4_N_EXPERT);
+#ifdef DS4_HAS_QWEN4_METAL
+    {   /* the verify rows' tile table and activation sums */
+        const ds4_gpu_qwen4_moe_tiles d = { .n_tokens = QWEN4_FEW_ROWS, .n_slots = DS4_N_EXPERT_USED, .in_dim = E, .ff_dim = DS4_N_FF_EXP };
+        QWEN4_ALLOC(moe_tiles, ds4_gpu_qwen4_moe_tiles_scratch_bytes(&d) / sizeof(float));
+    }
+#endif
     QWEN4_ALLOC(sh_gate, T * DS4_N_FF_EXP);
     QWEN4_ALLOC(sh_up, T * DS4_N_FF_EXP);
     QWEN4_ALLOC(sh_mid, T * DS4_N_FF_EXP);
@@ -62714,13 +62720,23 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
     const bool few = ds4_gpu_qwen4_few_rows() && l->ffn_up_exps->type == gate_t &&   /* else the per-row kernels */
         (gate_t == DS4_TENSOR_Q4_K || gate_t == DS4_TENSOR_Q5_K || gate_t == DS4_TENSOR_IQ4_XS) &&
         (down_t == DS4_TENSOR_Q5_K || down_t == DS4_TENSOR_Q6_K);
+    const bool shared_q8 = l->ffn_gate_shexp->type == DS4_TENSOR_Q8_0 && l->ffn_up_shexp->type == DS4_TENSOR_Q8_0 &&
+        l->ffn_down_shexp->type == DS4_TENSOR_Q8_0;
+    const ds4_gpu_qwen4_moe_tiles tiles = {
+        .map = m->map, .map_size = m->size, .gate_offset = l->ffn_gate_exps->abs_offset,
+        .up_offset = l->ffn_up_exps->abs_offset, .down_offset = l->ffn_down_exps->abs_offset,
+        .shared_gate_offset = l->ffn_gate_shexp->abs_offset, .shared_up_offset = l->ffn_up_shexp->abs_offset,
+        .shared_down_offset = l->ffn_down_shexp->abs_offset, .gate_up_type = gate_t, .down_type = down_t,
+        .n_expert = DS4_N_EXPERT, .n_tokens = T, .n_slots = DS4_N_EXPERT_USED, .in_dim = DS4_N_EMBD,
+        .ff_dim = DS4_N_FF_EXP, .shared = true };
+    const bool tiled = few && shared_q8 && !ds4_gpu_ssd_streaming_enabled() && ds4_gpu_qwen4_moe_tiles_supported(&tiles);
     const bool shared_dense = (T > 8u || few || l->ffn_gate_shexp->type != l->ffn_up_shexp->type) &&
         qwen4_graph_dense_ok(l->ffn_gate_shexp) && qwen4_graph_dense_ok(l->ffn_up_shexp) &&
         qwen4_graph_dense_ok(l->ffn_down_shexp);
 #else
-    const bool shared_dense = false;
+    const bool shared_dense = false, tiled = false;
 #endif
-    if (ok && shared_dense) {
+    if (ok && shared_dense && !tiled) {
         ok = qwen4_gemv(g->sh_gate, m, l->ffn_gate_shexp, g->mixed, T) &&
              qwen4_gemv(g->sh_up, m, l->ffn_up_shexp, g->mixed, T) &&
              ds4_gpu_swiglu_tensor(g->sh_mid, g->sh_gate, g->sh_up, T * DS4_N_FF_EXP, 0.0f, 1.0f) &&
@@ -62734,7 +62750,14 @@ static bool qwen4_graph_moe(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds
     const bool grouped = shared_dense && !ds4_gpu_ssd_streaming_enabled() &&
         (few || (gate_t == DS4_TENSOR_Q4_K && l->ffn_up_exps->type == DS4_TENSOR_Q4_K && down_t == DS4_TENSOR_MXFP4)) &&
         getenv("DS4_QWEN4_MOE_NO_GROUP") == NULL;
-    if (ok && grouped) {
+    if (ok && tiled) {
+        ok = ds4_gpu_qwen4_moe_tiles_build(&tiles, g->moe_tiles, g->selected, g->mixed);
+        mts_seal(MTS_TOPK);
+        ok = ok && ds4_gpu_qwen4_moe_tiles_mid(&tiles, g->moe_tiles, g->mid, g->sh_mid, g->mixed);
+        mts_seal(MTS_MID);
+        ok = ok && ds4_gpu_qwen4_moe_tiles_down(&tiles, g->moe_tiles, g->part, g->sh_out, g->mid, g->sh_mid);
+        mts_seal(MTS_DOWN);
+    } else if (ok && grouped) {
         mts_seal(MTS_ROUTER);   /* the dense shared expert */
         ok = ds4_gpu_qwen4_moe_build_lists_tensor(g->moe_lists, g->moe_counts, g->selected, T, DS4_N_EXPERT_USED,
                                                   DS4_N_EXPERT, g->cap_tokens);
@@ -79826,7 +79849,7 @@ static int qwen4_dflash_cycle(ds4_session *s, int first_token, const qwen4_sampl
     float prob[DFL_PROPOSALS];
     dfl_select(g->dfl_w, g->dfl, first_token, cap - 1u, toks + 1, prob);
     /* ms of a verify of 1..8 rows, and of the rest of a cycle, on an M5 Pro */
-    static const float verify_ms[DFL_ROWS + 1u] = { 0, 16.1f, 18.5f, 21.2f, 23.7f, 25.2f, 26.9f, 28.1f, 29.7f };
+    static const float verify_ms[DFL_ROWS + 1u] = { 0, 15.9f, 17.8f, 20.4f, 23.1f, 24.3f, 25.5f, 26.4f, 27.7f };
     const float rest_ms = 2.8f;
     uint32_t T = 1;
     float best = 1.0f / (verify_ms[1] + rest_ms), expect = 1.0f, path = 1.0f;
