@@ -803,7 +803,7 @@ tests/test_qwen35_session.o: tests/test_qwen35_session.c ds4.h
 tests/test_qwen35_session: tests/test_qwen35_session.o $(CORE_OBJS)
 	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
 
-tests/test_qwen35_graph.o: tests/test_qwen35_graph.c ds4.c ds4.h ds4_gpu.h ds4_qwen35moe.inc
+tests/test_qwen35_graph.o: tests/test_qwen35_graph.c ds4.c ds4.h ds4_gpu.h ds4_qwen35moe.inc ds4_dflash2.inc
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -Wno-unused-function -I. -c -o $@ $<
 
 tests/test_qwen35_graph: tests/test_qwen35_graph.o $(filter-out ds4.o,$(CORE_OBJS))
@@ -1362,4 +1362,4 @@ clean:
 	rm -f speed-bench/session_concurrency_bench
 
 # ds4.c includes the generated Unicode classes and the Ornith graph.
-ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc ds4_qwen35moe.inc
+ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc ds4_qwen35moe.inc ds4_dflash2.inc

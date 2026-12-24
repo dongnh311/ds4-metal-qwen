@@ -1119,6 +1119,53 @@ kernel void kernel_qwen4_conv_stream(
     for (uint t = 0; t + 1 < K; t++) state[t * C + c] = win[t];
 }
 
+/* kernel_qwen4_conv_stream with its input and history left in place, so that
+ * kernel_qwen4_hist_advance can stop at any of the rows afterwards. */
+kernel void kernel_qwen4_conv_keep(
+        constant ds4_metal_args_qwen4_conv_stream & args,
+        device const float *x,        /* [T][C] */
+        device const float *state,    /* [K-1][C] */
+        device const float *weight,   /* [C][K] */
+        device float       *out,      /* [T][C] */
+        device float       *next,     /* [K-1][C], the history after the T rows */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint c = tgpig.x * ntg.x + tid;
+    if (c >= args.n_channels) return;
+    const uint C = args.n_channels;
+    const uint K = args.conv_kernel;
+
+    float win[3];
+    for (uint t = 0; t + 1 < K; t++) win[t] = state[t * C + c];
+    float taps[4];
+    for (uint t = 0; t < K; t++) taps[t] = weight[c * K + t];
+
+    for (uint tok = 0; tok < args.n_tokens; tok++) {
+        const float raw = x[tok * C + c];
+        float acc = taps[K - 1] * raw;
+        for (uint t = 0; t + 1 < K; t++) acc += taps[t] * win[t];
+        for (uint t = 0; t + 2 < K; t++) win[t] = win[t + 1];
+        win[K - 2] = raw;
+        out[tok * C + c] = args.apply_silu ? qwen4_silu(acc) : acc;
+    }
+    for (uint t = 0; t + 1 < K; t++) next[t * C + c] = win[t];
+}
+
+struct ds4_metal_args_qwen4_hist_advance { uint32_t n_tokens, n_channels, n_hist, pad; };
+
+/* next = the last n_hist rows of history followed by x's first n_tokens. */
+kernel void kernel_qwen4_hist_advance(
+        constant ds4_metal_args_qwen4_hist_advance & args,
+        device const float *x,
+        device const float *history,
+        device float       *next,
+        uint2 p [[thread_position_in_grid]]) {
+    const uint n4 = args.n_channels / 4, from = args.n_tokens + p.y;
+    ((device float4 *)next)[p.y * n4 + p.x] = from < args.n_hist ? ((device const float4 *)history)[from * n4 + p.x]
+                                                                 : ((device const float4 *)x)[(from - args.n_hist) * n4 + p.x];
+}
+
 struct ds4_metal_args_qwen4_conv_stream_rows {
     uint32_t n_rows;
     uint32_t n_channels;
@@ -1317,8 +1364,8 @@ struct ds4_metal_args_qwen4_gdn_scan {
     uint32_t head_dim;
     uint32_t snap_tok;     /* copy the state after this token into snap_state (UINT32_MAX: never) */
     uint32_t snap2_tok;    /* second snapshot point for 3-row MTP verifies (UINT32_MAX: never) */
-    uint32_t pad1;
-    uint32_t pad2;
+    uint32_t keep_state;   /* r4: leave state as it was (the snapshot takes the new one) */
+    uint32_t no_out;       /* r4: the state only */
 };
 
 /* Sequential gated delta scan.  One simdgroup per (v-head, dv) state row;
@@ -1532,7 +1579,7 @@ kernel void kernel_qwen4_gdn_scan_r4(
         for (uint r = 0; r < 4; r++) u[r] = simd_sum(u[r]);
         for (uint r = 0; r < 4; r++) { s[r] += k * ((v[r] - u[r]) * beta); o[r] = dot(s[r], q); }
         for (uint r = 0; r < 4; r++) o[r] = simd_sum(o[r]);
-        if (tiisg == 0) {
+        if (tiisg == 0 && !args.no_out) {
             *(device float4 *)(out + ((uint64_t)tok * args.n_v_head + h) * D + dv0) = float4(o[0], o[1], o[2], o[3]);
         }
         if (tok == args.snap_tok) {
@@ -1542,6 +1589,7 @@ kernel void kernel_qwen4_gdn_scan_r4(
             for (uint r = 0; r < 4; r++) *(device float4 *)(snap2row + r * D) = s[r];
         }
     }
+    if (args.keep_state) return;
     for (uint r = 0; r < 4; r++) *(device float4 *)(srow + r * D) = s[r];
 }
 
@@ -1670,7 +1718,7 @@ struct ds4_metal_args_qwen4_ple_conv {
     uint32_t weight_f16;   /* taps stored as half */
     uint32_t snap_tok;     /* copy the history after this token into snap_history */
     uint32_t snap2_tok;    /* second snapshot point for 3-row MTP verifies */
-    uint32_t pad2;
+    uint32_t keep_history; /* leave history as it was */
 };
 
 /* R += gated + silu(dilated depthwise conv of normed).  history holds the
@@ -1714,6 +1762,7 @@ kernel void kernel_qwen4_ple_conv(
             for (uint t = 0; t < H; t++) snap2_history[t * C + c] = hist[t];
         }
     }
+    if (args.keep_history) return;
     for (uint t = 0; t < H; t++) history[t * C + c] = hist[t];
 }
 

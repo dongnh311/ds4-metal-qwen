@@ -382,6 +382,34 @@ bool ds4_gpu_qwen4_few_rows(void);
 int ds4_gpu_qwen4_few_mm_q8_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
                                    const void *model_map, uint64_t model_size, uint64_t weight_offset,
                                    uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
+/* Speculative rows (Metal): see ds4_metal.m. */
+int ds4_gpu_qwen4_conv_keep_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *history,
+                                   ds4_gpu_tensor *next, const void *model_map, uint64_t model_size, uint64_t weight_offset,
+                                   uint32_t n_tokens, uint32_t n_channels, uint32_t conv_kernel);
+int ds4_gpu_qwen4_hist_advance_tensor(ds4_gpu_tensor *next, const ds4_gpu_tensor *x, const ds4_gpu_tensor *history,
+                                      uint32_t n_tokens, uint32_t n_channels, uint32_t n_hist);
+int ds4_gpu_qwen4_gdn_advance_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *next, ds4_gpu_tensor *state, const ds4_gpu_tensor *qkv,
+                                     const ds4_gpu_tensor *ga, const ds4_gpu_tensor *gb, uint32_t n_tokens,
+                                     uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim);
+void ds4_gpu_qwen4_set_ple_keep_history(bool on);
+/* The DFlash2 drafter's steps (ds4_dflash2.inc); offsets are bytes into its weights w. */
+int ds4_gpu_dflash2_available(void);
+int ds4_gpu_dflash2_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, uint64_t off,
+                       uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
+int ds4_gpu_dflash2_tap(ds4_gpu_tensor *taps, const ds4_gpu_tensor *x, uint32_t slot, uint32_t src_row,
+                        uint32_t n_tokens, uint32_t dim);
+int ds4_gpu_dflash2_norm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, uint64_t off,
+                         uint32_t n_tokens, uint32_t dim, float eps);
+int ds4_gpu_dflash2_conv(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *dyn, const ds4_gpu_tensor *w,
+                         uint64_t off, const ds4_gpu_tensor *residual, uint32_t n_tokens, uint32_t dim);
+int ds4_gpu_dflash2_glu(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, uint32_t n_tokens, uint32_t dim);
+int ds4_gpu_dflash2_prep(ds4_gpu_tensor *q, ds4_gpu_tensor *k, ds4_gpu_tensor *v, const ds4_gpu_tensor *qkv,
+                         const ds4_gpu_tensor *w, uint64_t q_norm, uint64_t k_norm, const ds4_gpu_tensor *rope, float eps);
+int ds4_gpu_dflash2_store(ds4_gpu_tensor *ring_k, ds4_gpu_tensor *ring_v, const ds4_gpu_tensor *kv, const ds4_gpu_tensor *w,
+                          uint64_t k_norms, const ds4_gpu_tensor *rope, uint32_t pos, uint32_t n_tokens, float eps);
+int ds4_gpu_dflash2_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
+                         const ds4_gpu_tensor *ring_k, const ds4_gpu_tensor *ring_v, uint32_t layer,
+                         uint32_t len, uint32_t valid_from);
 int ds4_gpu_qwen4_batch_mm_q8_tensor(
         ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
         const void *model_map, uint64_t model_size, uint64_t weight_offset,

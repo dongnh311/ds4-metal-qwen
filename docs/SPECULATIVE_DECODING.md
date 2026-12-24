@@ -77,6 +77,31 @@ perfect, disengaging after repeated second-draft rejections.
 `DS4_QWEN4_MTP_DEPTH=2` or `=3` fixes the depth;
 `0` (default) is the adaptive policy.
 
+## Qwen4-35B: DFlash2 drafter
+
+On Metal, Qwen4-35B-A3B can draft with DFlash2, a separate five-layer block
+that proposes up to seven tokens at once. `gguf-tools/qwen4_dflash2_gguf.py`
+converts the published safetensors to a GGUF of about 0.5 GB:
+
+```sh
+python3 gguf-tools/qwen4_dflash2_gguf.py --help
+./ds4-server -m Qwen4-35B-A3B.gguf --mtp --mtp-model Qwen4-35B-A3B-DFlash2-Q8_0.gguf
+```
+
+Any other `--mtp-model` file is refused for this model. The drafter replaces
+the built-in MTP layer, which still drafts where the drafter has no context.
+Each cycle verifies as many drafted tokens as are expected to pay for their
+row. A partly accepted draft is committed from saved layer inputs, without a
+second forward.
+
+`DS4_QWEN4_DFLASH_VOCAB=FILE` (one token id per line) limits the drafter's
+output to a subset of the vocabulary, which makes a draft cheaper; the target
+still picks from all of it. `DS4_QWEN4_DFLASH_TIMING=1` prints cycle times.
+
+With the drafter, every verified row is sampled with the request's settings,
+with or without `--mtp-exact-sampling`: a seeded request follows the same
+draws as ordinary decoding.
+
 ## Sampling and reproducibility
 
 At temperature zero, accepted drafts must match the target's greedy

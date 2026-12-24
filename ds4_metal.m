@@ -5100,6 +5100,7 @@ static NSString *ds4_gpu_full_source(void) {
         @[@"DS4_METAL_SET_ROWS_SOURCE",   @"metal/set_rows.metal"],
         @[@"DS4_METAL_IQ_TABLES_SOURCE",  @"metal/iq_tables.metal"],
         @[@"DS4_METAL_QWEN4_SOURCE",      @"metal/qwen4.metal"],
+        @[@"DS4_METAL_DFLASH2_SOURCE",    @"metal/dflash2.metal"],
         @[@"DS4_METAL_QWEN35_SOURCE",     @"metal/qwen35.metal"],
         @[@"DS4_METAL_QWEN4_VISION_SOURCE", @"metal/qwen4_vision.metal"],
         @[@"DS4_METAL_INKLING2_SOURCE",   @"metal/inkling2.metal"],
@@ -52100,6 +52101,15 @@ enum {
     QWEN4_K_MOE_DOWN_GRP_Q5K,
     QWEN4_K_MOE_DOWN_GRP_Q6K,
     QWEN4_K_FEW_MM_Q8,
+    QWEN4_K_CONV_KEEP,
+    QWEN4_K_HIST_ADVANCE,
+    QWEN4_K_DFLASH2_TAP,
+    QWEN4_K_DFLASH2_NORM,
+    QWEN4_K_DFLASH2_CONV,
+    QWEN4_K_DFLASH2_GLU,
+    QWEN4_K_DFLASH2_PREP,
+    QWEN4_K_DFLASH2_STORE,
+    QWEN4_K_DFLASH2_ATTN,
     QWEN4_K_MOE_REDUCE,
     QWEN4_K_HC_COMBINE_NORM,
     QWEN4_K_ARGMAX,
@@ -52295,6 +52305,15 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_down_grp_q5k",
     "kernel_qwen4_moe_down_grp_q6k",
     "kernel_qwen4_few_mm_q8",
+    "kernel_qwen4_conv_keep",
+    "kernel_qwen4_hist_advance",
+    "kernel_dflash2_tap",
+    "kernel_dflash2_norm",
+    "kernel_dflash2_conv",
+    "kernel_dflash2_glu",
+    "kernel_dflash2_prep",
+    "kernel_dflash2_store",
+    "kernel_dflash2_attn",
     "kernel_qwen4_moe_reduce",
     "kernel_qwen4_hc_combine_norm_f16",
     "kernel_qwen4_argmax",
@@ -53238,6 +53257,10 @@ int ds4_gpu_qwen4_ple_gate_tensor(
                           MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1), 0);
 }
 
+/* The next PLE convolutions leave their history alone; the snapshot takes the new one. */
+static uint32_t g_qwen4_ple_keep_history;
+void ds4_gpu_qwen4_set_ple_keep_history(bool on) { g_qwen4_ple_keep_history = on; }
+
 int ds4_gpu_qwen4_ple_conv_tensor(
         ds4_gpu_tensor *R, const ds4_gpu_tensor *gated, const ds4_gpu_tensor *normed,
         ds4_gpu_tensor *history, const void *model_map, uint64_t model_size, uint64_t weight_offset,
@@ -53245,9 +53268,9 @@ int ds4_gpu_qwen4_ple_conv_tensor(
         ds4_gpu_tensor *snap_history, uint32_t snap_tok,
         ds4_gpu_tensor *snap2_history, uint32_t snap2_tok) {
     const uint32_t wsize = weight_type == 1u ? 2u : weight_type == 0u ? 4u : 0u;
-    struct { uint32_t n_tokens, n_channels, conv_kernel, dilation, weight_f16, snap_tok, snap2_tok, pad2; } args =
+    struct { uint32_t n_tokens, n_channels, conv_kernel, dilation, weight_f16, snap_tok, snap2_tok, keep_history; } args =
         { n_tokens, n_channels, conv_kernel, dilation, weight_type == 1u ? 1u : 0u,
-          snap_history ? snap_tok : UINT32_MAX, snap2_history ? snap2_tok : UINT32_MAX, 0 };
+          snap_history ? snap_tok : UINT32_MAX, snap2_history ? snap2_tok : UINT32_MAX, g_qwen4_ple_keep_history };
     if (wsize == 0) return 0;
     const uint64_t rows = (uint64_t)n_tokens * n_channels * sizeof(float);
     const uint32_t hist = (conv_kernel - 1u) * dilation;
@@ -57947,18 +57970,11 @@ int ds4_gpu_qwen4_dense_mm_tensor(
 /* Decode batch of 8 or 16 rows against a Q8 matrix (kernel_qwen4_batch_mm_q8):
  * the k-split gives narrow projections enough simdgroups, the partial planes
  * are summed by kernel_qwen4_dense_mm_reduce. */
-/* Q8_0 products of up to eight rows on the tensor ops; 0 where the device has none. */
-int ds4_gpu_qwen4_few_mm_q8_tensor(
-        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
-        const void *model_map, uint64_t model_size, uint64_t weight_offset,
-        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
-    if (n_tokens == 0 || n_tokens > 8u || in_dim == 0 || (in_dim % 32u) != 0 || out_rows == 0 ||
-        !ds4_gpu_mpp_available()) return 0;
-    const uint32_t row_bytes = (in_dim / 32u) * 34u;
-    struct { uint32_t n_tokens, in_dim, out_rows, row_bytes; } args = { n_tokens, in_dim, out_rows, row_bytes };
-    qwen4_bind b[3];
-    if (!qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, (uint64_t)row_bytes * out_rows, "few mm weight") ||
-        !qwen4_bind_tensor(&b[1], x, (uint64_t)n_tokens * in_dim * sizeof(float), "few mm input") ||
+/* Q8_0 products of up to eight rows on the tensor ops; b[0] holds the weights. */
+static int qwen4_few_mm_q8(qwen4_bind *b, ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+                           uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+    struct { uint32_t n_tokens, in_dim, out_rows, row_bytes; } args = { n_tokens, in_dim, out_rows, in_dim / 32u * 34u };
+    if (!qwen4_bind_tensor(&b[1], x, (uint64_t)n_tokens * in_dim * sizeof(float), "few mm input") ||
         !qwen4_bind_tensor(&b[2], out, (uint64_t)n_tokens * out_rows * sizeof(float), "few mm output")) return 0;
     /* fewer weight tiles leave more simdgroups to split K, at least four blocks each */
     const uint32_t tiles = (out_rows + 31u) / 32u;
@@ -57966,6 +57982,192 @@ int ds4_gpu_qwen4_few_mm_q8_tensor(
     while (nsg > 1u && in_dim / 32u < 4u * nsg) nsg /= 2u;
     return qwen4_dispatch(QWEN4_K_FEW_MM_Q8, &args, sizeof(args), b, 3, MTLSizeMake(tiles, 1, 1),
                           MTLSizeMake(32u * nsg, 1, 1), (NSUInteger)nsg * 8u * 32u * sizeof(float));
+}
+
+static bool qwen4_few_mm_shape_ok(uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+    return n_tokens > 0 && n_tokens <= 8u && in_dim > 0 && (in_dim % 32u) == 0 && out_rows > 0 && ds4_gpu_mpp_available();
+}
+
+/* 0 where the device has no tensor ops. */
+int ds4_gpu_qwen4_few_mm_q8_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
+        const void *model_map, uint64_t model_size, uint64_t weight_offset,
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+    qwen4_bind b[3];
+    return qwen4_few_mm_shape_ok(n_tokens, in_dim, out_rows) &&
+           qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, (uint64_t)(in_dim / 32u) * 34u * out_rows,
+                             "few mm weight") &&
+           qwen4_few_mm_q8(b, out, x, n_tokens, in_dim, out_rows);
+}
+
+/* The DFlash2 drafter (metal/dflash2.metal, ds4_dflash2.inc). w holds its
+ * weights; the offsets are bytes into it. */
+static bool dflash2_bind_at(qwen4_bind *b, const ds4_gpu_tensor *t, uint64_t off, uint64_t bytes, const char *what) {
+    if (!qwen4_bind_tensor(b, t, off + bytes, what)) return false;
+    b->off += (NSUInteger)off;
+    return true;
+}
+
+typedef struct {
+    uint32_t n_tokens, dim, stage, slot, pos, valid_from, src_row;
+    float eps;
+} dflash2_args;
+
+/* Speculative rows: a verify leaves the state before it alone and writes the
+ * state after its last row to next; ds4_gpu_qwen4_gdn_advance and _hist_advance
+ * then move next back to any earlier row from the verify's kept inputs (out
+ * may be NULL then). */
+int ds4_gpu_qwen4_conv_keep_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *history,
+                                   ds4_gpu_tensor *next, const void *model_map, uint64_t model_size, uint64_t weight_offset,
+                                   uint32_t n_tokens, uint32_t n_channels, uint32_t conv_kernel) {
+    struct { uint32_t n_tokens, n_channels, conv_kernel, apply_silu; } args = { n_tokens, n_channels, conv_kernel, 1u };
+    const uint64_t row = (uint64_t)n_channels * sizeof(float);
+    qwen4_bind b[5];
+    if (n_tokens == 0 || conv_kernel < 2 || conv_kernel > 4 || !qwen4_bind_tensor(&b[0], x, n_tokens * row, "conv input") ||
+        !qwen4_bind_tensor(&b[1], history, (conv_kernel - 1u) * row, "conv history") ||
+        !qwen4_bind_weight(&b[2], model_map, model_size, weight_offset, conv_kernel * row, "conv weight") ||
+        !qwen4_bind_tensor(&b[3], out, n_tokens * row, "conv output") ||
+        !qwen4_bind_tensor(&b[4], next, (conv_kernel - 1u) * row, "conv next history")) return 0;
+    return qwen4_dispatch(QWEN4_K_CONV_KEEP, &args, sizeof(args), b, 5, MTLSizeMake((n_channels + 255u) / 256u, 1, 1),
+                          MTLSizeMake(256, 1, 1), 0);
+}
+
+int ds4_gpu_qwen4_hist_advance_tensor(ds4_gpu_tensor *next, const ds4_gpu_tensor *x, const ds4_gpu_tensor *history,
+                                      uint32_t n_tokens, uint32_t n_channels, uint32_t n_hist) {
+    struct { uint32_t n_tokens, n_channels, n_hist, pad; } args = { n_tokens, n_channels, n_hist, 0 };
+    const uint64_t row = (uint64_t)n_channels * sizeof(float);
+    qwen4_bind b[3];
+    if (n_tokens == 0 || (n_channels % 256u) != 0 || !qwen4_bind_tensor(&b[0], x, n_tokens * row, "history rows") ||
+        !qwen4_bind_tensor(&b[1], history, n_hist * row, "history") ||
+        !qwen4_bind_tensor(&b[2], next, n_hist * row, "next history")) return 0;
+    return qwen4_dispatch(QWEN4_K_HIST_ADVANCE, &args, sizeof(args), b, 3, MTLSizeMake(n_channels / 256u, 1, 1),
+                          MTLSizeMake(64, n_hist, 1), 0);
+}
+
+int ds4_gpu_qwen4_gdn_advance_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *next, ds4_gpu_tensor *state, const ds4_gpu_tensor *qkv,
+                                     const ds4_gpu_tensor *ga, const ds4_gpu_tensor *gb, uint32_t n_tokens,
+                                     uint32_t n_k_head, uint32_t n_v_head, uint32_t head_dim) {
+    struct { uint32_t n_tokens, n_k_head, n_v_head, head_dim, snap_tok, snap2_tok, keep_state, no_out; } args =
+        { n_tokens, n_k_head, n_v_head, head_dim, n_tokens - 1u, UINT32_MAX, 1u, out == NULL };
+    const uint64_t conv_dim = (uint64_t)(2u * n_k_head + n_v_head) * head_dim, heads = (uint64_t)n_tokens * n_v_head * sizeof(float);
+    const uint64_t state_bytes = (uint64_t)n_v_head * head_dim * head_dim * sizeof(float);
+    qwen4_bind b[7];
+    if (n_tokens == 0 || head_dim != 128u || n_k_head == 0 ||
+        !qwen4_bind_tensor(&b[0], qkv, n_tokens * conv_dim * sizeof(float), "gdn advance qkv") ||
+        !qwen4_bind_tensor(&b[1], ga, heads, "gdn advance g") || !qwen4_bind_tensor(&b[2], gb, heads, "gdn advance beta") ||
+        !qwen4_bind_tensor(&b[3], state, state_bytes, "gdn state") ||
+        !qwen4_bind_tensor(&b[5], next, state_bytes, "gdn next state") ||
+        (out && !qwen4_bind_tensor(&b[4], out, heads * head_dim, "gdn advance output"))) return 0;
+    if (!out) b[4] = b[5];
+    b[6] = b[5];
+    return qwen4_dispatch(QWEN4_K_GDN_SCAN_R4, &args, sizeof(args), b, 7, MTLSizeMake(head_dim / 4u, n_v_head, 1),
+                          MTLSizeMake(32, 1, 1), 0);
+}
+
+int ds4_gpu_dflash2_available(void) {
+    return (g_initialized || ds4_gpu_init()) && ds4_gpu_mpp_available();
+}
+
+/* Q8_0 rows at w + off times x's rows (any count, eight at a time). */
+int ds4_gpu_dflash2_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, uint64_t off,
+                       uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+    for (uint32_t t = 0; t < n_tokens; t += 8u) {
+        const uint32_t n = n_tokens - t < 8u ? n_tokens - t : 8u;
+        qwen4_bind b[3];
+        if (!qwen4_few_mm_shape_ok(n, in_dim, out_rows) ||
+            !dflash2_bind_at(&b[0], w, off, (uint64_t)(in_dim / 32u) * 34u * out_rows, "dflash2 weight")) return 0;
+        ds4_gpu_tensor *xv = t ? ds4_gpu_tensor_view(x, (uint64_t)t * in_dim * 4u, (uint64_t)n * in_dim * 4u) : NULL;
+        ds4_gpu_tensor *ov = t ? ds4_gpu_tensor_view(out, (uint64_t)t * out_rows * 4u, (uint64_t)n * out_rows * 4u) : NULL;
+        const int ok = (!t || (xv && ov)) && qwen4_few_mm_q8(b, t ? ov : out, t ? xv : x, n, in_dim, out_rows);
+        ds4_gpu_tensor_free(ov);
+        ds4_gpu_tensor_free(xv);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+int ds4_gpu_dflash2_tap(ds4_gpu_tensor *taps, const ds4_gpu_tensor *x, uint32_t slot, uint32_t src_row,
+                        uint32_t n_tokens, uint32_t dim) {
+    const dflash2_args args = { .n_tokens = n_tokens, .dim = dim, .slot = slot, .src_row = src_row };
+    qwen4_bind b[2];
+    if (n_tokens == 0 || !qwen4_bind_tensor(&b[0], x, (uint64_t)(src_row + n_tokens) * dim * 4u, "dflash2 tap input") ||
+        !qwen4_bind_tensor(&b[1], taps, (uint64_t)n_tokens * 5u * dim * 4u, "dflash2 taps")) return 0;
+    return qwen4_dispatch(QWEN4_K_DFLASH2_TAP, &args, sizeof(args), b, 2, MTLSizeMake(dim / 256u, (n_tokens + 3u) / 4u, 1),
+                          MTLSizeMake(64, n_tokens < 4u ? n_tokens : 4u, 1), 0);
+}
+
+int ds4_gpu_dflash2_norm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, uint64_t off,
+                         uint32_t n_tokens, uint32_t dim, float eps) {
+    const dflash2_args args = { .n_tokens = n_tokens, .dim = dim, .eps = eps };
+    qwen4_bind b[3];
+    if (n_tokens == 0 || !qwen4_bind_tensor(&b[0], x, (uint64_t)n_tokens * dim * 4u, "dflash2 norm input") ||
+        !dflash2_bind_at(&b[1], w, off, (uint64_t)dim * 4u, "dflash2 norm weight") ||
+        !qwen4_bind_tensor(&b[2], out, (uint64_t)n_tokens * dim * 4u, "dflash2 norm output")) return 0;
+    return qwen4_dispatch(QWEN4_K_DFLASH2_NORM, &args, sizeof(args), b, 3, MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1), 64);
+}
+
+int ds4_gpu_dflash2_conv(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *dyn, const ds4_gpu_tensor *w,
+                         uint64_t off, const ds4_gpu_tensor *residual, uint32_t n_tokens, uint32_t dim) {
+    const dflash2_args args = { .n_tokens = n_tokens, .dim = dim, .stage = residual != NULL };
+    const uint64_t rows = (uint64_t)n_tokens * dim * 4u;
+    qwen4_bind b[5];
+    if (n_tokens != 8u || !qwen4_bind_tensor(&b[0], x, rows, "dflash2 conv input") ||
+        !qwen4_bind_tensor(&b[1], dyn, rows / 4u, "dflash2 conv dynamic") ||
+        !dflash2_bind_at(&b[2], w, off, (uint64_t)dim * 16u, "dflash2 conv base") ||
+        !qwen4_bind_tensor(&b[3], residual ? residual : x, rows, "dflash2 conv residual") ||
+        !qwen4_bind_tensor(&b[4], out, rows, "dflash2 conv output")) return 0;
+    return qwen4_dispatch(QWEN4_K_DFLASH2_CONV, &args, sizeof(args), b, 5, MTLSizeMake(dim / 256u, 2, 1), MTLSizeMake(64, 4, 1), 0);
+}
+
+int ds4_gpu_dflash2_glu(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, uint32_t n_tokens, uint32_t dim) {
+    const dflash2_args args = { .n_tokens = n_tokens, .dim = dim };
+    qwen4_bind b[2];
+    if (n_tokens != 8u || !qwen4_bind_tensor(&b[0], x, (uint64_t)n_tokens * dim * 8u, "dflash2 glu input") ||
+        !qwen4_bind_tensor(&b[1], out, (uint64_t)n_tokens * dim * 4u, "dflash2 glu output")) return 0;
+    return qwen4_dispatch(QWEN4_K_DFLASH2_GLU, &args, sizeof(args), b, 2, MTLSizeMake(dim / 256u, 2, 1), MTLSizeMake(64, 4, 1), 0);
+}
+
+int ds4_gpu_dflash2_prep(ds4_gpu_tensor *q, ds4_gpu_tensor *k, ds4_gpu_tensor *v, const ds4_gpu_tensor *qkv,
+                         const ds4_gpu_tensor *w, uint64_t q_norm, uint64_t k_norm, const ds4_gpu_tensor *rope, float eps) {
+    const dflash2_args args = { .n_tokens = 8u, .eps = eps };
+    qwen4_bind b[7];
+    if (!qwen4_bind_tensor(&b[0], qkv, 8u * 2560u * 4u, "dflash2 qkv") ||
+        !dflash2_bind_at(&b[1], w, q_norm, 512u, "dflash2 q norm") ||
+        !dflash2_bind_at(&b[2], w, k_norm, 512u, "dflash2 k norm") ||
+        !qwen4_bind_tensor(&b[3], rope, 8u * 512u, "dflash2 rope") ||
+        !qwen4_bind_tensor(&b[4], q, 16u * 8u * 512u, "dflash2 q") ||
+        !qwen4_bind_tensor(&b[5], k, 2u * 8u * 512u, "dflash2 k") ||
+        !qwen4_bind_tensor(&b[6], v, 2u * 8u * 512u, "dflash2 v")) return 0;
+    return qwen4_dispatch(QWEN4_K_DFLASH2_PREP, &args, sizeof(args), b, 7, MTLSizeMake(18, 8, 1), MTLSizeMake(64, 1, 1), 16);
+}
+
+int ds4_gpu_dflash2_store(ds4_gpu_tensor *ring_k, ds4_gpu_tensor *ring_v, const ds4_gpu_tensor *kv, const ds4_gpu_tensor *w,
+                          uint64_t k_norms, const ds4_gpu_tensor *rope, uint32_t pos, uint32_t n_tokens, float eps) {
+    const dflash2_args args = { .n_tokens = n_tokens, .pos = pos, .eps = eps };
+    const uint64_t ring = 10ull * 2048u * 512u;
+    qwen4_bind b[5];
+    if (n_tokens == 0 || n_tokens > 2048u || !qwen4_bind_tensor(&b[0], kv, (uint64_t)n_tokens * 2560u * 4u, "dflash2 context kv") ||
+        !dflash2_bind_at(&b[1], w, k_norms, 5u * 512u, "dflash2 k norms") ||
+        !qwen4_bind_tensor(&b[2], rope, (uint64_t)n_tokens * 512u, "dflash2 context rope") ||
+        !qwen4_bind_tensor(&b[3], ring_k, ring, "dflash2 key ring") ||
+        !qwen4_bind_tensor(&b[4], ring_v, ring, "dflash2 value ring")) return 0;
+    return qwen4_dispatch(QWEN4_K_DFLASH2_STORE, &args, sizeof(args), b, 5, MTLSizeMake(10, n_tokens, 1), MTLSizeMake(64, 1, 1), 16);
+}
+
+int ds4_gpu_dflash2_attn(ds4_gpu_tensor *out, const ds4_gpu_tensor *q, const ds4_gpu_tensor *k, const ds4_gpu_tensor *v,
+                         const ds4_gpu_tensor *ring_k, const ds4_gpu_tensor *ring_v, uint32_t layer,
+                         uint32_t len, uint32_t valid_from) {
+    const dflash2_args args = { .n_tokens = 8u, .pos = len, .valid_from = valid_from };
+    const uint64_t ring = 2ull * 2048u * 512u, nsg = 4u;
+    qwen4_bind b[6];
+    if (len == 0 || valid_from > len || !qwen4_bind_tensor(&b[0], q, 16u * 8u * 512u, "dflash2 q") ||
+        !qwen4_bind_tensor(&b[1], k, 2u * 8u * 512u, "dflash2 k") ||
+        !qwen4_bind_tensor(&b[2], v, 2u * 8u * 512u, "dflash2 v") ||
+        !dflash2_bind_at(&b[3], ring_k, layer * ring, ring, "dflash2 key ring") ||
+        !dflash2_bind_at(&b[4], ring_v, layer * ring, ring, "dflash2 value ring") ||
+        !qwen4_bind_tensor(&b[5], out, 8u * 2048u * 4u, "dflash2 attention output")) return 0;
+    return qwen4_dispatch(QWEN4_K_DFLASH2_ATTN, &args, sizeof(args), b, 6, MTLSizeMake(16, 1, 1), MTLSizeMake(32u * nsg, 1, 1),
+                          nsg * (8u * 32u + 8u + 8u * 33u * 4u) * sizeof(float));
 }
 
 int ds4_gpu_qwen4_batch_mm_q8_tensor(

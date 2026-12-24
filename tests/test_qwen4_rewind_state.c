@@ -58,7 +58,8 @@ int main(void) {
     setenv("DS4_QWEN4_VISION_REWIND", "1", 1);
     const bool pld = getenv("DS4_QWEN4_PLD") && getenv("DS4_QWEN4_PLD")[0] == '1';
     ds4_engine_options opt = {.model_path = model, .backend = DS4_BACKEND_METAL, .n_threads = 1,
-                              .context_size = CTX, .glm_mtp = true, .mtp_draft_tokens = 1};
+                              .context_size = CTX, .glm_mtp = true, .mtp_draft_tokens = 1,
+                              .mtp_path = getenv("DS4_TEST_DRAFTER")};   /* a DFlash2 drafter, or none */
     ds4_engine *e = NULL;
     char err[256] = "";
     if (ds4_engine_open(&e, &opt) != 0) fail("engine open");
@@ -121,6 +122,37 @@ int main(void) {
     report("no rewinds", &control);
     report("right after a rewind into a block", &rewound);
     report("other blocks of the rewound pass", &after);
+
+    /* a drafter samples every row of its blocks; the server goes back to a
+     * block's first token when a tool call begins inside it */
+    drift start = {0}, resampled = {0}, reference = {0};
+    if (getenv("DS4_TEST_DRAFTER")) {
+        uint64_t rng = 99;
+        ds4_session_invalidate(x);
+        ds4_session_invalidate(y);
+        if (ds4_session_sync(x, &a, err, sizeof(err)) || ds4_session_sync(y, &a, err, sizeof(err))) fail(err);
+        for (int block = 0; block < 45; block++) {
+            int acc[32];
+            const int from = ds4_session_pos(x), t = ds4_session_sample(x, 0.7f, 0, 0.95f, 0.0f, &rng);
+            int k = ds4_session_eval_speculative(x, t, 32, -1, 0.7f, 0, 0.95f, 0.0f, &rng, acc, 32, err, sizeof(err));
+            if (k <= 0) fail(err);
+            if (block % 3 == 1) {
+                ds4_session_rewind(x, from);
+                if (!ds4_session_checkpoint_valid(x) || ds4_session_pos(x) != from) fail("rewind to a block's start");
+                compare(x, y, &start);
+                if (ds4_session_eval(x, acc[0], err, sizeof(err))) fail(err);
+                k = 1;
+            }
+            for (int i = 0; i < k; i++) if (ds4_session_eval(y, acc[i], err, sizeof(err))) fail(err);
+            compare(x, y, block % 3 == 1 ? &resampled : &reference);
+        }
+        report("sampled blocks", &reference);
+        report("back at a block's start", &start);
+        report("its first token again", &resampled);
+        ds4_session_invalidate(x);
+        if (ds4_session_sync(x, &a, err, sizeof(err)) || !ds4_session_mark_rewind_point(x)) fail("mark rewind point after the blocks");
+        for (int i = 0; i < 8; i++) if (ds4_session_eval(x, a.v[i], err, sizeof(err))) fail(err);
+    }
 
     /* the point: restore it and evaluate another continuation on both */
     ds4_session_rewind(x, a.len);
@@ -204,6 +236,7 @@ int main(void) {
 
     if (pld && (!after_reject || rewinds == after_reject)) fail("a rewind case never came up: the test proved nothing");
     if (wrong_next || rewound.flip_gap > 1.0f || after.flip_gap > 1.0f) fail("a rewind into a block changed the state");
+    if (start.flip_gap > 1.0f || resampled.flip_gap > 1.0f || reference.flip_gap > 1.0f) fail("a sampled block changed the state");
     if (point.max > 0.05f || point.flips) fail("the point did not restore the state");
     if (decoded.max > 0.05f) fail("a point marked after a reply did not restore the state");
     if (loaded.max > 0.05f || loaded.flips) fail("a loaded checkpoint or the point on it is not the state that was saved");
