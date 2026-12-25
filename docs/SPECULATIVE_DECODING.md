@@ -125,6 +125,9 @@ With the drafter, every verified row is sampled with the request's settings,
 with or without `--mtp-exact-sampling`: a seeded request follows the same
 draws as ordinary decoding.
 
+[QWEN4_35B_PRODUCTION.md](QWEN4_35B_PRODUCTION.md) has the settings the local
+gateway uses, with measured speed and accuracy.
+
 ## Sampling and reproducibility
 
 At temperature zero, accepted drafts must match the target's greedy

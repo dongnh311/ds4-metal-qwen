@@ -28,6 +28,14 @@ Objective-C only where Metal requires it and Metal kernels under `metal/`.
 - Avoid large CPU inference runs on macOS; the CPU path has previously exposed kernel VM failures with very large mappings.
 - Do not run multiple huge model processes concurrently. The instance lock is intentional.
 
+## Production
+
+`ds4-server` serves live models behind the local AI-Gateway. Before touching
+that, or Qwen4-35B's speculative decoding, read
+`docs/QWEN4_35B_PRODUCTION.md` (what runs, what must stay off, what is open)
+and `docs/DEPLOY_AI_GATEWAY.md` (the only way to change it). Never stop a slot
+under a live session, and never SIGKILL a Metal process.
+
 ## Layout
 
 - `ds4.c`: model loading, tokenizer, CPU reference code, Metal graph scheduling,
