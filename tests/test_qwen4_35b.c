@@ -1408,23 +1408,34 @@ static void test_metal_screen_35b(void) {
 /* The verify rows' expert tiles against double references: every pair of
  * expert types, experts of one to T rows, the shared expert beside them, an
  * activation outlier per row, and a pair without a route. */
-/* The merged dense passes of a verify, Q8_0: several products of one input, and
- * the hyper-connection mixer behind its norm, against double products. */
+/* The merged dense passes of a verify: several products of one input, Q8_0 and
+ * BF16, and the hyper-connection mixer behind its norm, against double products. */
 static void test_metal_few_dense_35b(void) {
-    enum { E = 2048, HC = 4, R = 256, N = 4, PART = HC * DS4_QWEN4_HC_CHUNKS };
-    const uint32_t in[6] = { E, E, E, E, HC * E, R }, out[6] = { 8192, 4096, 32, 40, R + HC, HC * E };   /* four products, down + inject, up */
+    enum { E = 2048, HC = 4, R = 256, N = 6, PART = HC * DS4_QWEN4_HC_CHUNKS };
+    /* six products, down + inject, up */
+    const uint32_t in[8] = { E, E, E, E, E, E, HC * E, R }, out[8] = { 8192, 512, 1024, 40, 4096, 136, R + HC, HC * E };
+    const bool bf16[8] = { false, false, true, false, false, true };
     assert(ds4_gpu_init() != 0);
     const uint64_t map_sz = 48ull << 20;
-    uint64_t used = 0, off[6];
+    uint64_t used = 0, off[8];
     uint8_t *base = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     assert(base != MAP_FAILED && ds4_gpu_set_model_map(base, map_sz) != 0);
-    float *w[6];
-    for (int k = 0; k < 6; k++) {
-        const uint64_t rb = (uint64_t)(in[k] / 32u) * 34u;
+    float *w[8];
+    for (int k = 0; k < 8; k++) {
+        const uint64_t rb = bf16[k] ? in[k] * 2u : (uint64_t)(in[k] / 32u) * 34u;
         off[k] = used;
         used += (rb * out[k] + 63u) & ~63ull;
         assert(used <= map_sz && (w[k] = malloc((size_t)in[k] * out[k] * sizeof(float))));
         for (uint64_t r = 0; r < out[k]; r++) {
+            if (bf16[k]) {
+                for (uint32_t j = 0; j < in[k]; j++) {
+                    const uint16_t v = f32_to_bf16(0.1f * frand());
+                    const uint32_t bits = (uint32_t)v << 16;
+                    memcpy(base + off[k] + r * rb + j * 2u, &v, 2);
+                    memcpy(w[k] + r * in[k] + j, &bits, 4);
+                }
+                continue;
+            }
             fill_quant_row(base + off[k] + r * rb, 8u, in[k]);
             dequant_row_ref(8u, base + off[k] + r * rb, in[k], w[k] + r * in[k]);
         }
@@ -1436,7 +1447,11 @@ static void test_metal_few_dense_35b(void) {
         for (uint32_t t = 0; t < T; t++) x[t * HC * E + 37u * (t + 1u)] = 200000.0f;   /* past a half's range */
         for (int k = 0; k < N; k++) assert((gy[k] = ds4_gpu_tensor_alloc((uint64_t)T * out[k] * 4u)));
         assert(gx && ds4_gpu_tensor_write(gx, 0, x, (uint64_t)T * E * 4u));
-        if (!ds4_gpu_begin_commands() || !ds4_gpu_qwen4_few_mm_q8_multi_tensor(gy, off, out, N, gx, base, map_sz, T, E)) {
+        ds4_gpu_qwen4_few_part part[N];
+        for (int k = 0; k < N; k++)
+            part[k] = (ds4_gpu_qwen4_few_part){ .out = gy[k], .weight_offset = off[k], .rows = out[k],
+                                                .kind = bf16[k] ? DS4_QWEN4_FEW_BF16 : DS4_QWEN4_FEW_Q8 };
+        if (!ds4_gpu_begin_commands() || !ds4_gpu_qwen4_few_mm_multi_tensor(part, N, gx, base, map_sz, T, E)) {
             printf("  merged dense passes: no tensor ops on this device, skipped\n");
             (void)ds4_gpu_end_commands();
             return;
@@ -1446,9 +1461,41 @@ static void test_metal_few_dense_35b(void) {
             double num = 0.0, den = 0.0, e = 0.0;
             assert(ds4_gpu_tensor_read(gy[k], 0, y, (uint64_t)T * out[k] * 4u));
             for (uint32_t t = 0; t < T; t++) e = rows_rel_err(y + (uint64_t)t * out[k], w[k], NULL, x + (uint64_t)t * E, E, out[k], &num, &den);
-            printf("  merged product %d (%u rows) T=%u: rel=%.2e\n", k, out[k], T, e);
+            printf("  merged product %d (%s, %u rows) T=%u: rel=%.2e\n", k, bf16[k] ? "bf16" : "q8_0", out[k], T, e);
             assert(e < 2e-6);
         }
+        /* the Q8_0 rows as tiles: the same bits */
+        ds4_gpu_tensor *gt = ds4_gpu_tensor_alloc(16384ull * (E / 32u) * 34u), *gz[N];
+        uint64_t at = 0;
+        for (int k = 0; k < N; k++) {
+            assert(gt && (gz[k] = ds4_gpu_tensor_alloc((uint64_t)T * out[k] * 4u)));
+            part[k].out = gz[k];
+            if (bf16[k]) continue;
+            uint8_t *tile = (uint8_t *)ds4_gpu_tensor_contents(gt) + at;
+            const uint32_t blocks = E / 32u, held = (out[k] + 31u) / 32u * 32u;
+            for (uint32_t r = 0; r < held; r++) {
+                for (uint32_t b = 0; b < blocks; b++) {
+                    uint8_t *to = tile + ((uint64_t)(r / 32u) * blocks + b) * DS4_QWEN4_Q8_TILE_BLOCK;
+                    const uint8_t *from = base + off[k] + ((uint64_t)r * blocks + b) * 34u;
+                    memset(to + r % 32u * 32u, 0x55, 32u);   /* rows past the last are not looked at */
+                    memset(to + 1024u + r % 32u * 2u, 0x55, 2u);
+                    if (r >= out[k]) continue;
+                    memcpy(to + r % 32u * 32u, from + 2, 32u);
+                    memcpy(to + 1024u + r % 32u * 2u, from, 2u);
+                }
+            }
+            part[k].tiles = gt;
+            part[k].weight_offset = at;
+            part[k].kind = DS4_QWEN4_FEW_Q8_TILES;
+            at += (uint64_t)held * blocks * 34u;
+        }
+        assert(at <= ds4_gpu_tensor_bytes(gt) && ds4_gpu_begin_commands() &&
+               ds4_gpu_qwen4_few_mm_multi_tensor(part, N, gx, base, map_sz, T, E) && ds4_gpu_end_commands());
+        for (int k = 0; k < N; k++) {
+            assert(memcmp(ds4_gpu_tensor_contents(gy[k]), ds4_gpu_tensor_contents(gz[k]), (uint64_t)T * out[k] * 4u) == 0);
+            ds4_gpu_tensor_free(gz[k]);
+        }
+        ds4_gpu_tensor_free(gt);
         /* the mixer: xn is a normed input, so of ordinary size */
         for (uint32_t i = 0; i < T * HC * E; i++) x[i] = 0.5f * frand();
         ds4_gpu_tensor *gm = ds4_gpu_tensor_alloc((uint64_t)T * E * 4u), *gi = ds4_gpu_tensor_alloc((uint64_t)T * PART * HC * 4u);
@@ -1457,7 +1504,7 @@ static void test_metal_few_dense_35b(void) {
         memset(inj, 0x7f, sizeof(inj));   /* partials the pass does not use must come out zero */
         assert(gm && gi && gl && ga && ds4_gpu_tensor_write(gx, 0, x, (uint64_t)T * HC * E * 4u) &&
                ds4_gpu_tensor_write(gi, 0, inj, (uint64_t)T * PART * HC * 4u) && ds4_gpu_begin_commands() &&
-               ds4_gpu_qwen4_few_hc_tensor(gm, gi, gl, ga, gx, base, map_sz, off[4], off[5], T, E, HC, R, HC) && ds4_gpu_end_commands() &&
+               ds4_gpu_qwen4_few_hc_tensor(gm, gi, gl, ga, gx, base, map_sz, off[6], off[7], T, E, HC, R, HC) && ds4_gpu_end_commands() &&
                ds4_gpu_tensor_read(gm, 0, y, (uint64_t)T * E * 4u) && ds4_gpu_tensor_read(gi, 0, inj, (uint64_t)T * PART * HC * 4u));
         double num = 0.0, den = 0.0, inum = 0.0, iden = 0.0;
         for (uint32_t t = 0; t < T; t++) {
@@ -1465,7 +1512,7 @@ static void test_metal_few_dense_35b(void) {
             double act[R], mix[E] = { 0 };
             for (uint32_t r = 0; r < R + HC; r++) {
                 double s = 0.0;
-                for (uint32_t j = 0; j < HC * E; j++) s += (double)w[4][(uint64_t)r * HC * E + j] * xt[j];
+                for (uint32_t j = 0; j < HC * E; j++) s += (double)w[6][(uint64_t)r * HC * E + j] * xt[j];
                 if (r < R) { act[r] = silu_d(s / HC); continue; }
                 double got = 0.0;
                 for (uint32_t p = 0; p < PART; p++) got += inj[(t * PART + p) * HC + r - R];
@@ -1473,7 +1520,7 @@ static void test_metal_few_dense_35b(void) {
             }
             for (uint32_t r = 0; r < HC * E; r++) {
                 double u = 0.0;
-                for (uint32_t j = 0; j < R; j++) u += (double)w[5][(uint64_t)r * R + j] * act[j];
+                for (uint32_t j = 0; j < R; j++) u += (double)w[7][(uint64_t)r * R + j] * act[j];
                 mix[r % E] += xt[r] / (1.0 + exp(-u)) / HC;
             }
             for (uint32_t d = 0; d < E; d++) { const double e = y[(uint64_t)t * E + d] - mix[d]; num += e * e; den += mix[d] * mix[d]; }
@@ -1485,7 +1532,7 @@ static void test_metal_few_dense_35b(void) {
         for (int k = 0; k < N; k++) ds4_gpu_tensor_free(gy[k]);
         ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(gm); ds4_gpu_tensor_free(gi); ds4_gpu_tensor_free(gl); ds4_gpu_tensor_free(ga);
     }
-    for (int k = 0; k < 6; k++) free(w[k]);
+    for (int k = 0; k < 8; k++) free(w[k]);
     /* base stays mapped, as above */
     printf("PASS test_metal_few_dense_35b\n");
 }

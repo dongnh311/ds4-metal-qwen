@@ -201,6 +201,12 @@ int ds4_gpu_tensor_read_after_selected_event(const ds4_gpu_tensor *tensor,
 int ds4_gpu_end_commands(void);
 int ds4_gpu_submit_commands(void);   /* Metal */
 int ds4_gpu_synchronize(void);
+/* How this thread waits for the GPU from here on (Metal): asleep for ms, once,
+ * then polling.  A core that only wakes for short steps runs them at a low
+ * clock, up to four times slower.  < 0: asleep to the end, the default. */
+void ds4_gpu_wait_poll_after(double ms);
+/* Wait for all submitted command buffers but the last. */
+int ds4_gpu_wait_but_last(void);
 /* DS4_METAL_GPU_STAGE_TIMESTAMPS (Metal): commit the batch in flight without
  * waiting and remember it under a stage tag; the report reads the buffers' GPU
  * start/end once the caller has waited for the token. */
@@ -393,9 +399,21 @@ int ds4_gpu_qwen4_screened_mm_q8_tensor(ds4_gpu_tensor *out, const ds4_gpu_tenso
                                         ds4_gpu_tensor *scratch,
                                         const void *model_map, uint64_t model_size, uint64_t weight_offset,
                                         uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows, float margin, float slack);
-int ds4_gpu_qwen4_few_mm_q8_multi_tensor(ds4_gpu_tensor *const *out, const uint64_t *weight_offsets,
-                                         const uint32_t *rows, uint32_t n, const ds4_gpu_tensor *x,
-                                         const void *model_map, uint64_t model_size, uint32_t n_tokens, uint32_t in_dim);
+/* One of several products of one input: rows x in_dim weights as Q8_0 or BF16
+ * rows of the model map, or as Q8_0 tiles: for 32 rows and every 32 columns
+ * the codes, row after row, then the rows' scales, which take the bytes of the
+ * rows they hold (their number rounded up to 32). */
+#define DS4_QWEN4_FEW_PARTS 6
+#define DS4_QWEN4_Q8_TILE_BLOCK 1088u
+enum { DS4_QWEN4_FEW_Q8, DS4_QWEN4_FEW_BF16, DS4_QWEN4_FEW_Q8_TILES };
+typedef struct {
+    ds4_gpu_tensor *out;
+    const ds4_gpu_tensor *tiles;   /* holds the weights at weight_offset if kind is Q8_TILES */
+    uint64_t weight_offset;
+    uint32_t rows, kind;
+} ds4_gpu_qwen4_few_part;
+int ds4_gpu_qwen4_few_mm_multi_tensor(const ds4_gpu_qwen4_few_part *part, uint32_t n, const ds4_gpu_tensor *x,
+                                      const void *model_map, uint64_t model_size, uint32_t n_tokens, uint32_t in_dim);
 #define DS4_QWEN4_FEW_HC_PLANES 4u
 int ds4_gpu_qwen4_few_hc_tensor(ds4_gpu_tensor *mixed, ds4_gpu_tensor *inj, ds4_gpu_tensor *lo,
                                 ds4_gpu_tensor *lo_act, const ds4_gpu_tensor *xn,

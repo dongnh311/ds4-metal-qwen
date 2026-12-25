@@ -111,6 +111,14 @@ matrix, and so does any caller that reads every logit.
 `DS4_QWEN4_SCREEN=0` always uses the full matrix, and
 `DS4_QWEN4_DFLASH_I4=0` keeps the drafter at 8 bits, without the screen.
 
+With a drafter loaded, the target's dense Q8_0 projections also get a second
+copy in the order the GPU's tensor operations read fastest. It costs about
+1.4 GB of memory, changes no bit of the result and is skipped when experts are
+streamed; `DS4_QWEN4_SPEC_TILES=0` turns it off. While a verify runs, the CPU
+sleeps through the first part of the expected time and then polls for the end,
+which keeps a core busy for part of each cycle; `DS4_QWEN4_SPEC_POLL=0` makes
+it sleep until the GPU signals.
+
 With the drafter, every verified row is sampled with the request's settings,
 with or without `--mtp-exact-sampling`: a seeded request follows the same
 draws as ordinary decoding.

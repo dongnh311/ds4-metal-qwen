@@ -35,6 +35,9 @@ typedef struct ds4_dflash2 {
     uint32_t head_rows;
     int32_t mask;
     float *mask_row;         /* the mask token's embedding */
+    ds4_gpu_tensor *tiles;   /* the trunk's Q8_0 projections as DS4_QWEN4_FEW_Q8_TILES, or NULL */
+    struct { const ds4_tensor *w; uint64_t at; } tiled[8u * DS4_MAX_LAYER];   /* by address */
+    uint32_t n_tiled;
 } ds4_dflash2;
 
 /* One session's context and scratch. */
@@ -52,6 +55,7 @@ static void dfl_free(ds4_dflash2 *d) {
     if (!d) return;
     ds4_gpu_tensor_free(d->w);
     ds4_gpu_tensor_free(d->coarse);
+    ds4_gpu_tensor_free(d->tiles);
     ds4_gpu_tensor_free(d->head);
     free(d->head_ids);
     free(d->mask_row);
@@ -156,6 +160,68 @@ static bool dfl_head_load(ds4_dflash2 *d, const ds4_model *m, const ds4_tensor *
     return true;
 }
 
+typedef struct { const uint8_t *src; uint8_t *dst; uint32_t blocks, rows; } dfl_q8;
+
+static void dfl_q8_tile(void *ctx, size_t tile) {
+    const dfl_q8 *j = ctx;
+    uint8_t *dst = j->dst + (uint64_t)tile * j->blocks * DS4_QWEN4_Q8_TILE_BLOCK;
+    for (uint32_t r = 0; r < 32u; r++) {
+        const uint8_t *src = j->src + ((uint64_t)tile * 32u + r) * j->blocks * 34u;
+        const bool live = tile * 32u + r < j->rows;
+        for (uint32_t b = 0; b < j->blocks; b++) {
+            uint8_t *out = dst + (uint64_t)b * DS4_QWEN4_Q8_TILE_BLOCK;
+            if (live) { memcpy(out + r * 32u, src + b * 34u + 2u, 32u); memcpy(out + 1024u + r * 2u, src + b * 34u, 2u); }
+            else { memset(out + r * 32u, 0, 32u); memset(out + 1024u + r * 2u, 0, 2u); }
+        }
+    }
+}
+
+static void dfl_q8_write(uint8_t *dst, const uint8_t *src, uint32_t in, uint32_t rows) {
+    dfl_q8 j = { .src = src, .dst = dst, .blocks = in / 32u, .rows = rows };
+    dispatch_apply_f((rows + 31u) / 32u, DISPATCH_APPLY_AUTO, &j, dfl_q8_tile);
+}
+
+/* Copies the trunk's wide Q8_0 projections, 1.4 GB, into the order a verify
+ * reads them in.  It goes on without them when that fails, when memory is short
+ * enough to stream experts, or with DS4_QWEN4_SPEC_TILES=0. */
+static void dfl_tiles_load(ds4_dflash2 *d, const ds4_model *m, const ds4_weights *w) {
+    const char *env = getenv("DS4_QWEN4_SPEC_TILES");
+    if ((env && env[0] == '0') || ds4_gpu_ssd_streaming_enabled()) return;
+    uint64_t bytes = 0;
+    uint32_t n = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *l = &w->layer[il];
+        const ds4_tensor *const of[] = { l->lin_qkv, l->lin_gate, l->lin_alpha, l->lin_beta, l->lin_out,
+                                         l->attn_q, l->attn_k, l->attn_v, l->attn_output };
+        for (size_t i = 0; i < sizeof(of) / sizeof(of[0]); i++) {
+            if (!of[i] || of[i]->type != DS4_TENSOR_Q8_0 || of[i]->ndim != 2 || (of[i]->dim[0] % 32u) != 0 ||
+                n == sizeof(d->tiled) / sizeof(d->tiled[0])) continue;
+            uint32_t at = n++;
+            for (; at > 0 && d->tiled[at - 1u].w > of[i]; at--) d->tiled[at] = d->tiled[at - 1u];
+            d->tiled[at].w = of[i];
+            d->tiled[at].at = bytes;
+            bytes += (of[i]->dim[1] + 31u) / 32u * (of[i]->dim[0] / 32u) * DS4_QWEN4_Q8_TILE_BLOCK;
+        }
+    }
+    if (!n || !(d->tiles = ds4_gpu_tensor_alloc(bytes))) return;
+    for (uint32_t i = 0; i < n; i++) {
+        const ds4_tensor *t = d->tiled[i].w;
+        dfl_q8_write((uint8_t *)ds4_gpu_tensor_contents(d->tiles) + d->tiled[i].at, tensor_data(m, t), (uint32_t)t->dim[0], (uint32_t)t->dim[1]);
+    }
+    d->n_tiled = n;
+}
+
+static const ds4_gpu_tensor *dfl_tiled(const ds4_dflash2 *d, const ds4_tensor *w, uint64_t *at) {
+    uint32_t lo = 0, hi = d->n_tiled;
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2u;
+        if (d->tiled[mid].w < w) lo = mid + 1u; else hi = mid;
+    }
+    if (lo == d->n_tiled || d->tiled[lo].w != w) return NULL;
+    *at = d->tiled[lo].at;
+    return d->tiles;
+}
+
 static ds4_dflash2 *dfl_load(const ds4_model *f, const ds4_model *m, const ds4_weights *w) {
     if (!ds4_model_is_qwen4_35b() || !ds4_gpu_dflash2_available()) {
         fprintf(stderr, "ds4: a DFlash2 drafter runs beside Qwen4-35B on a GPU with tensor ops\n");
@@ -233,6 +299,7 @@ static ds4_dflash2 *dfl_load(const ds4_model *f, const ds4_model *m, const ds4_w
     d->mask = (int32_t)mask;
     d->mask_row = xmalloc(DFL_E * sizeof(float));
     qwen4_ref_row(m, w->token_embd, mask, d->mask_row);
+    dfl_tiles_load(d, m, w);
     return d;
 }
 
@@ -269,26 +336,36 @@ static void dfl_rope(ds4_gpu_tensor *t, uint32_t pos, uint32_t n) {
         }
 }
 
+/* Encode the keys and values, s->ctx_kv, of n <= DFL_CTX_ROWS tap rows [n][5][E]. */
+static bool dfl_encode_rows(const ds4_dflash2 *d, ds4_dflash2_state *s, const ds4_gpu_tensor *taps, uint32_t n) {
+    return ds4_gpu_dflash2_mm(s->ctx, taps, d->w, d->fc, n, DFL_LAYERS * DFL_E, DFL_E, d->i4) &&
+           ds4_gpu_dflash2_norm(s->ctx_n, s->ctx, d->w, d->ctx_norm, n, DFL_E, DFL_EPS) &&
+           ds4_gpu_dflash2_mm(s->ctx_kv, s->ctx_n, d->w, d->ctx_kv, n, DFL_E, DFL_LAYERS * 512u, d->i4);
+}
+
 /* Encode the context of tokens [0, n) at positions pos .. pos + n - 1 from their
- * tap rows [n][5][E]. A gap drops what the rings held; a step back keeps what
- * is before pos. The rope table must not be in flight. */
-static bool dfl_encode_context(const ds4_dflash2 *d, ds4_dflash2_state *s, const ds4_gpu_tensor *taps, const int *tokens,
-                               uint32_t pos, uint32_t n) {
+ * tap rows [n][5][E], or if rows is given from what dfl_encode_rows made of
+ * those rows. A gap drops what the rings held; a step back keeps what is before
+ * pos. The rope table must not be in flight. */
+static bool dfl_encode_context(const ds4_dflash2 *d, ds4_dflash2_state *s, const ds4_gpu_tensor *taps, const uint8_t *rows,
+                               const int *tokens, uint32_t pos, uint32_t n) {
     s->ahead = -1;
     if (n == 0 || n > DFL_WINDOW) return false;
     if (pos > s->len || pos < s->from) s->from = pos;
     dfl_rope(s->ctx_rope, pos, n);
     bool ok = true;
-    for (uint32_t t = 0; ok && t < n; t += DFL_CTX_ROWS) {
-        const uint32_t k = n - t < DFL_CTX_ROWS ? n - t : DFL_CTX_ROWS;
-        const uint64_t row = DFL_LAYERS * DFL_E * sizeof(float);
-        ds4_gpu_tensor *in = ds4_gpu_tensor_view(taps, t * row, k * row);
+    for (uint32_t t = 0, k; ok && t < n; t += k) {
+        const uint64_t row = DFL_LAYERS * DFL_E * sizeof(float), kv_row = DFL_LAYERS * 512u * sizeof(float);
+        const uint32_t from = rows ? rows[t] : 0;
+        if (rows) for (k = 1; t + k < n && rows[t + k] == from + k; k++) {}   /* a run of them */
+        else k = n - t < DFL_CTX_ROWS ? n - t : DFL_CTX_ROWS;
+        ds4_gpu_tensor *in = rows ? NULL : ds4_gpu_tensor_view(taps, t * row, k * row);
+        ds4_gpu_tensor *kv = ds4_gpu_tensor_view(s->ctx_kv, from * kv_row, k * kv_row);
         ds4_gpu_tensor *rope = ds4_gpu_tensor_view(s->ctx_rope, t * 512ull, k * 512ull);
-        ok = in && rope && ds4_gpu_dflash2_mm(s->ctx, in, d->w, d->fc, k, DFL_LAYERS * DFL_E, DFL_E, d->i4) &&
-             ds4_gpu_dflash2_norm(s->ctx_n, s->ctx, d->w, d->ctx_norm, k, DFL_E, DFL_EPS) &&
-             ds4_gpu_dflash2_mm(s->ctx_kv, s->ctx_n, d->w, d->ctx_kv, k, DFL_E, DFL_LAYERS * 512u, d->i4) &&
-             ds4_gpu_dflash2_store(s->ring_k, s->ring_v, s->ctx_kv, d->w, d->k_norms, rope, pos + t, k, DFL_EPS);
+        ok = kv && rope && (rows || (in && dfl_encode_rows(d, s, in, k))) &&
+             ds4_gpu_dflash2_store(s->ring_k, s->ring_v, kv, d->w, d->k_norms, rope, pos + t, k, DFL_EPS);
         ds4_gpu_tensor_free(rope);
+        ds4_gpu_tensor_free(kv);
         ds4_gpu_tensor_free(in);
     }
     for (uint32_t t = 0; t < n; t++) s->token[(pos + t) % DFL_WINDOW] = tokens[t];
@@ -547,6 +624,16 @@ static bool qwen4_graph_screened_output(ds4_qwen4_gpu_graph *g, const ds4_model 
                                                w->output->abs_offset, T, DFL_E, DS4_N_VOCAB, QWEN4_SCREEN_MARGIN, g->spec_slack) != 0;
 }
 
+/* End a verify's T rows and wait for them.  What the drafter makes of them runs
+ * on meanwhile (g->spec_ctx): that takes no word on which are accepted. */
+static bool qwen4_graph_spec_end(ds4_qwen4_gpu_graph *g, uint32_t T) {
+    g->spec_ctx = !ds4_gpu_ssd_streaming_enabled();
+    if (!g->spec_ctx) return ds4_gpu_end_commands() != 0;
+    if (!ds4_gpu_flush_commands()) return false;
+    const bool ok = dfl_encode_rows(g->dfl_w, g->dfl, g->dfl_tap, T);
+    return ds4_gpu_submit_commands() && ds4_gpu_wait_but_last() && ok;
+}
+
 /* Run the rows of g->spec_tree, toks[0..T), from the live state. Their logits
  * stay in g->logits, and qwen4_graph_spec_commit has to follow. On failure
  * nothing changed. */
@@ -578,7 +665,7 @@ static bool qwen4_graph_spec_verify(ds4_qwen4_gpu_graph *g, const ds4_model *m, 
 }
 
 /* Bring the accepted rows of a verify, rows[0..n) down one path, to the slots
- * of their positions.  The GPU is idle. */
+ * of their positions.  The GPU is idle but for g->spec_ctx. */
 static void qwen4_graph_spec_compact(ds4_qwen4_gpu_graph *g, const uint8_t *rows, uint32_t n) {
     const uint32_t mode = qwen4_kv_mode(g), pos0 = g->snap0_pos, first = pos0 / 4u;
     const size_t kv = (size_t)DS4_N_HEAD_KV * DS4_N_HEAD_DIM, kv_row = mode == 0 ? kv * 2u : mode == 1u ? kv : kv / 2u;
@@ -608,7 +695,7 @@ static void qwen4_graph_spec_compact(ds4_qwen4_gpu_graph *g, const uint8_t *rows
         if (ends) blocks++;
         if (from == to) continue;
         DFL_MOVE(g->pos3, (size_t)16u, to, from);
-        DFL_MOVE(g->dfl_tap, (size_t)DFL_LAYERS * DFL_E * sizeof(float), i, rows[i]);
+        if (!g->spec_ctx) DFL_MOVE(g->dfl_tap, (size_t)DFL_LAYERS * DFL_E * sizeof(float), i, rows[i]);
     }
 #undef DFL_MOVE
 }

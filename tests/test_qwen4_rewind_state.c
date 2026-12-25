@@ -156,19 +156,24 @@ int main(void) {
          * a reader of all of them must leave the token drawn ahead as it is.
          * Either makes the session's next verifies whole: a new one for each. */
         for (int reader = 0; reader < 2; reader++) {
-            ds4_session *w = NULL, *z = NULL;
-            if (ds4_session_create(&w, e, CTX) || ds4_session_create(&z, e, CTX)) fail("session create");
-            ds4_session_invalidate(y);
-            if (ds4_session_sync(w, &a, err, sizeof(err)) || ds4_session_sync(y, &a, err, sizeof(err))) fail(err);
+            ds4_session *w = NULL, *z = NULL, *whole = NULL;
+            ds4_token_score top[4];
+            uint64_t again = rng;
+            if (ds4_session_create(&w, e, CTX) || ds4_session_create(&z, e, CTX) || ds4_session_create(&whole, e, CTX)) fail("session create");
+            if (ds4_session_sync(w, &a, err, sizeof(err)) || ds4_session_sync(whole, &a, err, sizeof(err))) fail(err);
             for (int block = 0; block < 12; block++) {
                 int acc[32];
                 const int t = ds4_session_sample(w, 0.7f, 0, 0.95f, 0.05f, &rng);
                 const int k = ds4_session_eval_speculative(w, t, 32, -1, 0.7f, 0, 0.95f, 0.05f, &rng, acc, 32, err, sizeof(err));
                 if (k <= 0) fail(err);
-                for (int i = 0; i < k; i++) if (ds4_session_eval(y, acc[i], err, sizeof(err))) fail(err);
+                /* the same blocks on a session whose verifies are whole from the second on */
+                int same[32];
+                if (block == 1 && ds4_session_top_logprobs(whole, top, 4) != 4) fail("top logprobs");
+                if (ds4_session_sample(whole, 0.7f, 0, 0.95f, 0.05f, &again) != t ||
+                    ds4_session_eval_speculative(whole, t, 32, -1, 0.7f, 0, 0.95f, 0.05f, &again, same, 32, err, sizeof(err)) != k ||
+                    memcmp(acc, same, (size_t)k * sizeof(int)) != 0 || again != rng) fail("a screened block takes other tokens than a whole one");
             }
             if (reader) {
-                ds4_token_score top[4];
                 const uint64_t drawn = rng;
                 if (ds4_session_top_logprobs(w, top, 4) != 4) fail("top logprobs");
                 (void)ds4_session_sample(w, 0.7f, 0, 0.95f, 0.05f, &rng);
@@ -180,10 +185,11 @@ int main(void) {
                 rewind(fp);
                 if (ds4_session_load_payload(z, fp, (uint64_t)bytes, err, sizeof(err))) fail(err);
                 fclose(fp);
-                compare(z, y, &saved);
+                compare(z, whole, &saved);
             }
             ds4_session_free(w);
             ds4_session_free(z);
+            ds4_session_free(whole);
         }
         report("a checkpoint after screened blocks", &saved);
         ds4_session_invalidate(x);
@@ -277,8 +283,7 @@ int main(void) {
     if (point.max > 0.05f || point.flips) fail("the point did not restore the state");
     if (decoded.max > 0.05f) fail("a point marked after a reply did not restore the state");
     if (loaded.max > 0.05f || loaded.flips) fail("a loaded checkpoint or the point on it is not the state that was saved");
-    /* the blocks alone drift by 0.04 here; approximate logits are 0.9 off */
-    if (saved.max > 0.25f) fail("a checkpoint holds logits that a verify left approximate");
+    if (saved.max > 0.05f) fail("a checkpoint holds logits that a verify left approximate");
     if (redrawn) fail("reading the logits lost the token drawn ahead");
     if (left != -1) fail("a foreign prompt kept the rewind point");
     printf("PASS: qwen4 rewind state (pld=%d)\n", pld);
