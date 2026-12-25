@@ -9,13 +9,13 @@ still open. State of 2026-12-26. Update this file with every change to the row;
 | | |
 | --- | --- |
 | Registry row | `unsloth--Qwen4-35B-A3B-UD-Q4_K_M`, port 18087 (Qwen3.8 is on 18086; the gateway on 8090) |
-| Installed build | `prod/qwen4-dflash2-20261225` = `fcf31f7d` |
-| DFlash2 drafter | **off** since 2026-12-25 23:36; the built-in MTP layer drafts, about 75 t/s |
-| Fixed build | `develop` from `1b1a94dd` on, **not deployed yet** |
+| Installed build | `prod/qwen4-dflash2-fix-20261226` = `b4ff2be9`, since 2026-12-26 06:53 |
+| DFlash2 drafter | **on** |
+| Qwen3.8 on this build | not run yet, see Open |
 
-**Do not switch the drafter on with `fcf31f7d`.** That build replays the whole
-conversation at most tool calls (10 s and more from 12K tokens of context on).
-Deploy `1b1a94dd` or later first.
+**Do not go back to `prod/qwen4-dflash2-20261225` (`fcf31f7d`) with the drafter
+on.** That build replays the whole conversation at most tool calls (10 s and
+more from 12K tokens of context on).
 
 ## The command
 
@@ -26,8 +26,11 @@ Paths below are relative to `~/.local/share/ai-gateway/ds4-models/`.
 DS4_METAL_DISABLE_QUEUE_KEEPALIVE=1 DS4_QWEN4_PLE_PREFETCH_FULL=0 \
 DS4_QWEN4_MTP_DRAFT_VOCAB=Qwen3.8-Flash-Next-draft-vocab-vi-en-code-64k.txt \
 DS4_QWEN4_KV_GROW=1 DS4_QWEN4_KV_Q4=0 DS4_QWEN4_VISION_REWIND=1 DS4_QWEN4_PLD=1 \
+DS4_QWEN4_DFLASH_VOCAB=qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-draft-vocab.txt \
 ds4-server --metal -m qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
-  -c 262144 --prefill-chunk 8192 --mtp --mtp-timing --think-budget 4096 \
+  -c 262144 --prefill-chunk 8192 \
+  --mtp --mtp-model qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-vi-code-Q8_0.gguf \
+  --mtp-timing --think-budget 4096 \
   --kv-disk-dir ~/.local/share/ai-gateway/ds4-kv-cache-qwen4-35b --kv-disk-space-mb 32768 \
   --kv-cache-cold-max-tokens 262144 --kv-cache-min-tokens 4096 --rewind-point-min-tokens 512 \
   --vision qwen4-35b-a3b/mmproj-F16.gguf \
@@ -35,24 +38,15 @@ ds4-server --metal -m qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf 
   --host 127.0.0.1 --port 18087
 ```
 
-The drafter adds these to it, and nothing else changes:
-
-```sh
-DS4_QWEN4_DFLASH_VOCAB=qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-draft-vocab.txt
---mtp-model qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-vi-code-Q8_0.gguf
-```
-
-The complete row with the drafter is kept as
-`runtime-registry.json.bak-dflash2-on-20261225`. It also sets
-`DS4_QWEN4_SPEC_POLL=0`, which `fcf31f7d` needs and later builds do not. Take
-the Qwen4 row from it, never the whole file: other rows may have changed since.
+`DS4_QWEN4_DFLASH_VOCAB` and `--mtp-model` are all that the drafter adds;
+without the two, the built-in MTP layer drafts.
 
 | File | sha256 |
 | --- | --- |
 | `Qwen4-35B-A3B-DFlash2-vi-code-Q8_0.gguf` | `a128e77ceda299cd2686a2f6cc7a75e8ca7882331cc1a97fc563c18b6f066470` |
 | `Qwen4-35B-A3B-DFlash2-draft-vocab.txt` | `e433994324cb670e1e870769fa36c5831bd2ddff66404f98382670abd65e79f3` |
 
-Both are in the private Hugging Face repository
+Both are in the public Hugging Face repository
 `dongnhdev/Qwen4-35B-A3B-DFlash2-vi-code-GGUF`, with the safetensors.
 
 Settings that look removable and are not:
@@ -79,8 +73,12 @@ drafter:
 | Memory at 240K tokens | 13 GB | 15 GB, some swap |
 
 Agent turns through launchd (12K tokens of context, temperature 0.6, eight tool
-calls), drafter on: `fcf31f7d` stalled in 7 of 88 chunks and made 40 t/s;
-`1b1a94dd` stalled in none of 71 and made 194 t/s.
+calls), drafter on: `fcf31f7d` stalled in 7 of 88 chunks and made 38 t/s;
+`1b1a94dd` stalled in none of 71 and made 117 t/s, and 103 to 106 through the
+gateway with other work on the machine. Real tool traffic made 68 to 72 t/s with
+the MTP layer. (The message of `03bb541b` says 40 and 194: those were divided by
+the client's time, which misses calls that arrive in one piece. Read decode
+speed from the server's log.)
 
 ## Switching parts of the drafter off
 
@@ -108,11 +106,12 @@ nearly tied; that is rounding, not a fault.
 
 ## Open
 
-1. Deploy `1b1a94dd` or later and switch the drafter on. Every ds4 row shares
-   the binary, so the smoke of Qwen3.8 belongs to that deploy.
+1. Smoke Qwen3.8 on the installed build. Every ds4 row shares the binary, and
+   this deploy went out without it for want of memory; the owner agreed. With
+   that row's settings the change only allocates one more row of logits.
 2. Qwen3.8's full regression gate (`speed-bench/qwen-regression`) has not run
    against this work, only its smokes on `fcf31f7d`, identical to the build
-   before. It needs about 43 GB: only when the owner says the machine is free.
+   before. Both need about 43 GB: only when the owner says the machine is free.
    Record a fresh reference with `prod/qwen4-parallel-calls-20261224` first; the
    stored one is stale.
 3. A Q6 build of the model waits until 200 t/s is reached; code is there,
@@ -121,5 +120,7 @@ nearly tied; that is rounding, not a fault.
 ## Rollback
 
 The drafter off, on any build: take `--mtp-model` and
-`DS4_QWEN4_DFLASH_VOCAB` out of the row. The build before it:
+`DS4_QWEN4_DFLASH_VOCAB` out of the row, or restore the row from
+`runtime-registry.json.bak-prod-qwen4-dflash2-fix-20261226` (the row only: others
+may have changed since). The last build without this work:
 `./deploy-ai-gateway.sh install prod/qwen4-parallel-calls-20261224`.
