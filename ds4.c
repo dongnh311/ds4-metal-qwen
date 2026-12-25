@@ -79886,6 +79886,26 @@ static int qwen4_pld_span2(const int *cp, int cn, int first_token, int want, int
     }
     return 0;
 }
+
+/* Room for a verify's logit rows, and one for the logits before it. */
+static float *qwen4_verify_rows(ds4_session *s) {
+    const uint32_t n = s->qwen4_graph.n_logit_rows;
+    if (!s->qwen4_verify_logits) s->qwen4_verify_logits = xmalloc((size_t)((n > 4u ? n : 4u) + 1u) * DS4_N_VOCAB * sizeof(float));
+    return s->qwen4_verify_logits;
+}
+
+/* The server returns to a block's first token when the sampling changes there:
+ * a tool call begins or ends in it, or its syntax gives way to an argument.
+ * snap0 holds the state before the block; keep the logits that go with it, or
+ * that rewind resets the graph and replays the whole conversation.  Call it
+ * while s->logits still is the row before the block. */
+static void qwen4_keep_block_start(ds4_session *s) {
+    ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    g->snap0_logit_row = g->n_logit_rows > 4u ? g->n_logit_rows : 4u;
+    memcpy(qwen4_verify_rows(s) + (size_t)g->snap0_logit_row * DS4_N_VOCAB, s->logits, (size_t)DS4_N_VOCAB * sizeof(float));
+    g->snap0_valid = true;
+}
+
 /* PROBE (DS4_QWEN4_PLD_SPAN): verify [first_token, span...] in one forward, accept
  * the longest argmax-matching prefix, then ALWAYS restore snap0 and replay the
  * committed tokens for a clean recurrent state. Always-replay isolates the
@@ -79898,14 +79918,13 @@ static int qwen4_span_verify(ds4_session *s, int first_token, const int *span, i
     if (ns + 1 > accepted_cap) ns = accepted_cap - 1;
     if (ns < 1) return 0;
     const uint32_t T = (uint32_t)ns + 1u;
-    if (!s->qwen4_verify_logits)
-        s->qwen4_verify_logits = xmalloc((size_t)(g->n_logit_rows > 4u ? g->n_logit_rows : 4u) * (size_t)V * sizeof(float));
-    float *rows = s->qwen4_verify_logits;
+    float *rows = qwen4_verify_rows(s);
     int toks[18]; toks[0] = first_token;
     for (int i = 0; i < ns; i++) toks[1 + i] = span[i];
     /* snap0 and the logit rows paired with every snapshot are overwritten here */
     g->snap_valid = g->snap2_valid = g->snap0_valid = g->span_snap_valid = false;
     if (!qwen4_graph_ensure_snap0(g) || !qwen4_graph_state_copy0(g, true)) return -2; /* caller falls back */
+    qwen4_keep_block_start(s);
     g->snap_after_first = false; g->snap_after_second = false;
     g->verify_rows_exact = true;             /* per-row exact attention/gate over the span */
     ds4_gpu_qwen4_set_verify_rows_exact(true);
@@ -80223,8 +80242,7 @@ static int qwen4_spec_block(ds4_session *s, const int *toks, const uint8_t *pare
     qwen4_draws d = { .rows = rows, .how = how };
     if (draw) {
         /* no snapshot is left whose logits these rows held */
-        if (!s->qwen4_verify_logits) s->qwen4_verify_logits = xmalloc((size_t)g->n_logit_rows * V * sizeof(float));
-        d.scratch = s->qwen4_verify_logits;
+        d.scratch = qwen4_verify_rows(s);
         d.before[0] = *how->rng;
         for (uint32_t r = 1; r < T; r++) {
             d.before[r] = d.before[tree->path[r][tree->depth[r] - 1u]];
@@ -80251,13 +80269,7 @@ static int qwen4_spec_block(ds4_session *s, const int *toks, const uint8_t *pare
         if (next >= T) break;
         row = next;
     }
-    if (draw) {
-        /* The server returns to the block's start when a tool call begins in
-         * it: the logits there, now that the draws are done with the room. */
-        g->snap0_logit_row = DFL_ROWS - 1u;
-        memcpy(s->qwen4_verify_logits + (size_t)g->snap0_logit_row * V, s->logits, (size_t)V * sizeof(float));
-        g->snap0_valid = true;
-    }
+    qwen4_keep_block_start(s);
     memcpy(s->logits, rows + (size_t)row * V, (size_t)V * sizeof(float));
     if (g->spec_slack >= 0) qwen4_logits_screened(s, (const float *)ds4_gpu_tensor_contents(g->mixed) + (size_t)row * DFL_E, g->spec_slack);
     s->spec_next.valid = draw;
@@ -80445,20 +80457,17 @@ static int ds4_session_qwen4_spec_cycle(ds4_session *s, int first_token, float t
     const int toks[3] = { first_token, d, d2 };
     const uint32_t T = deep ? 3u : 2u;
     /* Three verifier rows plus the logits before the block, for exact rewinds. */
-    if (!s->qwen4_verify_logits) s->qwen4_verify_logits = xmalloc((size_t)(s->qwen4_graph.n_logit_rows > 4u ? s->qwen4_graph.n_logit_rows : 4u) * (size_t)V * sizeof(float));
-    float *rows = s->qwen4_verify_logits;
-    /* Exact sampling rewinds to the block start to resample the boundary
-     * token when the caller discards a block that crossed a sampling-mode
-     * boundary (server tool-syntax transitions).  The row-0 snapshot below
-     * cannot serve that rewind, so save the pre-verify state first; without
-     * it the rewind resets the recurrent state and the next eval replays
-     * the whole kept context. */
-    if (s->engine->dspark_exact_sampling) g->span_snap_valid = false;   /* the save below reuses snap0 */
-    g->snap0_valid = s->engine->dspark_exact_sampling &&
-        qwen4_graph_ensure_snap0(g) &&
-        qwen4_graph_state_copy0(g, true);
-    g->snap0_logit_row = 3u;
-    if (g->snap0_valid) memcpy(rows + (size_t)3u * V, s->logits, (size_t)V * sizeof(float));
+    float *rows = qwen4_verify_rows(s);
+    /* Exact sampling, and any request beside a drafter, rewinds to the block
+     * start to resample the boundary token when the caller discards a block
+     * that crossed a sampling-mode boundary (server tool-syntax transitions).
+     * The row-0 snapshot below cannot serve that rewind, so save the
+     * pre-verify state first; without it the rewind resets the recurrent state
+     * and the next eval replays the whole kept context. */
+    const bool back = exact_sampling || s->engine->dspark_exact_sampling;
+    if (back) g->span_snap_valid = false;   /* the save below reuses snap0 */
+    g->snap0_valid = false;
+    if (back && qwen4_graph_ensure_snap0(g) && qwen4_graph_state_copy0(g, true)) qwen4_keep_block_start(s);
     /* the recurrent kernels snapshot their state after row 0 (and row 1 for
      * the 3-row verify), so a rejected draft only needs the snapshot
      * restored, not a replay of the accepted prefix */
@@ -86851,8 +86860,7 @@ int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *items, int count
         for (int i = 0; i < count; i++) {
             ds4_session *s = items[i].session;
             ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
-            if (!s->qwen4_verify_logits) s->qwen4_verify_logits = xmalloc((size_t)(s->qwen4_graph.n_logit_rows > 4u ? s->qwen4_graph.n_logit_rows : 4u) * (size_t)V * sizeof(float));
-            float *rows = s->qwen4_verify_logits;
+            float *rows = qwen4_verify_rows(s);
             if (!ds4_gpu_tensor_read(arena->batch_logits, (uint64_t)mem[i].row0 * V * sizeof(float), rows,
                                      (uint64_t)mem[i].n * V * sizeof(float))) {
                 for (int j = 0; j < count; j++) ds4_session_invalidate(items[j].session);

@@ -82,7 +82,9 @@ int main(void) {
     if (!ds4_session_mark_rewind_point(x) || ds4_session_rewind_point_pos(x) != a.len) fail("mark rewind point");
 
     drift control = {0}, rewound = {0}, after = {0}, point = {0};
-    int spans = 0, rewinds = 0, after_reject = 0, wrong_next = 0;
+    drift greedy_start = {0};
+    const bool drafter = getenv("DS4_TEST_DRAFTER") != NULL;
+    int spans = 0, rewinds = 0, after_reject = 0, wrong_next = 0, starts = 0;
     for (int pass = 0; pass < 2; pass++) {
         spans = 0;
         int prev = 0;
@@ -95,6 +97,18 @@ int main(void) {
             const bool span = k >= 4, rejected = prev == 1;
             spans += span;
             prev = k;
+            /* back to the block's first token, which the server takes again
+             * alone when the sampling changes there: a tool call's syntax is
+             * greedy, its arguments are not.  A state that was reset instead
+             * keeps the logits of the block's end. */
+            if (pass == 1 && k >= (drafter ? 2 : 4) && ++starts % 4 == 0) {
+                ds4_session_rewind(x, start);
+                if (!ds4_session_checkpoint_valid(x) || ds4_session_pos(x) != start) fail("rewind to a greedy block's start");
+                compare(x, y, &greedy_start);
+                if (ds4_session_eval(x, acc[0], err, sizeof(err)) || ds4_session_eval(y, acc[0], err, sizeof(err))) fail(err);
+                compare(x, y, &after);
+                continue;
+            }
             if (span && pass == 1 && (rejected || spans % 3 == 0)) {
                 keep = rejected ? 1 : 1 + (spans * 5) % (k - 1);
                 after_reject += rejected;
@@ -121,6 +135,7 @@ int main(void) {
     }
     report("no rewinds", &control);
     report("right after a rewind into a block", &rewound);
+    report("back at a greedy block's start", &greedy_start);
     report("other blocks of the rewound pass", &after);
 
     /* a drafter samples every row of its blocks; the server goes back to a
@@ -172,6 +187,22 @@ int main(void) {
                 if (ds4_session_sample(whole, 0.7f, 0, 0.95f, 0.05f, &again) != t ||
                     ds4_session_eval_speculative(whole, t, 32, -1, 0.7f, 0, 0.95f, 0.05f, &again, same, 32, err, sizeof(err)) != k ||
                     memcmp(acc, same, (size_t)k * sizeof(int)) != 0 || again != rng) fail("a screened block takes other tokens than a whole one");
+                /* syntax, then an argument that begins inside a block: the row
+                 * a greedy block left is exact only at its top, and the
+                 * sampler reads further down once the rewind brings it back */
+                if (block % 3 != 1) continue;   /* never the last block: the token drawn ahead is looked at below */
+                for (int greedy = 0; greedy < 2; greedy++) {
+                    const int from = ds4_session_pos(w), g = ds4_session_argmax(w);
+                    const int n = ds4_session_eval_speculative_argmax(w, g, 32, -1, acc, 32, err, sizeof(err));
+                    if (n <= 0) fail(err);
+                    if (ds4_session_argmax(whole) != g ||
+                        ds4_session_eval_speculative_argmax(whole, g, 32, -1, same, 32, err, sizeof(err)) != n ||
+                        memcmp(acc, same, (size_t)n * sizeof(int)) != 0) fail("a screened greedy block takes other tokens than a whole one");
+                    if (!greedy) continue;
+                    ds4_session_rewind(w, from);
+                    ds4_session_rewind(whole, from);
+                    if (ds4_session_pos(w) != from || ds4_session_pos(whole) != from) fail("rewind to a screened block's start");
+                }
             }
             if (reader) {
                 const uint64_t drawn = rng;
@@ -278,6 +309,8 @@ int main(void) {
     printf("point after a foreign prompt: %d\n", left);
 
     if (pld && (!after_reject || rewinds == after_reject)) fail("a rewind case never came up: the test proved nothing");
+    if (drafter && !greedy_start.rows) fail("no rewind to a greedy block's start came up: the test proved nothing");
+    if (greedy_start.flip_gap > 1.0f) fail("a rewind to a greedy block's start changed the state");
     if (wrong_next || rewound.flip_gap > 1.0f || after.flip_gap > 1.0f) fail("a rewind into a block changed the state");
     if (start.flip_gap > 1.0f || resampled.flip_gap > 1.0f || reference.flip_gap > 1.0f) fail("a sampled block changed the state");
     if (point.max > 0.05f || point.flips) fail("the point did not restore the state");
