@@ -60958,6 +60958,7 @@ typedef struct ds4_qwen4_gpu_graph {
     ds4_gpu_qwen4_spec_rows spec[2][DS4_MAX_LAYER];
     uint32_t spec_side, spec_rows;
     uint8_t spec_path[DS4_QWEN4_TREE_ROWS];   /* which rows those are */
+    float spec_slack;                         /* the verify's logits are exact this far below a row's best; < 0: all are */
     ds4_qwen4_tree spec_tree;                 /* the running verify's rows */
 #ifdef DS4_HAS_QWEN4_METAL
     /* The verify's n-gram rows are read while the GPU runs the layers before
@@ -63143,6 +63144,10 @@ static bool qwen4_graph_stage_inputs(ds4_qwen4_gpu_graph *g, const ds4_model *m,
     return ds4_gpu_tensor_write(g->ple_emb, 0, row, (uint64_t)T * E * sizeof(float)) != 0;
 }
 
+#ifdef DS4_HAS_QWEN4_METAL
+static bool qwen4_graph_screened_output(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w, uint32_t T);
+#endif
+
 /* Forward T tokens at g->pos..; logits (optional) receive the last token's
  * row, or all T rows with all_rows (T <= n_logit_rows).  T <= cap_tokens;
  * everything is causal by construction because the recurrent kernels walk
@@ -63320,8 +63325,13 @@ static bool qwen4_graph_forward_tokens_run(ds4_qwen4_gpu_graph *g, const ds4_mod
     }
 #undef QWEN4_PROF
     if (ok && logits_out && all_rows) {
-        ok = qwen4_graph_hc_mix(g, m, w->output_hc_norm, w->output_hc_down, w->output_hc_up, NULL, T) &&
-             qwen4_gemv(g->logits, m, w->output, g->mixed, T);
+        ok = qwen4_graph_hc_mix(g, m, w->output_hc_norm, w->output_hc_down, w->output_hc_up, NULL, T);
+#ifdef DS4_HAS_QWEN4_METAL
+        if (ok && g->spec_keep && g->spec_slack >= 0) {
+            ok = qwen4_graph_screened_output(g, m, w, T);
+        } else
+#endif
+        if (ok) ok = qwen4_gemv(g->logits, m, w->output, g->mixed, T);
     } else if (ok && logits_out) {
         /* final mixer on the last token only */
         ds4_gpu_tensor *last = ds4_gpu_tensor_view(g->R, (uint64_t)(T - 1u) * hc_dim * sizeof(float),
@@ -64854,6 +64864,13 @@ struct ds4_session {
     /* The token a sampled verify drew where it left the draft: the next
      * ds4_session_sample returns it if it asks for the same distribution. */
     struct { int token, top_k; float logit, temperature, top_p, min_p; bool valid; } spec_next;
+#ifdef DS4_HAS_QWEN4_METAL
+    /* The last two rows of logits that a verify screened (qwen4_logits_want):
+     * what the output matrix took, and four of the values to know them by. */
+    struct { float x[DFL_E], probe[4], slack; bool valid; } screened[2];
+    uint32_t screened_next;
+    uint32_t whole_rows;   /* verifies left that do not screen, a caller having asked for more */
+#endif
 #ifndef DS4_NO_GPU
     int dspark_draft_tokens[DS4_DSPARK_MAX_BLOCK_SIZE];
     uint32_t dspark_draft_len;
@@ -67570,6 +67587,8 @@ static int qwen4_payload_read_ik(FILE *fp, ds4_qwen4_gpu_graph *g, uint32_t il, 
     return 0;
 }
 
+static void session_logits_want_all(ds4_session *s);
+
 static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen) {
     if (!s->qwen4_graph_ready || s->qwen4_rewound ||
         s->qwen4_graph.pos != (uint32_t)s->checkpoint.len) {
@@ -67607,6 +67626,7 @@ static int qwen4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_
     for (int i = 0; i < s->checkpoint.len; i++) {
         if (payload_write_u32(fp, (uint32_t)s->checkpoint.v[i], err, errlen) != 0) return 1;
     }
+    session_logits_want_all(s);
     if (payload_write_bytes(fp, s->logits, (uint64_t)DS4_N_VOCAB * sizeof(float), err, errlen) != 0) return 1;
     uint8_t *buf = xmalloc(DS4_SESSION_IO_CHUNK);
     int rc = 0;
@@ -79893,6 +79913,11 @@ int ds4_test_qwen4_dflash_taps(ds4_session *s, uint32_t T, float *out) {
            !ds4_gpu_tensor_read(g->dfl_tap, 0, out, (uint64_t)T * QWEN4_DFLASH_TAPS * DS4_N_EMBD * sizeof(float));
 }
 
+/* Test hook: Q8_0 rows in 4-bit tiles (ds4_gpu_qwen4_i4_bytes). */
+void ds4_test_qwen4_i4_tiles(uint8_t *dst, const uint8_t *src, const int32_t *id, uint32_t in, uint32_t rows) {
+    dfl_i4_write(dst, src, id, in, rows);
+}
+
 /* Test hook: the drafter alone over recorded taps [n][5][E] of tokens tok.
  * The first `first` rows go in as chunks of up to `chunk`, the rest one at a
  * time with a draft before each: out, prob [n - first][7], ms the wall time of
@@ -80017,6 +80042,68 @@ typedef struct {
     int pick[DFL_ROWS];
 } qwen4_draws;
 
+/* A verify's rows of logits come from a 4-bit copy of the output matrix, and
+ * only the tokens within a slack of a row's best one from the matrix itself.
+ * How far down the sampler looks: past min-p nothing is drawn.  (With top-p
+ * below 1 the rest still counts in the sum that the nucleus is a share of.) */
+#define QWEN4_SCREEN_ALL 1e9f
+static float qwen4_screen_slack(float temperature, float min_p) {
+    if (!(temperature > 0)) return 0;
+    if (!(min_p > 0)) return QWEN4_SCREEN_ALL;
+    const float slack = temperature * -logf(min_p);
+    return slack > 5.0f ? QWEN4_SCREEN_ALL : slack > 0 ? slack : 0;
+}
+
+static const uint32_t qwen4_screen_probe[4] = { 1009, 70001, 140009, 220009 };
+
+/* s->logits is a screened row, made from x. */
+static void qwen4_logits_screened(ds4_session *s, const float *x, float slack) {
+    const uint32_t i = s->screened_next;
+    s->screened_next ^= 1u;
+    memcpy(s->screened[i].x, x, sizeof(s->screened[i].x));
+    for (int k = 0; k < 4; k++) s->screened[i].probe[k] = s->logits[qwen4_screen_probe[k]];
+    s->screened[i].slack = slack;
+    s->screened[i].valid = true;
+}
+
+typedef struct { const uint8_t *w; const float *x; float *out, keep; } qwen4_logits_fill;
+
+static void qwen4_logits_fill_part(void *ctx, size_t part) {
+    const qwen4_logits_fill *f = ctx;
+    const uint64_t row = DFL_E / 32u * 34u;
+    for (uint32_t r = (uint32_t)part * 1024u; r < DS4_N_VOCAB && r < ((uint32_t)part + 1u) * 1024u; r++) {
+        if (f->out[r] >= f->keep) continue;
+        const uint8_t *b = f->w + r * row;
+        float sum = 0;
+        for (uint32_t i = 0; i < DFL_E; i += 32u, b += 34) {
+            uint16_t d;
+            memcpy(&d, b, 2);
+            float v = 0;
+            for (uint32_t k = 0; k < 32u; k++) v += (float)(int8_t)b[2 + k] * f->x[i + k];
+            sum += v * f16_to_f32(d);
+        }
+        f->out[r] = sum;
+    }
+}
+
+/* Make s->logits exact as far as slack below the best one.
+ * Rows are known by their values, so copies kept for a rewind are too.  What
+ * the screen left exact stays as it is, down to the bits: a token already drawn
+ * from the row (spec_next) is known by its logit. */
+static void qwen4_logits_want(ds4_session *s, float slack) {
+    for (int i = 0; i < 2; i++) {
+        if (!s->screened[i].valid || s->screened[i].slack >= slack) continue;
+        bool same = true;
+        for (int k = 0; k < 4; k++) same = same && s->logits[qwen4_screen_probe[k]] == s->screened[i].probe[k];
+        if (!same) continue;
+        qwen4_logits_fill f = { .w = tensor_data(&s->engine->model, s->engine->weights.output), .x = s->screened[i].x, .out = s->logits,
+                                .keep = s->logits[sample_argmax(s->logits, DS4_N_VOCAB)] - s->screened[i].slack - 1e-3f };
+        dispatch_apply_f((DS4_N_VOCAB + 1023u) / 1024u, DISPATCH_APPLY_AUTO, &f, qwen4_logits_fill_part);
+        if (slack == QWEN4_SCREEN_ALL) s->whole_rows = 64;   /* it will likely ask again */
+        return;
+    }
+}
+
 /* The tree of n rows in which row r follows row parent[r], for a verify at
  * pos0. */
 static void qwen4_tree_build(ds4_qwen4_tree *t, const uint8_t *parent, uint32_t n, uint32_t pos0) {
@@ -80074,6 +80161,11 @@ static int qwen4_spec_block(ds4_session *s, const int *toks, const uint8_t *pare
     uint8_t chain[DFL_ROWS] = { 0 };
     for (uint32_t r = 1; r < T; r++) chain[r] = (uint8_t)(r - 1u);
     qwen4_tree_build(&g->spec_tree, parent ? parent : chain, T, pos);
+    static int screen = -1;
+    if (screen < 0) { const char *env = getenv("DS4_QWEN4_SCREEN"); screen = !(env && env[0] == '0'); }
+    g->spec_slack = qwen4_screen_slack(how->rng ? how->temperature : 0, how->min_p);
+    if (g->spec_slack == QWEN4_SCREEN_ALL || !screen || !g->dfl_w->coarse || s->whole_rows) g->spec_slack = -1.0f;
+    if (s->whole_rows) s->whole_rows--;
     if (!qwen4_graph_spec_verify(g, &e->model, &e->weights, toks, T)) return -2;
     const ds4_qwen4_tree *tree = &g->spec_tree;
     const float *rows = ds4_gpu_tensor_contents(g->logits);
@@ -80117,6 +80209,7 @@ static int qwen4_spec_block(ds4_session *s, const int *toks, const uint8_t *pare
         g->snap0_valid = true;
     }
     memcpy(s->logits, rows + (size_t)row * V, (size_t)V * sizeof(float));
+    if (g->spec_slack >= 0) qwen4_logits_screened(s, (const float *)ds4_gpu_tensor_contents(g->mixed) + (size_t)row * DFL_E, g->spec_slack);
     s->spec_next.valid = draw;
     if (draw) {
         s->spec_next.token = pick;
@@ -80186,7 +80279,7 @@ static int qwen4_dflash_cycle(ds4_session *s, int first_token, const qwen4_sampl
     int toks[DFL_ROWS] = { first_token };
     uint8_t parent[DFL_ROWS] = { 0 };
     /* A cycle's cost with 1..8 rows (M5 Pro). */
-    static const float cycle_ms[DFL_ROWS + 1u] = { 0, 18.9f, 20.5f, 22.1f, 23.7f, 24.8f, 25.8f, 26.8f, 27.4f };
+    static const float cycle_ms[DFL_ROWS + 1u] = { 0, 16.7f, 18.3f, 19.7f, 21.1f, 22.2f, 23.1f, 23.9f, 24.7f };
     /* A tree's rows are all dense or all sparse, and run on the few-row kernels. */
     static int trees = -1;
     if (trees < 0) {
@@ -82956,6 +83049,16 @@ int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt) {
     return i;
 }
 
+/* For readers of s->logits that look further than its best token. */
+static void session_logits_want(ds4_session *s, float temperature, float min_p) {
+#ifdef DS4_HAS_QWEN4_METAL
+    if (s->logits) qwen4_logits_want(s, qwen4_screen_slack(temperature, min_p));
+#else
+    (void)s; (void)temperature; (void)min_p;
+#endif
+}
+static void session_logits_want_all(ds4_session *s) { session_logits_want(s, 1.0f, 0.0f); }
+
 int ds4_session_argmax(ds4_session *s) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
     return sample_argmax(s->logits, DS4_N_VOCAB);
@@ -82963,6 +83066,7 @@ int ds4_session_argmax(ds4_session *s) {
 
 int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    session_logits_want_all(s);
     if (getenv("DS4_CPU_DISABLE_UNROLLED_ARGMAX") == NULL) {
         return argmax_f32_excluding_unrolled8(
                 s->logits, DS4_N_VOCAB, excluded_id);
@@ -82983,6 +83087,7 @@ int ds4_session_argmax_excluding(ds4_session *s, int excluded_id) {
 int ds4_session_argmax_ignoring_eos(ds4_session *s,
                                     ds4_think_mode think_mode) {
     if (!s || !s->checkpoint_valid || !s->logits) return -1;
+    session_logits_want_all(s);
     int best = -1;
     float best_logit = DS4_NEG_INF;
     for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
@@ -83017,12 +83122,14 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
         if (temperature == s->spec_next.temperature && top_k == s->spec_next.top_k && top_p == s->spec_next.top_p &&
             min_p == s->spec_next.min_p && s->logits[s->spec_next.token] == s->spec_next.logit) return s->spec_next.token;
     }
+    session_logits_want(s, temperature, min_p);
     return sample_top_p_min_p(s->logits, DS4_N_VOCAB, temperature, top_k,
                               top_p, min_p, rng, s->sample_probs);
 }
 
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
     if (!s || !out || k <= 0) return 0;
+    session_logits_want_all(s);
     if (k > (int)DS4_N_VOCAB) k = (int)DS4_N_VOCAB;
     for (int i = 0; i < k; i++) {
         out[i].id = -1;
@@ -83060,6 +83167,7 @@ int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) {
 
 int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out) {
     if (!s || !out || token < 0 || token >= (int)DS4_N_VOCAB) return 0;
+    session_logits_want_all(s);
 
     float max_logit = DS4_NEG_INF;
     for (uint32_t i = 0; i < DS4_N_VOCAB; i++) {
@@ -83082,6 +83190,7 @@ int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out) {
 
 int ds4_session_copy_logits(ds4_session *s, float *out, int cap) {
     if (!s || !out || cap < (int)DS4_N_VOCAB) return 0;
+    session_logits_want_all(s);
     memcpy(out, s->logits, (size_t)DS4_N_VOCAB * sizeof(out[0]));
     return (int)DS4_N_VOCAB;
 }
@@ -92070,6 +92179,7 @@ bool ds4_session_mark_rewind_point(ds4_session *s) {
     if (!s->rewind_logits || (g->mtp_h && !s->rewind_h_last)) return false;
     if (g->mtp_h && !qwen35_graph_h_last(g, s->rewind_h_last)) return false;
     if (!qwen35_graph_rw_copy(g, true)) return false;
+    session_logits_want_all(s);
     memcpy(s->rewind_logits, s->logits, (size_t)DS4_N_VOCAB * sizeof(float));
     s->rewind_mtp_pos = g->mtp_pos;
     s->rewind_mrope_delta = g->mrope_delta;

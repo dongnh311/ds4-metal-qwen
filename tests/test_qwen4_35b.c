@@ -23,6 +23,8 @@
 #include "ds4.h"
 #include "ds4_gpu.h"
 
+void ds4_test_qwen4_i4_tiles(uint8_t *dst, const uint8_t *src, const int32_t *id, uint32_t in, uint32_t rows);
+
 static uint32_t g_rng = 0x51a7f31du;
 static float frand(void) {
     g_rng ^= g_rng << 13;
@@ -1334,6 +1336,75 @@ static double rows_rel_err(const float *got, const float *w0, const float *w1, c
     return sqrt(*num / (*den + 1e-300));
 }
 
+/* The 4-bit tiles against the matrix they stand for, their product, and the
+ * screened product: the tiles near a row's best are the full product's, bit for
+ * bit, and the others the 4-bit one's. */
+static void test_metal_screen_35b(void) {
+    enum { IN = 2048, OUT = 1003, TILES = (OUT + 31) / 32 };
+    if (!ds4_gpu_init() || !ds4_gpu_qwen4_i4_available()) { printf("  4-bit products: no such tensor ops on this device, skipped\n"); return; }
+    const uint64_t rb = IN / 32u * 34u, map_sz = 4ull << 20;
+    uint8_t *base = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(base != MAP_FAILED && ds4_gpu_set_model_map(base, map_sz) != 0);
+    float *w = malloc((size_t)OUT * IN * 4u), *w4 = calloc((size_t)OUT * IN, 4u);
+    for (uint32_t r = 0; r < OUT; r++) { fill_quant_row(base + r * rb, 8u, IN); dequant_row_ref(8u, base + r * rb, IN, w + (uint64_t)r * IN); }
+    ds4_gpu_tensor *coarse = ds4_gpu_tensor_alloc(ds4_gpu_qwen4_i4_bytes(IN, OUT));
+    uint8_t *tiles = ds4_gpu_tensor_contents(coarse);
+    ds4_test_qwen4_i4_tiles(tiles, base, NULL, IN, OUT);
+    double num = 0, den = 0;
+    for (uint32_t r = 0; r < OUT; r++)
+        for (uint32_t j = 0; j < IN; j++) {
+            const uint8_t *b = tiles + ((uint64_t)(r / 32u) * IN + j / 32u * 32u) * DS4_QWEN4_I4_TILE_COLUMN;
+            const int code = b[(r % 32u) * 16u + j % 32u / 2u] >> (j % 2u * 4u) & 15;
+            __fp16 scale;
+            memcpy(&scale, b + 512u + (r % 32u) * 2u, 2);
+            const float v = w4[(uint64_t)r * IN + j] = (float)(code >= 8 ? code - 16 : code) * (float)scale, d = v - w[(uint64_t)r * IN + j];
+            num += (double)d * d; den += (double)w[(uint64_t)r * IN + j] * w[(uint64_t)r * IN + j];
+        }
+    printf("  4-bit tiles: weights rel=%.3f\n", sqrt(num / den));
+    assert(sqrt(num / den) < 0.13);
+    ds4_gpu_tensor *scratch = ds4_gpu_tensor_alloc(ds4_gpu_qwen4_screen_floats(OUT) * 4u);
+    for (uint32_t T = 1; T <= 8; T += T == 1 ? 2 : 5) {
+        const uint64_t ny = (uint64_t)T * OUT * 4u;
+        float *x = malloc((size_t)T * IN * 4u), *full = malloc(ny), *low = malloc(ny), *got = malloc(ny);
+        for (uint32_t i = 0; i < T * IN; i++) x[i] = 0.25f * frand();
+        if (T == 3) for (uint32_t t = 0; t < T; t++) x[t * IN + 37u * (t + 1u)] = 200000.0f;   /* past a half's range */
+        ds4_gpu_tensor *gx = ds4_gpu_tensor_alloc((uint64_t)T * IN * 4u), *gy = ds4_gpu_tensor_alloc(ny);
+        assert(gx && gy && ds4_gpu_tensor_write(gx, 0, x, (uint64_t)T * IN * 4u));
+        assert(ds4_gpu_dflash2_mm(gy, gx, coarse, 0, T, IN, OUT, true) && ds4_gpu_tensor_read(gy, 0, low, ny));
+        num = den = 0;
+        for (uint32_t t = 0; t < T; t++) (void)rows_rel_err(low + (uint64_t)t * OUT, w4, NULL, x + (uint64_t)t * IN, IN, OUT, &num, &den);
+        printf("  4-bit product T=%u: rel=%.2e\n", T, sqrt(num / den));
+        assert(sqrt(num / den) < 1e-3);   /* the activations are halves */
+        assert(ds4_gpu_qwen4_few_mm_q8_tensor(gy, gx, base, map_sz, 0, T, IN, OUT) && ds4_gpu_tensor_read(gy, 0, full, ny));
+        const float margin = T == 8 ? 0.02f : 0.0f, slack = T == 3 ? 20000.0f : T == 1 ? 0.0f : 0.5f;
+        assert(ds4_gpu_begin_commands() &&
+               ds4_gpu_qwen4_screened_mm_q8_tensor(gy, gx, coarse, scratch, base, map_sz, 0, T, IN, OUT, margin, slack) &&
+               ds4_gpu_end_commands() && ds4_gpu_tensor_read(gy, 0, got, ny));
+        bool over[TILES] = { false }, near[TILES] = { false };
+        for (uint32_t t = 0; t < T; t++) {
+            const float *y = low + (uint64_t)t * OUT;
+            float best = y[0], xx = 0;
+            for (uint32_t r = 1; r < OUT; r++) best = fmaxf(best, y[r]);
+            for (uint32_t j = 0; j < IN; j++) xx += x[t * IN + j] * x[t * IN + j];
+            const float cut = best - slack - margin * sqrtf(xx), off = 1e-5f * fabsf(best);
+            for (uint32_t r = 0; r < OUT; r++) { over[r / 32u] |= y[r] >= cut + off || y[r] == best; near[r / 32u] |= fabsf(y[r] - cut) < off && y[r] != best; }
+        }
+        uint32_t exact = 0;
+        for (uint32_t r = 0; r < OUT; r++) {
+            exact += r % 32u == 0 && over[r / 32u];
+            if (near[r / 32u] && !over[r / 32u]) continue;   /* the cut's own rounding decides */
+            for (uint32_t t = 0; t < T; t++) assert(got[(uint64_t)t * OUT + r] == (over[r / 32u] ? full : low)[(uint64_t)t * OUT + r]);
+        }
+        printf("  screened product T=%u: %u of %u tiles exact\n", T, exact, (uint32_t)TILES);
+        assert(exact > 0 && exact < TILES);
+        free(x); free(full); free(low); free(got);
+        ds4_gpu_tensor_free(gx); ds4_gpu_tensor_free(gy);
+    }
+    ds4_gpu_tensor_free(scratch); ds4_gpu_tensor_free(coarse);
+    free(w); free(w4);   /* base stays mapped: the GPU keeps its views */
+    printf("PASS test_metal_screen_35b\n");
+}
+
 /* The verify rows' expert tiles against double references: every pair of
  * expert types, experts of one to T rows, the shared expert beside them, an
  * activation outlier per row, and a pair without a route. */
@@ -1832,6 +1903,7 @@ int main(void) {
     test_metal_moe_35b_kernels();
     test_metal_few_rows_35b();
     test_metal_few_dense_35b();
+    test_metal_screen_35b();
     test_metal_few_norm_35b();
     test_metal_gdn_spec_35b();
     test_metal_tree_35b();

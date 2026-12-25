@@ -99,6 +99,18 @@ path is committed from saved layer inputs, without a second forward.
 output to a subset of the vocabulary, which makes a draft cheaper; the target
 still picks from all of it. `DS4_QWEN4_DFLASH_TIMING=1` prints cycle times.
 
+On GPUs whose tensor operations read 4-bit weights, the drafter runs on 4-bit
+copies of its matrices, made at load. The verified rows then go through a
+4-bit copy of the output matrix first (about 290 MB more memory), and only the
+groups of 32 tokens that come near the best one, or that the request's
+temperature and `min_p` leave in reach, are computed again at full precision;
+those logits are the same bits as without the copy. How near is a measured
+margin, about 2.5 times the largest error seen over 745 million logits, not a
+proven bound. Requests with `min_p` 0 at a non-zero temperature use the full
+matrix, and so does any caller that reads every logit.
+`DS4_QWEN4_SCREEN=0` always uses the full matrix, and
+`DS4_QWEN4_DFLASH_I4=0` keeps the drafter at 8 bits, without the screen.
+
 With the drafter, every verified row is sampled with the request's settings,
 with or without `--mtp-exact-sampling`: a seeded request follows the same
 draws as ordinary decoding.

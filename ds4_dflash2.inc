@@ -23,11 +23,13 @@ typedef struct {
 /* The weights, one a loaded engine. */
 typedef struct ds4_dflash2 {
     ds4_gpu_tensor *w;       /* every tensor but the codebooks */
+    bool i4;                 /* the projections in w and head are 4-bit tiles, else Q8_0 */
     uint64_t fc, ctx_norm, ctx_kv, k_norms, output_norm, selector;
     dfl_layer layer[DFL_LAYERS];
     const uint16_t *pred, *succ;   /* BF16 [vocab][256], in the mapped file */
     const ds4_model *target;
     uint64_t output;         /* of the target's output matrix, Q8_0 */
+    ds4_gpu_tensor *coarse;  /* that matrix in 4-bit tiles, or NULL */
     ds4_gpu_tensor *head;    /* its rows of a smaller vocabulary, or NULL */
     int32_t *head_ids;       /* their tokens */
     uint32_t head_rows;
@@ -40,6 +42,7 @@ typedef struct ds4_dflash2_state {
     ds4_gpu_tensor *ring_k, *ring_v;   /* [5][2][2048][128] */
     ds4_gpu_tensor *ctx, *ctx_n, *ctx_kv, *ctx_rope;
     ds4_gpu_tensor *x, *h, *dyn, *c, *qkv, *q, *k, *v, *a, *o, *rope, *logits, *z;
+    ds4_gpu_tensor *screen;            /* of the target's output, ds4_gpu_qwen4_screened_mm_q8 */
     uint32_t from, len;      /* the rings hold positions from .. len - 1 */
     int32_t token[DFL_WINDOW];   /* of the rings' rows */
     int32_t ahead;           /* the anchor whose block was encoded last, for position len; -1: none */
@@ -48,6 +51,7 @@ typedef struct ds4_dflash2_state {
 static void dfl_free(ds4_dflash2 *d) {
     if (!d) return;
     ds4_gpu_tensor_free(d->w);
+    ds4_gpu_tensor_free(d->coarse);
     ds4_gpu_tensor_free(d->head);
     free(d->head_ids);
     free(d->mask_row);
@@ -57,9 +61,56 @@ static void dfl_free(ds4_dflash2 *d) {
 static void dfl_state_free(ds4_dflash2_state *s) {
     if (!s) return;
     ds4_gpu_tensor *all[] = { s->ring_k, s->ring_v, s->ctx, s->ctx_n, s->ctx_kv, s->ctx_rope, s->x, s->h, s->dyn, s->c,
-                              s->qkv, s->q, s->k, s->v, s->a, s->o, s->rope, s->logits, s->z };
+                              s->qkv, s->q, s->k, s->v, s->a, s->o, s->rope, s->logits, s->z, s->screen };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) ds4_gpu_tensor_free(all[i]);
     free(s);
+}
+
+/* Q8_0 rows in the 4-bit tiles of kernel_qwen4_few_mm_i4. */
+typedef struct {
+    const uint8_t *src;    /* rows of `in` columns */
+    const int32_t *id;     /* the source row of each, NULL: in order */
+    uint8_t *dst;
+    uint32_t in, rows;
+} dfl_i4;
+
+static void dfl_i4_tile(void *ctx, size_t tile) {
+    const dfl_i4 *j = ctx;
+    const uint32_t blocks = j->in / 32u;
+    uint8_t *dst = j->dst + (uint64_t)tile * j->in * DS4_QWEN4_I4_TILE_COLUMN;
+    memset(dst, 0, (size_t)j->in * DS4_QWEN4_I4_TILE_COLUMN);
+    for (uint32_t r = 0; r < 32u && tile * 32u + r < j->rows; r++) {
+        const uint64_t row = j->id ? (uint64_t)j->id[tile * 32u + r] : tile * 32u + r;
+        const uint8_t *src = j->src + row * blocks * 34u;
+        for (uint32_t b = 0; b < blocks; b++, src += 34) {
+            uint8_t *out = dst + b * 32u * DS4_QWEN4_I4_TILE_COLUMN;
+            float q[32], n[32], peak = 0, step = 0, fit = 0, best = 0;
+            for (int i = 0; i < 32; i++) { q[i] = (int8_t)src[2 + i]; peak = fmaxf(peak, fabsf(q[i])); }
+            if (peak == 0) continue;
+            /* the step whose rounded codes, at their best scale, miss q the least */
+            for (int k = 0; k < 24; k++) {
+                const float inv = 7.0f / (peak * (0.4f + 0.03f * k));
+                float nq = 0, nn = 0;
+                for (int i = 0; i < 32; i++) {
+                    const float c = fminf(fmaxf(rintf(q[i] * inv), -8.0f), 7.0f);
+                    nq += c * q[i];
+                    nn += c * c;
+                }
+                if (nn > 0 && nq * nq / nn > best) { best = nq * nq / nn; step = inv; fit = nq / nn; }
+            }
+            for (int i = 0; i < 32; i++) n[i] = fminf(fmaxf(rintf(q[i] * step), -8.0f), 7.0f);
+            for (int i = 0; i < 16; i++) out[r * 16u + i] = (uint8_t)(((int)n[2 * i] & 15) | ((int)n[2 * i + 1] & 15) << 4);
+            uint16_t d;
+            memcpy(&d, src, 2);
+            d = f32_to_f16(f16_to_f32(d) * fit);
+            memcpy(out + 512u + r * 2u, &d, 2);
+        }
+    }
+}
+
+static void dfl_i4_write(uint8_t *dst, const uint8_t *src, const int32_t *id, uint32_t in, uint32_t rows) {
+    dfl_i4 j = { .src = src, .id = id, .dst = dst, .in = in, .rows = rows };
+    dispatch_apply_f((rows + 31u) / 32u, DISPATCH_APPLY_AUTO, &j, dfl_i4_tile);
 }
 
 /* The output rows the drafter ranks: all of them, or the ones listed in
@@ -87,11 +138,20 @@ static bool dfl_head_load(ds4_dflash2 *d, const ds4_model *m, const ds4_tensor *
     d->target = m;
     d->output = out->abs_offset;
     d->head_rows = n ? n : (uint32_t)V;
+    const uint8_t *src = tensor_data(m, out);
+    if (d->i4) {
+        d->coarse = ds4_gpu_tensor_alloc(ds4_gpu_qwen4_i4_bytes(DFL_E, (uint32_t)V));
+        if (!d->coarse) return false;
+        dfl_i4_write(ds4_gpu_tensor_contents(d->coarse), src, NULL, DFL_E, (uint32_t)V);
+    }
     if (!n) return true;
-    d->head = ds4_gpu_tensor_alloc(n * row);
+    d->head = ds4_gpu_tensor_alloc(d->i4 ? ds4_gpu_qwen4_i4_bytes(DFL_E, n) : n * row);
     if (!d->head) return false;
     uint8_t *dst = ds4_gpu_tensor_contents(d->head);
-    const uint8_t *src = tensor_data(m, out);
+    if (d->i4) {
+        dfl_i4_write(dst, src, d->head_ids, DFL_E, n);
+        return true;
+    }
     for (uint32_t i = 0; i < n; i++) memcpy(dst + i * row, src + (uint64_t)d->head_ids[i] * row, row);
     return true;
 }
@@ -102,6 +162,8 @@ static ds4_dflash2 *dfl_load(const ds4_model *f, const ds4_model *m, const ds4_w
         return NULL;
     }
     ds4_dflash2 *d = xcalloc(1, sizeof(*d));
+    const char *i4 = getenv("DS4_QWEN4_DFLASH_I4");
+    d->i4 = ds4_gpu_qwen4_i4_available() && !(i4 && i4[0] == '0');
     const struct { const char *name; uint64_t *at; uint32_t type, in, rows; } top[] = {
         { "fc", &d->fc, DS4_TENSOR_Q8_0, DFL_LAYERS * DFL_E, DFL_E },
         { "ctx_norm", &d->ctx_norm, DS4_TENSOR_F32, DFL_E, 1 },
@@ -126,7 +188,7 @@ static ds4_dflash2 *dfl_load(const ds4_model *f, const ds4_model *m, const ds4_w
     };
     enum { TOP = sizeof(top) / sizeof(top[0]), EACH = sizeof(each) / sizeof(each[0]), ALL = TOP + DFL_LAYERS * EACH };
     const ds4_tensor *found[ALL];
-    uint64_t bytes = 0;
+    uint64_t size[ALL], bytes = 0;
     bool ok = true;
     for (uint32_t i = 0; ok && i < ALL; i++) {
         const uint32_t il = i < TOP ? 0 : (i - TOP) / EACH, j = i < TOP ? i : (i - TOP) % EACH;
@@ -139,7 +201,8 @@ static ds4_dflash2 *dfl_load(const ds4_model *f, const ds4_model *m, const ds4_w
         ok = t && t->type == type && t->dim[0] == in && (t->ndim > 1 ? t->dim[1] : 1) == rows;
         if (!ok) { fprintf(stderr, "ds4: DFlash2 tensor %s is missing or has another shape\n", name); break; }
         *(i < TOP ? top[j].at : (uint64_t *)((char *)&d->layer[il] + (uintptr_t)each[j].at)) = bytes;
-        bytes += (t->bytes + 255u) & ~(uint64_t)255u;
+        size[i] = d->i4 && type == DS4_TENSOR_Q8_0 ? ds4_gpu_qwen4_i4_bytes((uint32_t)in, (uint32_t)rows) : t->bytes;
+        bytes += size[i] = (size[i] + 255u) & ~(uint64_t)255u;
     }
     d->k_norms = bytes;   /* the layers' key norms once more, side by side */
     if (ok) ok = (d->w = ds4_gpu_tensor_alloc(bytes + DFL_LAYERS * 512u)) != NULL;
@@ -147,8 +210,10 @@ static ds4_dflash2 *dfl_load(const ds4_model *f, const ds4_model *m, const ds4_w
         uint8_t *dst = ds4_gpu_tensor_contents(d->w);
         bytes = 0;
         for (uint32_t i = 0; i < ALL; i++) {
-            memcpy(dst + bytes, tensor_data(f, found[i]), found[i]->bytes);
-            bytes += (found[i]->bytes + 255u) & ~(uint64_t)255u;
+            const ds4_tensor *t = found[i];
+            if (d->i4 && t->type == DS4_TENSOR_Q8_0) dfl_i4_write(dst + bytes, tensor_data(f, t), NULL, (uint32_t)t->dim[0], (uint32_t)t->dim[1]);
+            else memcpy(dst + bytes, tensor_data(f, t), t->bytes);
+            bytes += size[i];
         }
         for (uint32_t il = 0; il < DFL_LAYERS; il++) memcpy(dst + d->k_norms + il * 512u, dst + d->layer[il].attn_k_norm, 512u);
     }
@@ -182,6 +247,7 @@ static ds4_dflash2_state *dfl_state_new(const ds4_dflash2 *d) {
         { &s->qkv, DFL_ROWS * 12288u }, { &s->q, DFL_ROWS * DFL_E }, { &s->k, DFL_ROWS * 256u }, { &s->v, DFL_ROWS * 256u },
         { &s->a, DFL_ROWS * 6144u }, { &s->o, DFL_ROWS * DFL_E }, { &s->rope, DFL_ROWS * 128u },
         { &s->logits, (uint64_t)DFL_PROPOSALS * d->head_rows }, { &s->z, DFL_PROPOSALS * DFL_RANK },
+        { &s->screen, ds4_gpu_qwen4_screen_floats(DS4_N_VOCAB) },
     };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
         if ((*all[i].t = ds4_gpu_tensor_alloc(all[i].floats * sizeof(float)))) continue;
@@ -218,9 +284,9 @@ static bool dfl_encode_context(const ds4_dflash2 *d, ds4_dflash2_state *s, const
         const uint64_t row = DFL_LAYERS * DFL_E * sizeof(float);
         ds4_gpu_tensor *in = ds4_gpu_tensor_view(taps, t * row, k * row);
         ds4_gpu_tensor *rope = ds4_gpu_tensor_view(s->ctx_rope, t * 512ull, k * 512ull);
-        ok = in && rope && ds4_gpu_dflash2_mm(s->ctx, in, d->w, d->fc, k, DFL_LAYERS * DFL_E, DFL_E) &&
+        ok = in && rope && ds4_gpu_dflash2_mm(s->ctx, in, d->w, d->fc, k, DFL_LAYERS * DFL_E, DFL_E, d->i4) &&
              ds4_gpu_dflash2_norm(s->ctx_n, s->ctx, d->w, d->ctx_norm, k, DFL_E, DFL_EPS) &&
-             ds4_gpu_dflash2_mm(s->ctx_kv, s->ctx_n, d->w, d->ctx_kv, k, DFL_E, DFL_LAYERS * 512u) &&
+             ds4_gpu_dflash2_mm(s->ctx_kv, s->ctx_n, d->w, d->ctx_kv, k, DFL_E, DFL_LAYERS * 512u, d->i4) &&
              ds4_gpu_dflash2_store(s->ring_k, s->ring_v, s->ctx_kv, d->w, d->k_norms, rope, pos + t, k, DFL_EPS);
         ds4_gpu_tensor_free(rope);
         ds4_gpu_tensor_free(in);
@@ -258,27 +324,28 @@ static bool dfl_encode_block(const ds4_dflash2 *d, ds4_dflash2_state *s, int anc
     for (uint32_t il = 0; ok && il < DFL_LAYERS; il++) {
         const dfl_layer *l = &d->layer[il];
         ok = ds4_gpu_dflash2_norm(s->h, s->x, d->w, l->attn_norm, DFL_ROWS, DFL_E, DFL_EPS) &&
-             ds4_gpu_dflash2_mm(s->dyn, s->h, d->w, l->attn_dyn, DFL_ROWS, DFL_E, 512u) &&
+             ds4_gpu_dflash2_mm(s->dyn, s->h, d->w, l->attn_dyn, DFL_ROWS, DFL_E, 512u, d->i4) &&
              ds4_gpu_dflash2_conv(s->c, s->h, s->dyn, d->w, l->attn_conv, NULL, DFL_ROWS, DFL_E) &&
-             ds4_gpu_dflash2_mm(s->qkv, s->c, d->w, l->attn_qkv, DFL_ROWS, DFL_E, 2560u) &&
+             ds4_gpu_dflash2_mm(s->qkv, s->c, d->w, l->attn_qkv, DFL_ROWS, DFL_E, 2560u, d->i4) &&
              ds4_gpu_dflash2_prep(s->q, s->k, s->v, s->qkv, d->w, l->attn_q_norm, l->attn_k_norm, s->rope, DFL_EPS) &&
              ds4_gpu_dflash2_attn(s->a, s->q, s->k, s->v, s->ring_k, s->ring_v, il, s->len, s->from) &&
-             ds4_gpu_dflash2_mm(s->o, s->a, d->w, l->attn_output, DFL_ROWS, DFL_E, DFL_E) &&
+             ds4_gpu_dflash2_mm(s->o, s->a, d->w, l->attn_output, DFL_ROWS, DFL_E, DFL_E, d->i4) &&
              ds4_gpu_dflash2_conv(s->c, s->o, s->dyn, d->w, l->attn_conv, s->x, DFL_ROWS, DFL_E) &&
              ds4_gpu_dflash2_norm(s->h, s->c, d->w, l->ffn_norm, DFL_ROWS, DFL_E, DFL_EPS) &&
-             ds4_gpu_dflash2_mm(s->dyn, s->h, d->w, l->ffn_dyn, DFL_ROWS, DFL_E, 512u) &&
+             ds4_gpu_dflash2_mm(s->dyn, s->h, d->w, l->ffn_dyn, DFL_ROWS, DFL_E, 512u, d->i4) &&
              ds4_gpu_dflash2_conv(s->o, s->h, s->dyn, d->w, l->ffn_conv, NULL, DFL_ROWS, DFL_E) &&
-             ds4_gpu_dflash2_mm(s->qkv, s->o, d->w, l->ffn_glu, DFL_ROWS, DFL_E, 12288u) &&
+             ds4_gpu_dflash2_mm(s->qkv, s->o, d->w, l->ffn_glu, DFL_ROWS, DFL_E, 12288u, d->i4) &&
              ds4_gpu_dflash2_glu(s->a, s->qkv, DFL_ROWS, 6144u) &&
-             ds4_gpu_dflash2_mm(s->o, s->a, d->w, l->ffn_down, DFL_ROWS, 6144u, DFL_E) &&
+             ds4_gpu_dflash2_mm(s->o, s->a, d->w, l->ffn_down, DFL_ROWS, 6144u, DFL_E, d->i4) &&
              ds4_gpu_dflash2_conv(s->x, s->o, s->dyn, d->w, l->ffn_conv, s->c, DFL_ROWS, DFL_E);
     }
     ds4_gpu_tensor *rows = ok ? ds4_gpu_tensor_view(s->x, DFL_E * sizeof(float), DFL_PROPOSALS * DFL_E * sizeof(float)) : NULL;
     ok = rows && ds4_gpu_dflash2_norm(s->h, rows, d->w, d->output_norm, DFL_PROPOSALS, DFL_E, DFL_EPS) &&
-         (d->head ? ds4_gpu_dflash2_mm(s->logits, s->h, d->head, 0, DFL_PROPOSALS, DFL_E, d->head_rows)
+         (d->head || d->coarse ? ds4_gpu_dflash2_mm(s->logits, s->h, d->head ? d->head : d->coarse, 0, DFL_PROPOSALS, DFL_E,
+                                                    d->head_rows, d->i4)
                   : ds4_gpu_qwen4_few_mm_q8_tensor(s->logits, s->h, d->target->map, d->target->size, d->output,
                                                    DFL_PROPOSALS, DFL_E, d->head_rows)) &&
-         ds4_gpu_dflash2_mm(s->z, s->h, d->w, d->selector, DFL_PROPOSALS, DFL_E, DFL_RANK);
+         ds4_gpu_dflash2_mm(s->z, s->h, d->w, d->selector, DFL_PROPOSALS, DFL_E, DFL_RANK, d->i4);
     ds4_gpu_tensor_free(rows);
     if (ok) s->ahead = anchor;
     return ok;
@@ -466,6 +533,18 @@ static bool qwen4_graph_attach_dflash(ds4_qwen4_gpu_graph *g, const ds4_dflash2 
         }
     }
     return ok;
+}
+
+/* How far below a row's best 4-bit logit an exact one can still be the best,
+ * per length of the row's input.  Over 745 million logits of 11 texts the two
+ * never differed by more than 0.0161, so two of them by no more than 0.0322,
+ * and the exact best was never more than 0.0060 below the 4-bit best. */
+#define QWEN4_SCREEN_MARGIN 0.04f
+
+/* A verify's logits, exact where the sampler looks (g->spec_slack). */
+static bool qwen4_graph_screened_output(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w, uint32_t T) {
+    return ds4_gpu_qwen4_screened_mm_q8_tensor(g->logits, g->mixed, g->dfl_w->coarse, g->dfl->screen, m->map, m->size,
+                                               w->output->abs_offset, T, DFL_E, DS4_N_VOCAB, QWEN4_SCREEN_MARGIN, g->spec_slack) != 0;
 }
 
 /* Run the rows of g->spec_tree, toks[0..T), from the live state. Their logits

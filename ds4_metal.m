@@ -52130,6 +52130,9 @@ enum {
     QWEN4_K_MOE_DOWN_TILES_Q5K,
     QWEN4_K_MOE_DOWN_TILES_Q6K,
     QWEN4_K_FEW_MM_Q8_MULTI,
+    QWEN4_K_FEW_MM_Q8_OVER,
+    QWEN4_K_SCREEN_CUT,
+    QWEN4_K_FEW_MM_I4,
     QWEN4_K_FEW_HC_DOWN,
     QWEN4_K_FEW_HC_ACT,
     QWEN4_K_FEW_HC_NORM,
@@ -52352,6 +52355,9 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_down_tiles_q5k",
     "kernel_qwen4_moe_down_tiles_q6k",
     "kernel_qwen4_few_mm_q8_multi",
+    "kernel_qwen4_few_mm_q8_over",
+    "kernel_qwen4_screen_cut",
+    "kernel_qwen4_few_mm_i4",
     "kernel_qwen4_few_hc_down",
     "kernel_qwen4_few_hc_act",
     "kernel_qwen4_few_hc_norm",
@@ -58123,9 +58129,10 @@ int ds4_gpu_qwen4_dense_mm_tensor(
 /* Decode batch of 8 or 16 rows against a Q8 matrix (kernel_qwen4_batch_mm_q8):
  * the k-split gives narrow projections enough simdgroups, the partial planes
  * are summed by kernel_qwen4_dense_mm_reduce. */
-/* Q8_0 products of up to eight rows on the tensor ops; b[0] holds the weights. */
+/* Q8_0 products of up to eight rows on the tensor ops; b[0] holds the weights,
+ * b[3] and b[4] the peaks and cuts that pick the tiles (over). */
 static int qwen4_few_mm_q8(qwen4_bind *b, ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
-                           uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+                           uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows, bool over) {
     struct { uint32_t n_tokens, in_dim, out_rows, row_bytes; } args = { n_tokens, in_dim, out_rows, in_dim / 32u * 34u };
     if (!qwen4_bind_tensor(&b[1], x, (uint64_t)n_tokens * in_dim * sizeof(float), "few mm input") ||
         !qwen4_bind_tensor(&b[2], out, (uint64_t)n_tokens * out_rows * sizeof(float), "few mm output")) return 0;
@@ -58133,8 +58140,8 @@ static int qwen4_few_mm_q8(qwen4_bind *b, ds4_gpu_tensor *out, const ds4_gpu_ten
     const uint32_t tiles = (out_rows + 31u) / 32u;
     uint32_t nsg = tiles >= 64u ? 8u : 16u;
     while (nsg > 1u && in_dim / 32u < 4u * nsg) nsg /= 2u;
-    return qwen4_dispatch(QWEN4_K_FEW_MM_Q8, &args, sizeof(args), b, 3, MTLSizeMake(tiles, 1, 1),
-                          MTLSizeMake(32u * nsg, 1, 1), (NSUInteger)nsg * 8u * 32u * sizeof(float));
+    return qwen4_dispatch(over ? QWEN4_K_FEW_MM_Q8_OVER : QWEN4_K_FEW_MM_Q8, &args, sizeof(args), b, over ? 5 : 3,
+                          MTLSizeMake(tiles, 1, 1), MTLSizeMake(32u * nsg, 1, 1), (NSUInteger)nsg * 8u * 32u * sizeof(float));
 }
 
 static bool qwen4_few_mm_shape_ok(uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
@@ -58150,8 +58157,66 @@ int ds4_gpu_qwen4_few_mm_q8_tensor(
     return qwen4_few_mm_shape_ok(n_tokens, in_dim, out_rows) &&
            qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, (uint64_t)(in_dim / 32u) * 34u * out_rows,
                              "few mm weight") &&
-           qwen4_few_mm_q8(b, out, x, n_tokens, in_dim, out_rows);
+           qwen4_few_mm_q8(b, out, x, n_tokens, in_dim, out_rows, false);
 }
+
+/* Whether kernel_qwen4_few_mm_i4 runs here: the tensor ops, reading 4-bit codes. */
+int ds4_gpu_qwen4_i4_available(void) {
+    static int known = -1;
+    if (!g_initialized && !ds4_gpu_init()) return 0;
+    if (known < 0) known = ds4_gpu_mpp_available() && [[g_library functionNames] containsObject:@"kernel_qwen4_few_mm_i4"];
+    return known;
+}
+
+uint64_t ds4_gpu_qwen4_i4_bytes(uint32_t in_dim, uint32_t out_rows) {
+    return (uint64_t)((out_rows + 31u) / 32u) * in_dim * DS4_QWEN4_I4_TILE_COLUMN;
+}
+
+/* Products of up to eight rows with the 4-bit tiles at w + off. */
+static int qwen4_few_mm_i4(ds4_gpu_tensor *out, ds4_gpu_tensor *peaks, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w,
+                           uint64_t off, uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+    const struct { uint32_t n_tokens, in_dim, out_rows, peaks; } args = { n_tokens, in_dim, out_rows, peaks != NULL };
+    const uint32_t tiles = (out_rows + 31u) / 32u;
+    qwen4_bind b[4];
+    if (!ds4_gpu_qwen4_i4_available() || !qwen4_few_mm_shape_ok(n_tokens, in_dim, out_rows) ||
+        !qwen4_bind_tensor(&b[0], w, off + ds4_gpu_qwen4_i4_bytes(in_dim, out_rows), "4-bit weight") ||
+        !qwen4_bind_tensor(&b[1], x, (uint64_t)n_tokens * in_dim * sizeof(float), "4-bit mm input") ||
+        !qwen4_bind_tensor(&b[2], out, (uint64_t)n_tokens * out_rows * sizeof(float), "4-bit mm output")) return 0;
+    b[0].off += (NSUInteger)off;
+    b[3] = b[2];
+    if (peaks && !qwen4_bind_tensor(&b[3], peaks, (uint64_t)n_tokens * tiles * sizeof(float), "4-bit mm peaks")) return 0;
+    uint32_t nsg = tiles >= 64u ? 4u : tiles >= 16u ? 8u : 16u;
+    while (nsg > 1u && in_dim / 32u < 4u * nsg) nsg /= 2u;
+    return qwen4_dispatch(QWEN4_K_FEW_MM_I4, &args, sizeof(args), b, 4, MTLSizeMake(tiles, 1, 1),
+                          MTLSizeMake(32u * nsg, 1, 1), (NSUInteger)nsg * 256u * sizeof(float));
+}
+
+/* The Q8_0 product of up to eight rows where it matters: the 4-bit copy
+ * `coarse` of the weights gives every value, and the tiles that hold one within
+ * margin * |x| + slack of its row's highest get the exact ones.  scratch has
+ * ds4_gpu_qwen4_screen_floats floats. */
+int ds4_gpu_qwen4_screened_mm_q8_tensor(
+        ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *coarse, ds4_gpu_tensor *scratch,
+        const void *model_map, uint64_t model_size, uint64_t weight_offset,
+        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows, float margin, float slack) {
+    const uint32_t tiles = (out_rows + 31u) / 32u;
+    const struct { uint32_t n_tokens, in_dim, tiles; float margin, slack; } args = { n_tokens, in_dim, tiles, margin, slack };
+    qwen4_bind b[5], c[3];
+    if (!qwen4_few_mm_shape_ok(n_tokens, in_dim, out_rows) ||
+        !qwen4_bind_weight(&b[0], model_map, model_size, weight_offset, (uint64_t)(in_dim / 32u) * 34u * out_rows, "few mm weight") ||
+        !qwen4_bind_tensor(&b[3], scratch, ds4_gpu_qwen4_screen_floats(out_rows) * sizeof(float), "screen peaks") ||
+        !qwen4_bind_tensor(&c[0], x, (uint64_t)n_tokens * in_dim * sizeof(float), "screen input")) return 0;
+    b[4] = b[3];
+    b[4].off += (NSUInteger)(8ull * tiles * sizeof(float));
+    c[1] = b[3];
+    c[2] = b[4];
+    return qwen4_few_mm_i4(out, scratch, x, coarse, 0, n_tokens, in_dim, out_rows) &&
+           qwen4_dispatch(QWEN4_K_SCREEN_CUT, &args, sizeof(args), c, 3, MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(256, 1, 1),
+                          16u * 2u * sizeof(float)) &&
+           qwen4_few_mm_q8(b, out, x, n_tokens, in_dim, out_rows, true);
+}
+
+uint64_t ds4_gpu_qwen4_screen_floats(uint32_t out_rows) { return 8ull * ((out_rows + 31u) / 32u) + 8u; }
 
 /* F32 products of up to eight rows, the weights read once; x holds eight rows
  * whatever n_tokens is. */
@@ -58413,17 +58478,19 @@ int ds4_gpu_dflash2_available(void) {
     return (g_initialized || ds4_gpu_init()) && ds4_gpu_mpp_available();
 }
 
-/* Q8_0 rows at w + off times x's rows (any count, eight at a time). */
+/* The matrix at w + off, Q8_0 or 4-bit tiles, times x's rows (any count, eight at a time). */
 int ds4_gpu_dflash2_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, uint64_t off,
-                       uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+                       uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows, bool i4) {
     for (uint32_t t = 0; t < n_tokens; t += 8u) {
         const uint32_t n = n_tokens - t < 8u ? n_tokens - t : 8u;
         qwen4_bind b[3];
         if (!qwen4_few_mm_shape_ok(n, in_dim, out_rows) ||
-            !dflash2_bind_at(&b[0], w, off, (uint64_t)(in_dim / 32u) * 34u * out_rows, "dflash2 weight")) return 0;
+            (!i4 && !dflash2_bind_at(&b[0], w, off, (uint64_t)(in_dim / 32u) * 34u * out_rows, "dflash2 weight"))) return 0;
         ds4_gpu_tensor *xv = t ? ds4_gpu_tensor_view(x, (uint64_t)t * in_dim * 4u, (uint64_t)n * in_dim * 4u) : NULL;
         ds4_gpu_tensor *ov = t ? ds4_gpu_tensor_view(out, (uint64_t)t * out_rows * 4u, (uint64_t)n * out_rows * 4u) : NULL;
-        const int ok = (!t || (xv && ov)) && qwen4_few_mm_q8(b, t ? ov : out, t ? xv : x, n, in_dim, out_rows);
+        const int ok = (!t || (xv && ov)) &&
+            (i4 ? qwen4_few_mm_i4(t ? ov : out, NULL, t ? xv : x, w, off, n, in_dim, out_rows)
+                : qwen4_few_mm_q8(b, t ? ov : out, t ? xv : x, n, in_dim, out_rows, false));
         ds4_gpu_tensor_free(ov);
         ds4_gpu_tensor_free(xv);
         if (!ok) return 0;

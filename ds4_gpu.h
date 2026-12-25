@@ -383,6 +383,16 @@ bool ds4_gpu_qwen4_few_rows(void);
 int ds4_gpu_qwen4_few_mm_q8_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x,
                                    const void *model_map, uint64_t model_size, uint64_t weight_offset,
                                    uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
+/* 4-bit copies of a matrix, tiles of 32 rows by 32 columns: the codes and a
+ * half scale a row, so this many bytes for a tile's column. */
+#define DS4_QWEN4_I4_TILE_COLUMN 18u
+int ds4_gpu_qwen4_i4_available(void);
+uint64_t ds4_gpu_qwen4_i4_bytes(uint32_t in_dim, uint32_t out_rows);
+uint64_t ds4_gpu_qwen4_screen_floats(uint32_t out_rows);
+int ds4_gpu_qwen4_screened_mm_q8_tensor(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *coarse,
+                                        ds4_gpu_tensor *scratch,
+                                        const void *model_map, uint64_t model_size, uint64_t weight_offset,
+                                        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows, float margin, float slack);
 int ds4_gpu_qwen4_few_mm_q8_multi_tensor(ds4_gpu_tensor *const *out, const uint64_t *weight_offsets,
                                          const uint32_t *rows, uint32_t n, const ds4_gpu_tensor *x,
                                          const void *model_map, uint64_t model_size, uint32_t n_tokens, uint32_t in_dim);
@@ -445,7 +455,7 @@ int ds4_gpu_qwen4_idx_expand_tree_tensor(ds4_gpu_tensor *sel_tokens, ds4_gpu_ten
 /* The DFlash2 drafter's steps (ds4_dflash2.inc); offsets are bytes into its weights w. */
 int ds4_gpu_dflash2_available(void);
 int ds4_gpu_dflash2_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, uint64_t off,
-                       uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
+                       uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows, bool i4);
 int ds4_gpu_dflash2_tap(ds4_gpu_tensor *taps, const ds4_gpu_tensor *x, uint32_t slot, uint32_t src_row,
                         uint32_t n_tokens, uint32_t dim);
 int ds4_gpu_dflash2_norm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, uint64_t off,

@@ -8259,17 +8259,11 @@ QWEN4_FEW_UNROLL
     }
 }
 
-kernel void kernel_qwen4_few_mm_q8(
-        constant ds4_metal_args_qwen4_few_mm & args,
-        device const uchar *w,
-        device const float *x,       /* [T][in_dim], T <= 8 */
-        device float       *out,     /* [T][out_rows] */
-        threadgroup float  *parts [[threadgroup(0)]],   /* [nsg][8][32] */
-        uint3  tgpig [[threadgroup_position_in_grid]],
-        ushort3 ntg  [[threads_per_threadgroup]],
-        ushort lane  [[thread_index_in_simdgroup]],
-        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    const uint row0 = tgpig.x * 32u, nsg = ntg.x / 32u, T = args.n_tokens;
+/* One threadgroup's 32 rows of such a product. */
+static inline void qwen4_few_q8_tile(
+        constant ds4_metal_args_qwen4_few_mm & args, device const uchar *w, device const float *x, device float *out,
+        threadgroup float *parts, uint tile, ushort nth, ushort lane, ushort sgitg) {
+    const uint row0 = tile * 32u, nsg = nth / 32u, T = args.n_tokens;
     if (row0 >= args.out_rows) return;
     QWEN4_FEW_COORD
     float acc[8];
@@ -8282,7 +8276,7 @@ QWEN4_FEW_UNROLL
         own[16 + i] = acc[4 + i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = (uint)sgitg * 32u + lane; e < T * 32u; e += ntg.x) {
+    for (uint e = (uint)sgitg * 32u + lane; e < T * 32u; e += nth) {
         const uint r = row0 + e % 32u;
         if (r >= args.out_rows) continue;
         float v = 0.0f;
@@ -8290,6 +8284,131 @@ QWEN4_FEW_UNROLL
         out[(uint64_t)(e / 32u) * args.out_rows + r] = v;
     }
 }
+
+kernel void kernel_qwen4_few_mm_q8(
+        constant ds4_metal_args_qwen4_few_mm & args,
+        device const uchar *w,
+        device const float *x,       /* [T][in_dim], T <= 8 */
+        device float       *out,     /* [T][out_rows] */
+        threadgroup float  *parts [[threadgroup(0)]],   /* [nsg][8][32] */
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort3 ntg  [[threads_per_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    qwen4_few_q8_tile(args, w, x, out, parts, tgpig.x, ntg.x, lane, sgitg);
+}
+
+/* The same for the tiles in which some row t has a peak (kernel_qwen4_few_mm_i4)
+ * of at least cut[t]; the others keep what out holds. */
+kernel void kernel_qwen4_few_mm_q8_over(
+        constant ds4_metal_args_qwen4_few_mm & args,
+        device const uchar *w,
+        device const float *x,       /* [T][in_dim], T <= 8 */
+        device float       *out,     /* [T][out_rows] */
+        device const float *peak,    /* [T][tiles] */
+        device const float *cut,     /* [T] */
+        threadgroup float  *parts [[threadgroup(0)]],   /* [nsg][8][32] */
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort3 ntg  [[threads_per_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    bool over = false;
+    for (uint t = 0; t < args.n_tokens; t++) over = over || !(peak[t * ((args.out_rows + 31u) / 32u) + tgpig.x] < cut[t]);
+    if (over) qwen4_few_q8_tile(args, w, x, out, parts, tgpig.x, ntg.x, lane, sgitg);
+}
+
+struct ds4_metal_args_qwen4_screen_cut { uint32_t n_tokens, in_dim, tiles; float margin, slack; };
+
+/* cut[t]: row t's highest peak less `slack` and `margin` times the length of x[t]. */
+kernel void kernel_qwen4_screen_cut(
+        constant ds4_metal_args_qwen4_screen_cut & args,
+        device const float4 *x, device const float *peak, device float *cut,
+        threadgroup float2 *parts [[threadgroup(0)]],
+        uint   t     [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort nth   [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort nsg   [[simdgroups_per_threadgroup]]) {
+    float2 v = float2(0.0f, -INFINITY);   /* sum of squares, peak */
+    for (uint i = tid; i < args.in_dim / 4u; i += nth) { const float4 a = x[t * (args.in_dim / 4u) + i]; v.x += dot(a, a); }
+    for (uint i = tid; i < args.tiles; i += nth) v.y = max(v.y, peak[t * args.tiles + i]);
+    v = float2(simd_sum(v.x), simd_max(v.y));
+    if (simd_is_first()) parts[sgitg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0) return;
+    for (ushort i = 1; i < nsg; i++) v = float2(v.x + parts[i].x, max(v.y, parts[i].y));
+    cut[t] = v.y - args.slack - args.margin * sqrt(v.x);
+}
+
+#ifdef __HAVE_INT4B_FORMAT_TYPE__
+/* Products of up to eight rows with a matrix in 4 bits, which the tensor ops
+ * read as it lies: tiles of 32 rows with, for every 32 columns, their codes row
+ * after row and then each row's scale as a half (qwen4_i4_tile in ds4.c).
+ * With args.peaks, peak[t][tile] is a tile's highest sum for row t. */
+struct ds4_metal_args_qwen4_few_mm_i4 { uint32_t n_tokens, in_dim, out_rows, peaks; };
+kernel void kernel_qwen4_few_mm_i4(
+        constant ds4_metal_args_qwen4_few_mm_i4 & args,
+        device const uchar *w,
+        device const float *x,       /* [T][in_dim], T <= 8 */
+        device float       *out,     /* [T][out_rows] */
+        device float       *peak,    /* [T][tiles] */
+        threadgroup float  *parts [[threadgroup(0)]],   /* [nsg][8][32] */
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort3 ntg  [[threads_per_threadgroup]],
+        ushort lane  [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint BLOCK = 32u * 16u + 32u * 2u;
+    constexpr ushort N = 16;   /* elements a lane holds of either operand, half of them unused at eight rows */
+    const uint row0 = tgpig.x * 32u, nsg = ntg.x / 32u, T = args.n_tokens, blocks = args.in_dim / 32u;
+    if (row0 >= args.out_rows) return;
+    constexpr auto desc = matmul2d_descriptor(8, 32, 32, false, true, false);
+    matmul2d<desc, execution_simdgroup> op;
+    using codes = tensor<device int4b_format, extents<int, 32, 32>, tensor_inline>;
+    auto ca = op.template get_left_input_cooperative_tensor<half, int4b_format, float>();
+    auto cc = op.template get_destination_cooperative_tensor<decltype(ca), codes, float>();
+    float acc[N];
+    uint from[N];
+    ushort at[N], row[N];
+    bool in[N], held[N];
+QWEN4_FEW_UNROLL
+    for (ushort i = 0; i < N; i++) {
+        const auto a = ca.get_multidimensional_index(i), c = cc.get_multidimensional_index(i);
+        in[i] = ca.is_valid_element(i) && (uint)a[1] < T;
+        from[i] = in[i] ? (uint)a[1] * args.in_dim + (uint)a[0] : 0u;
+        held[i] = cc.is_valid_element(i);
+        row[i] = (ushort)c[0];
+        at[i] = (ushort)(c[1] * 32 + c[0]);
+        acc[i] = 0.0f;
+    }
+    device const uchar *wt = w + (uint64_t)row0 * args.in_dim / 32u * (BLOCK / 32u);
+    for (uint ib = sgitg; ib < blocks; ib += nsg) {
+        device const uchar *b = wt + ib * BLOCK;
+        device const half *scale = (device const half *)(b + 512u);
+        codes cb((device uchar *)b, extents<int, 32, 32>());
+QWEN4_FEW_UNROLL
+        for (ushort i = 0; i < N; i++) { ca[i] = in[i] ? half(x[from[i] + ib * 32u] * (1.0f / QWEN4_FEW_SHRINK)) : 0.0h; cc[i] = 0.0f; }
+        op.run(ca, cb, cc);
+QWEN4_FEW_UNROLL
+        for (ushort i = 0; i < N; i++) acc[i] += cc[i] * ((float)scale[row[i]] * QWEN4_FEW_SHRINK);
+    }
+QWEN4_FEW_UNROLL
+    for (ushort i = 0; i < N; i++) if (held[i]) parts[(uint)sgitg * 256u + at[i]] = acc[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint t = sgitg; t < T; t += nsg) {
+        const uint r = row0 + lane;
+        float v = -INFINITY;
+        if (r < args.out_rows) {
+            v = 0.0f;
+            for (uint sg = 0; sg < nsg; sg++) v += parts[sg * 256u + t * 32u + lane];
+            out[(uint64_t)t * args.out_rows + r] = v;
+        }
+        if (args.peaks) {
+            v = simd_max(v);
+            if (lane == 0) peak[t * ((args.out_rows + 31u) / 32u) + tgpig.x] = v;
+        }
+    }
+}
+#endif
 
 /* Up to four of these products of one input in a single dispatch: the tiles of
  * w0, then those of w1, ...; rows[i] of each, 0 past the last. */
