@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <stdatomic.h>
 #include <execinfo.h>
 
 #include <stdint.h>
@@ -1422,9 +1423,32 @@ static _Thread_local double g_wait_poll_ms = -1.0;
 
 void ds4_gpu_wait_poll_after(double ms) { g_wait_poll_ms = ms; }
 
+static double ds4_gpu_now_ms(void);
+
+/* launchd coalesces the timers of its jobs and of their children: there a sleep
+ * of 10 ms ends after 40 to 50, long after the GPU, and no thread or task
+ * policy changes it.  So every sleep is timed, and once late ones outnumber the
+ * punctual by three the process sleeps by timer no more: false. */
+static bool ds4_gpu_wait_sleep(double ms) {
+    enum { LATE_MS = 8, GIVE_UP = 3 };
+    static _Atomic int late;
+    static double stretch = -1.0;   /* a test's launchd */
+    if (stretch < 0.0) { const char *env = getenv("DS4_METAL_TEST_TIMER_STRETCH_MS"); stretch = env ? atof(env) : 0.0; }
+    const int before = atomic_load(&late);
+    if (before >= GIVE_UP) return false;
+    const double t0 = ds4_gpu_now_ms();
+    usleep((useconds_t)((ms + stretch) * 1e3));
+    const double over = ds4_gpu_now_ms() - t0 - ms;
+    if (over > LATE_MS) {
+        if (atomic_fetch_add(&late, 1) + 1 == GIVE_UP)
+            fprintf(stderr, "ds4: timers come back %.0f ms late here (a launchd job?): waiting for the GPU's signal instead\n", over);
+    } else if (before > 0) atomic_fetch_sub(&late, 1);
+    return true;
+}
+
 static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *label) {
-    if (g_wait_poll_ms >= 0.0 && cb.status < MTLCommandBufferStatusCompleted) {
-        if (g_wait_poll_ms > 0.0) usleep((useconds_t)(g_wait_poll_ms * 1e3));
+    if (g_wait_poll_ms >= 0.0 && cb.status < MTLCommandBufferStatusCompleted &&
+        (g_wait_poll_ms == 0.0 || ds4_gpu_wait_sleep(g_wait_poll_ms))) {
         g_wait_poll_ms = 0.0;
         while (cb.status < MTLCommandBufferStatusCompleted)
             for (int i = 0; i < 32; i++) __asm__ volatile("isb");

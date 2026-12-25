@@ -139,7 +139,17 @@ by `python3 tests/test_deploy_smoke.py`.
 ### 6. Hand over
 
 Start the gateway ds4 slot (or let the gateway launch it on the first request)
-and check the first real request in the gateway log.
+and check the first real request in the gateway log. Read its tokens per second
+there too: the smoke runs from a shell, and the gateway's children do not run
+under the same conditions. launchd batches their timers (a sleep of 10 ms takes
+40 to 50) and gives them a lower priority, which once cut a deploy that had
+passed every smoke from 170 to 20 t/s.
+
+A change to speculative decoding also needs agent turns before the deploy: tool
+calls at temperature 0.6 or so, with 12K tokens of context or more. The server
+returns to the start of a block where the sampling changes, and a state lost
+there costs a replay of the whole conversation: no "decoding chunk" of the log
+may take seconds. Greedy suites and short contexts do not show it.
 
 ## Rollback
 

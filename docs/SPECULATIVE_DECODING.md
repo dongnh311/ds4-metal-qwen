@@ -117,7 +117,9 @@ copy in the order the GPU's tensor operations read fastest. It costs about
 streamed; `DS4_QWEN4_SPEC_TILES=0` turns it off. While a verify runs, the CPU
 sleeps through the first part of the expected time and then polls for the end,
 which keeps a core busy for part of each cycle; `DS4_QWEN4_SPEC_POLL=0` makes
-it sleep until the GPU signals.
+it sleep until the GPU signals. A server started by launchd, or by a job of
+launchd, gets there by itself after a few cycles and says so in its log: macOS
+batches the timers of such processes, and a sleep of 10 ms takes 40 to 50.
 
 With the drafter, every verified row is sampled with the request's settings,
 with or without `--mtp-exact-sampling`: a seeded request follows the same

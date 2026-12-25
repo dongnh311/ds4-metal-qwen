@@ -203,7 +203,8 @@ int ds4_gpu_submit_commands(void);   /* Metal */
 int ds4_gpu_synchronize(void);
 /* How this thread waits for the GPU from here on (Metal): asleep for ms, once,
  * then polling.  A core that only wakes for short steps runs them at a low
- * clock, up to four times slower.  < 0: asleep to the end, the default. */
+ * clock, up to four times slower.  < 0: asleep to the end, the default, and
+ * what ms > 0 falls back to where timers come back late (launchd jobs). */
 void ds4_gpu_wait_poll_after(double ms);
 /* Wait for all submitted command buffers but the last. */
 int ds4_gpu_wait_but_last(void);
