@@ -9,7 +9,8 @@ still open. State of 2026-12-26. Update this file with every change to the row;
 | | |
 | --- | --- |
 | Registry row | `unsloth--Qwen4-35B-A3B-UD-Q4_K_M`, port 18087 (Qwen3.8 is on 18086; the gateway on 8090) |
-| Installed build | `prod/qwen4-dflash2-fix-20261226` = `b4ff2be9`, since 2026-12-26 06:53 |
+| Model | **UD-Q5_K_XL, on trial** since 2026-12-26 at the owner's request; UD-Q4_K_M before. The row keeps its name |
+| Installed build | `prod/qwen4-q5-20261226` |
 | DFlash2 drafter | **on** |
 | Qwen3.8 on this build | not run yet, see Open |
 
@@ -27,11 +28,11 @@ DS4_METAL_DISABLE_QUEUE_KEEPALIVE=1 DS4_QWEN4_PLE_PREFETCH_FULL=0 \
 DS4_QWEN4_MTP_DRAFT_VOCAB=Qwen3.8-Flash-Next-draft-vocab-vi-en-code-64k.txt \
 DS4_QWEN4_KV_GROW=1 DS4_QWEN4_KV_Q4=0 DS4_QWEN4_VISION_REWIND=1 DS4_QWEN4_PLD=1 \
 DS4_QWEN4_DFLASH_VOCAB=qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-draft-vocab.txt \
-ds4-server --metal -m qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+ds4-server --metal -m qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf \
   -c 262144 --prefill-chunk 8192 \
   --mtp --mtp-model qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-vi-code-Q8_0.gguf \
   --mtp-timing --think-budget 4096 \
-  --kv-disk-dir ~/.local/share/ai-gateway/ds4-kv-cache-qwen4-35b --kv-disk-space-mb 32768 \
+  --kv-disk-dir ~/.local/share/ai-gateway/ds4-kv-cache-qwen4-35b-q5 --kv-disk-space-mb 32768 \
   --kv-cache-cold-max-tokens 262144 --kv-cache-min-tokens 4096 --rewind-point-min-tokens 512 \
   --vision qwen4-35b-a3b/mmproj-F16.gguf \
   --dir-steering-file adapters/qwen4-35b-refusal-8-31.f32 --dir-steering-ffn 0.7 \
@@ -55,6 +56,8 @@ Settings that look removable and are not:
   prose loses 1.5%. Do not copy it to rows that receive `logit_bias` bans
   without measuring.
 - `DS4_QWEN4_KV_Q4=0` keeps the KV cache at F16.
+- `--kv-disk-dir`: one per quantization. A checkpoint names only the
+  architecture, so one of Q4_K_M would load into Q5_K_XL without a word.
 - `--think-budget 4096` ends greedy thinking that would loop to the context's end.
 - `max_concurrent` is 1 in the registry: a second request gets a 429.
 
@@ -70,8 +73,8 @@ sampling. Until then both modes ran at 0.6, and so did every measurement below.
 
 ## Measured
 
-Full nextgen evaluation (seven suites, no errors), without and with the
-drafter:
+Full nextgen evaluation of UD-Q4_K_M (seven suites, no errors), without and
+with the drafter:
 
 | | MTP | DFlash2 |
 | --- | --- | --- |
@@ -89,6 +92,11 @@ gateway with other work on the machine. Real tool traffic made 68 to 72 t/s with
 the MTP layer. (The message of `03bb541b` says 40 and 194: those were divided by
 the client's time, which misses calls that arrive in one piece. Read decode
 speed from the server's log.)
+
+UD-Q5_K_XL on `prod/qwen4-q5-20261226` against Q4_K_M on the build before,
+interleaved, t/s: +0.2% (se 1.3) at temperature 1.0 from a shell, +5.0% (se 2.0)
+at 1.0 and +5.1% (se 3.3) at 0.7 as launchd jobs on a busy machine; the time of
+a cycle is the same within the noise. Its file is 4.2 GB larger.
 
 ## Switching parts of the drafter off
 
@@ -117,6 +125,10 @@ nearly tied; that is rounding, not a fault.
 
 ## Open
 
+0. **UD-Q5_K_XL has no accuracy numbers yet**: run the full nextgen evaluation
+   (about 2 hours, holds the slot, ask first) against
+   `qwen4-35b-final-20261225`, and measure memory at 240K tokens beside
+   SmartShop.
 1. Smoke Qwen3.8 on the installed build. Every ds4 row shares the binary, and
    this deploy went out without it for want of memory; the owner agreed. With
    that row's settings the change only allocates one more row of logits.
@@ -129,6 +141,10 @@ nearly tied; that is rounding, not a fault.
    Vietnamese (about 120) is not.
 
 ## Rollback
+
+From Q5_K_XL to Q4_K_M: restore the row from
+`runtime-registry.json.bak-prod-qwen4-q5-20261226` and stop the slot in a quiet
+window. The build may stay, and Q4_K_M's disk KV cache is where it was.
 
 The drafter off, on any build: take `--mtp-model` and
 `DS4_QWEN4_DFLASH_VOCAB` out of the row, or restore the row from
