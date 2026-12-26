@@ -45,10 +45,12 @@ typedef struct ds4_dflash2_state {
     ds4_gpu_tensor *ring_k, *ring_v;   /* [5][2][2048][128] */
     ds4_gpu_tensor *ctx, *ctx_n, *ctx_kv, *ctx_rope;
     ds4_gpu_tensor *x, *h, *dyn, *c, *qkv, *q, *k, *v, *a, *o, *rope, *logits, *z;
+    ds4_gpu_tensor *peaks;             /* [7][tiles]: the highest logit of every 32 (4-bit weights only) */
     ds4_gpu_tensor *screen;            /* of the target's output, ds4_gpu_qwen4_screened_mm_q8 */
     uint32_t from, len;      /* the rings hold positions from .. len - 1 */
     int32_t token[DFL_WINDOW];   /* of the rings' rows */
     int32_t ahead;           /* the anchor whose block was encoded last, for position len; -1: none */
+    float run_tokens, run_ms;   /* tokens given and what they cost, the last 32 or so cycles' (dfl_select_tree) */
 } ds4_dflash2_state;
 
 static void dfl_free(ds4_dflash2 *d) {
@@ -65,7 +67,7 @@ static void dfl_free(ds4_dflash2 *d) {
 static void dfl_state_free(ds4_dflash2_state *s) {
     if (!s) return;
     ds4_gpu_tensor *all[] = { s->ring_k, s->ring_v, s->ctx, s->ctx_n, s->ctx_kv, s->ctx_rope, s->x, s->h, s->dyn, s->c,
-                              s->qkv, s->q, s->k, s->v, s->a, s->o, s->rope, s->logits, s->z, s->screen };
+                              s->qkv, s->q, s->k, s->v, s->a, s->o, s->rope, s->logits, s->z, s->peaks, s->screen };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) ds4_gpu_tensor_free(all[i]);
     free(s);
 }
@@ -314,6 +316,7 @@ static ds4_dflash2_state *dfl_state_new(const ds4_dflash2 *d) {
         { &s->qkv, DFL_ROWS * 12288u }, { &s->q, DFL_ROWS * DFL_E }, { &s->k, DFL_ROWS * 256u }, { &s->v, DFL_ROWS * 256u },
         { &s->a, DFL_ROWS * 6144u }, { &s->o, DFL_ROWS * DFL_E }, { &s->rope, DFL_ROWS * 128u },
         { &s->logits, (uint64_t)DFL_PROPOSALS * d->head_rows }, { &s->z, DFL_PROPOSALS * DFL_RANK },
+        { &s->peaks, (uint64_t)DFL_PROPOSALS * ((d->head_rows + 31u) / 32u) },
         { &s->screen, ds4_gpu_qwen4_screen_floats(DS4_N_VOCAB) },
     };
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
@@ -418,8 +421,8 @@ static bool dfl_encode_block(const ds4_dflash2 *d, ds4_dflash2_state *s, int anc
     }
     ds4_gpu_tensor *rows = ok ? ds4_gpu_tensor_view(s->x, DFL_E * sizeof(float), DFL_PROPOSALS * DFL_E * sizeof(float)) : NULL;
     ok = rows && ds4_gpu_dflash2_norm(s->h, rows, d->w, d->output_norm, DFL_PROPOSALS, DFL_E, DFL_EPS) &&
-         (d->head || d->coarse ? ds4_gpu_dflash2_mm(s->logits, s->h, d->head ? d->head : d->coarse, 0, DFL_PROPOSALS, DFL_E,
-                                                    d->head_rows, d->i4)
+         (d->i4 ? ds4_gpu_dflash2_head(s->logits, s->peaks, s->h, d->head ? d->head : d->coarse, DFL_PROPOSALS, DFL_E, d->head_rows)
+          : d->head ? ds4_gpu_dflash2_mm(s->logits, s->h, d->head, 0, DFL_PROPOSALS, DFL_E, d->head_rows, false)
                   : ds4_gpu_qwen4_few_mm_q8_tensor(s->logits, s->h, d->target->map, d->target->size, d->output,
                                                    DFL_PROPOSALS, DFL_E, d->head_rows)) &&
          ds4_gpu_dflash2_mm(s->z, s->h, d->w, d->selector, DFL_PROPOSALS, DFL_E, DFL_RANK, d->i4);
@@ -428,18 +431,22 @@ static bool dfl_encode_block(const ds4_dflash2 *d, ds4_dflash2_state *s, int anc
     return ok;
 }
 
-/* The indices of the 16 largest of x[0..n), in no order. */
-static void dfl_top(const float *x, uint32_t n, uint32_t *id) {
+/* The indices of the 16 largest of x[0..n), in no order.  peak: the largest of
+ * every 32 values, or NULL. */
+static void dfl_top(const float *x, const float *peak, uint32_t n, uint32_t *id) {
     float v[DFL_TOPK], low = -INFINITY;
     uint32_t have = 0, at = 0;
     for (uint32_t i = 0; i < n; ) {
         /* skip blocks that hold nothing above the 16th */
-        if (have == DFL_TOPK && n - i >= 64u) {
+        if (have == DFL_TOPK && peak) {
+            while (i < n && !(peak[i / 32u] > low)) i += 32u;
+            if (i >= n) break;
+        } else if (have == DFL_TOPK && n - i >= 64u) {
             float top = x[i];
             for (uint32_t j = 1; j < 64u; j++) top = x[i + j] > top ? x[i + j] : top;
             if (!(top > low)) { i += 64u; continue; }
         }
-        const uint32_t end = n - i < 64u ? n : i + 64u;
+        const uint32_t step = peak ? 32u : 64u, end = n - i < step ? n : i + step;
         for (; i < end; i++) {
             if (have < DFL_TOPK) { v[have] = x[i]; id[have++] = i; }
             else if (x[i] > low) { v[at] = x[i]; id[at] = i; }
@@ -458,12 +465,13 @@ static inline float dfl_bf16(uint16_t b) { union { uint32_t u; float f; } c = { 
  * the selector makes of them after a given token. */
 typedef struct {
     const ds4_dflash2 *d;
-    const float *logits, *z;
+    const float *logits, *z, *peaks;
     uint32_t id[DFL_PROPOSALS][DFL_TOPK], known;
 } dfl_choice;
 
 static dfl_choice dfl_choice_of(const ds4_dflash2 *d, const ds4_dflash2_state *s) {
-    return (dfl_choice){ .d = d, .logits = ds4_gpu_tensor_contents(s->logits), .z = ds4_gpu_tensor_contents(s->z) };
+    return (dfl_choice){ .d = d, .logits = ds4_gpu_tensor_contents(s->logits), .z = ds4_gpu_tensor_contents(s->z),
+                         .peaks = d->i4 ? ds4_gpu_tensor_contents(s->peaks) : NULL };
 }
 
 static int dfl_token(const dfl_choice *c, uint32_t r, uint32_t k) {
@@ -474,7 +482,7 @@ static int dfl_token(const dfl_choice *c, uint32_t r, uint32_t k) {
 static void dfl_probs(dfl_choice *c, uint32_t r, int prev, float *prob) {
     const float *row = c->logits + (uint64_t)r * c->d->head_rows;
     if (!(c->known >> r & 1u)) {
-        dfl_top(row, c->d->head_rows, c->id[r]);
+        dfl_top(row, c->peaks ? c->peaks + (size_t)r * ((c->d->head_rows + 31u) / 32u) : NULL, c->d->head_rows, c->id[r]);
         c->known |= 1u << r;
     }
     float by[DFL_RANK], best = 0, sum = 0;
@@ -511,20 +519,36 @@ static void dfl_select(const ds4_dflash2 *d, const ds4_dflash2_state *s, int anc
 }
 
 /* How often the target takes a proposal at depth r whose elders it took: the
- * selector is too sure of itself.  Fitted on 43 texts. */
+ * selector is too sure of itself.  Fitted on 46 texts at the temperatures the
+ * model runs at, 1.0 and 0.7. */
 static float dfl_calibrate(float q, uint32_t r) {
-    static const float slope = 0.84f, bias[DFL_PROPOSALS] = { -0.60f, -0.74f, -0.63f, -0.68f, -0.61f, -0.66f, -0.73f };
+    static const float slope = 0.78f, bias[DFL_PROPOSALS] = { -0.56f, -0.62f, -0.58f, -0.57f, -0.52f, -0.43f, -0.50f };
     q = fminf(fmaxf(q, 1e-6f), 1.0f - 1e-6f);
     return 1.0f / (1.0f + expf(-(slope * logf(q / (1.0f - q)) + bias[r])));
 }
 
-/* The proposals that give the most tokens a millisecond, cycle_ms[t] being the
- * cost of t rows: a tree under toks[0], grown by the likeliest row, of up to
- * `rows` rows and `cap` on one path; without `branch` a chain.  toks[r]
+/* The cost of a cycle with 1..8 rows, less what each token given adds (0.24
+ * ms, which weighs the same on every choice): M5 Pro, Q5_K_XL, sizes drawn at
+ * random.  A third row costs little, the kernels for few rows start there. */
+static const float dfl_cycle_ms[DFL_ROWS + 1u] = { 0, 18.8f, 19.7f, 20.3f, 21.6f, 22.5f, 23.4f, 24.2f, 24.9f };
+
+/* What a cycle gave.  The choice of rows needs the rate the text runs at. */
+static void dfl_note_cycle(ds4_dflash2_state *s, uint32_t rows, uint32_t tokens) {
+    if (!(s->run_ms > 0)) { s->run_ms = 32.0f * 23.0f; s->run_tokens = 0.12f * s->run_ms; }
+    s->run_tokens += (float)tokens - s->run_tokens / 32.0f;
+    s->run_ms += dfl_cycle_ms[rows] - s->run_ms / 32.0f;
+}
+
+/* The proposals that bring the text on fastest: a tree under toks[0], grown by
+ * the likeliest row, of up to `rows` rows and `cap` on one path; without
+ * `branch` a chain.  A row is worth its time when it gives more tokens than
+ * the text gets in that time elsewhere, so of all sizes the one with the most
+ * tokens above the running rate is taken; the most tokens a millisecond of
+ * this cycle alone would spend too much on the cycles that give little.  toks[r]
  * follows toks[parent[r]], and the likeliest path comes first.  Returns the
  * number of rows. */
 static uint32_t dfl_select_tree(const ds4_dflash2 *d, const ds4_dflash2_state *s, bool branch, uint32_t rows, uint32_t cap,
-                                const float *cycle_ms, int *toks, uint8_t *parent) {
+                                int *toks, uint8_t *parent) {
     enum { CHILDREN = 4 };
     dfl_choice c = dfl_choice_of(d, s);
     struct {
@@ -536,6 +560,7 @@ static uint32_t dfl_select_tree(const ds4_dflash2 *d, const ds4_dflash2_state *s
     } row[DFL_ROWS];
     uint32_t n = 0, T = 1;
     float expect = 0, most = 0;
+    const float rate = s->run_ms > 0 ? s->run_tokens / s->run_ms : 0.12f;
     for (uint32_t from = 0, k = 0; ; ) {
         /* the new row: child k of row `from` */
         row[n].token = n ? dfl_token(&c, row[from].depth, k) : toks[0];
@@ -552,7 +577,8 @@ static uint32_t dfl_select_tree(const ds4_dflash2 *d, const ds4_dflash2_state *s
         expect += row[n].reach;
         if (row[n].depth + 1u < cap) dfl_probs(&c, row[n].depth, row[n].token, row[n].prob);
         const uint32_t grown[2] = { n++, from };
-        if (n > 1u && expect / cycle_ms[n] > most) { most = expect / cycle_ms[n]; T = n; }
+        const float gain = expect - rate * dfl_cycle_ms[n];
+        if (n == 2u || (n > 2u && gain > most)) { most = gain; T = n; }
         if (n == rows) break;
         for (int i = 0; i < 2; i++) {
             const uint32_t r = grown[i];
@@ -634,6 +660,29 @@ static bool qwen4_graph_spec_end(ds4_qwen4_gpu_graph *g, uint32_t T) {
     return ds4_gpu_submit_commands() && ds4_gpu_wait_but_last() && ok;
 }
 
+/* Commit the start of the next verify behind a gate while the GPU drafts, so
+ * that it need not wait for the host to encode and launch it once the tree is
+ * known.  The first layer's mixer and projections take the rows' embeddings
+ * and nothing else of the tree, and cost the same for any number of rows. */
+static void qwen4_graph_spec_ahead(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w) {
+    static int on = -1;
+    if (on < 0) { const char *env = getenv("DS4_QWEN4_SPEC_GATE"), *few = getenv("DS4_QWEN4_FEW_ROWS"); on = !(env && env[0] == '0') && !(few && few[0] == '0'); }
+    const ds4_layer_weights *l = &w->layer[0];
+    if (!on || ds4_gpu_ssd_streaming_enabled() || !ds4_qwen4_layer_is_linear(0) || ds4_qwen4_layer_is_ple(0) ||
+        g->cap_tokens < DFL_ROWS || ds4_gpu_commands_active()) return;
+    const uint32_t gate = ds4_gpu_gate_begin(g->dfl->logits, g->R);
+    if (!gate) return;
+    g->spec_keep = true;
+    ds4_gpu_qwen4_set_few_rows(true);
+    const bool ok = qwen4_graph_hc_mix_after(g, m, l->hc_attn_norm, l->hc_attn_down, l->hc_attn_up, l->hc_attn_inject, DFL_ROWS, false, -1) &&
+                    qwen4_graph_linear_project(g, m, l, 0, DFL_ROWS);
+    ds4_gpu_qwen4_set_few_rows(false);
+    g->spec_keep = false;
+    const bool sent = ds4_gpu_submit_commands() != 0;
+    if (!ok || !sent) ds4_gpu_gate_open();
+    g->spec_gate = gate;   /* opened or not, a forward has to know of it */
+}
+
 /* Run the rows of g->spec_tree, toks[0..T), from the live state. Their logits
  * stay in g->logits, and qwen4_graph_spec_commit has to follow. On failure
  * nothing changed. */
@@ -647,7 +696,15 @@ static bool qwen4_graph_spec_verify(ds4_qwen4_gpu_graph *g, const ds4_model *m, 
     g->snap0_mrope_delta = g->mrope_delta;
     g->spec_keep = g->verify_rows_exact = true;
     ds4_gpu_qwen4_set_verify_rows_exact(true);
-    const bool ok = qwen4_graph_forward_tokens(g, m, w, toks, T, &unused, true);
+    bool ok = qwen4_graph_forward_tokens(g, m, w, toks, T, &unused, true);
+    if (ok && g->spec_begun && !ds4_gpu_gate_passed(g->spec_gate)) {
+        /* the GPU did not wait for the rows: once more, all of it */
+        memcpy(g->ple_prev, g->snap0_ple_prev, sizeof(g->ple_prev));
+        g->mrope_delta = g->snap0_mrope_delta;
+        g->pos = g->snap0_pos;
+        ok = ds4_gpu_synchronize() && qwen4_graph_forward_tokens(g, m, w, toks, T, &unused, true);
+    }
+    g->spec_gate = 0;
     ds4_gpu_qwen4_set_verify_rows_exact(false);
     g->spec_keep = g->verify_rows_exact = false;
     if (!ok) {

@@ -1224,11 +1224,11 @@ static void test_metal_moe_35b_kernels(void) {
  * outliers (they expose rounded weights). */
 static void test_metal_few_rows_35b(void) {
     enum { E = 2048, F = 512, NE = 12, K = 8 };
-    const struct { uint32_t type; bool down; } cases[] = { {12u, false}, {13u, false}, {23u, false}, {13u, true}, {14u, true} };
+    const struct { uint32_t type; bool down; } cases[] = { {12u, false}, {13u, false}, {14u, false}, {23u, false}, {13u, true}, {14u, true} };
     assert(ds4_gpu_init() != 0);
     /* one map for every case: the GPU keeps its views of a map that is unmapped,
      * and the next mmap may return the same address */
-    const uint64_t map_sz = 96ull << 20;
+    const uint64_t map_sz = 128ull << 20;
     uint64_t used = 0;
     uint8_t *base = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     assert(base != MAP_FAILED && ds4_gpu_set_model_map(base, map_sz) != 0);
@@ -1539,9 +1539,9 @@ static void test_metal_few_dense_35b(void) {
 
 static void test_metal_moe_tiles_35b(void) {
     enum { E = 2048, F = 512, NE = 16, K = 8 };
-    const uint32_t pairs[][2] = { {12u, 13u}, {13u, 14u}, {23u, 13u} };
+    const uint32_t pairs[][2] = { {12u, 13u}, {13u, 14u}, {14u, 14u}, {23u, 13u} };
     assert(ds4_gpu_init() != 0);
-    const uint64_t map_sz = 160ull << 20;
+    const uint64_t map_sz = 256ull << 20;
     uint64_t used = 0;
     uint8_t *base = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     assert(base != MAP_FAILED && ds4_gpu_set_model_map(base, map_sz) != 0);
@@ -1943,6 +1943,45 @@ static void test_metal_tree_35b(void) {
     printf("PASS test_metal_tree_35b\n");
 }
 
+/* Commands committed ahead of their input: the GPU stands at the gate until the
+ * host has written it, gives up after some milliseconds (the caller then sees
+ * that they ran on whatever was there), and any new batch lets it go. */
+static void test_metal_gate_35b(void) {
+    enum { N = 256 };
+    assert(ds4_gpu_init() != 0);
+    ds4_gpu_tensor *in = ds4_gpu_tensor_alloc(N * 4u), *mid = ds4_gpu_tensor_alloc(N * 4u), *out = ds4_gpu_tensor_alloc(N * 4u);
+    assert(in && mid && out);
+    uint32_t *host = ds4_gpu_tensor_contents(in), late = 0;
+    const uint32_t *got = ds4_gpu_tensor_contents(out);
+    for (uint32_t round = 1; round <= 24; round++) {
+        const uint32_t how = round % 4u;   /* 0: too late, 1..3: opened by the call, a new batch, a wait */
+        for (uint32_t i = 0; i < N; i++) host[i] = 0xdeadu;
+        /* what the gate comes after; it must not start before this one's end */
+        assert(ds4_gpu_begin_commands() && ds4_gpu_tensor_copy(mid, 0, in, 0, N * 4u) && ds4_gpu_submit_commands());
+        const uint32_t gate = ds4_gpu_gate_begin(mid, in);
+        assert(gate != 0 && ds4_gpu_gate_closed(gate));
+        assert(ds4_gpu_tensor_copy(out, 0, in, 0, N * 4u) && ds4_gpu_submit_commands());
+        assert(ds4_gpu_gate_closed(gate));   /* its own submit leaves it closed */
+        assert(ds4_gpu_synchronize_to_gate() && ds4_gpu_gate_closed(gate) && !ds4_gpu_gate_passed(gate));
+        if (how == 0) usleep(60000);
+        for (uint32_t i = 0; i < N; i++) host[i] = round * 1000u + i;
+        if (how <= 1) ds4_gpu_gate_open();
+        if (how == 2) assert(ds4_gpu_begin_commands() && ds4_gpu_tensor_copy(mid, 0, in, 0, N * 4u) && ds4_gpu_end_commands());
+        assert(ds4_gpu_synchronize() && !ds4_gpu_gate_closed(gate));
+        if (how == 0) {
+            assert(!ds4_gpu_gate_passed(gate));
+            late++;
+            continue;
+        }
+        /* a host held up for milliseconds between the two lines above is late too, and is told so */
+        if (!ds4_gpu_gate_passed(gate)) { late++; continue; }
+        for (uint32_t i = 0; i < N; i++) assert(got[i] == round * 1000u + i);
+    }
+    assert(late >= 6u && late < 16u);
+    ds4_gpu_tensor_free(in); ds4_gpu_tensor_free(mid); ds4_gpu_tensor_free(out);
+    printf("PASS test_metal_gate_35b (%u of 24 too late, 6 of them on purpose)\n", late);
+}
+
 int main(void) {
     test_q5_1_dequant();
     test_metal_hc_q5k_35b();
@@ -1954,6 +1993,7 @@ int main(void) {
     test_metal_few_norm_35b();
     test_metal_gdn_spec_35b();
     test_metal_tree_35b();
+    test_metal_gate_35b();
     test_metal_moe_tiles_35b();
     test_end_to_end_fused_split2();
     test_qwen4_35b_metadata_and_chat();

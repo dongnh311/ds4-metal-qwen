@@ -5,7 +5,8 @@
  * test_qwen4_moe_mm_specialize; this file only times.
  *
  * usage: bench_qwen4_moe_mm [--mid-type T] [--down-type T] [--tokens N]
- *        [--iters N] [--experts N] [--slots N]
+ *        [--iters N] [--experts N] [--slots N] [--embd N] [--ff N]
+ * Qwen4-35B: --experts 256 --slots 8 --embd 2048 --ff 512, mid 12/13/14/23, down 13/14
  * env knobs are the production ones (DS4_QWEN4_MOE_MM_NAX, *_NT, ...). */
 #define _DARWIN_C_SOURCE
 #include "ds4_gpu.h"
@@ -42,6 +43,9 @@ static uint32_t row_bytes(uint32_t type, uint32_t in_dim) {
     case 42: return (in_dim / 64u) * 18u;
     case 2:  return (in_dim / 32u) * 18u;
     case 12: return (in_dim / 256u) * 144u;
+    case 13: return (in_dim / 256u) * 176u;
+    case 14: return (in_dim / 256u) * 210u;
+    case 23: return (in_dim / 256u) * 136u;
     case 10: return ((in_dim + 255u) / 256u) * 84u;
     case 39: return (in_dim / 32u) * 17u;
     default: return 0;
@@ -51,7 +55,7 @@ static uint32_t row_bytes(uint32_t type, uint32_t in_dim) {
 int main(int argc, char **argv) {
     uint32_t mid_type = 22, down_type = 20;   /* UD-IQ2_XS layer-0 types */
     uint32_t T = 1856, iters = 10, E = 512, S = 10;
-    const uint32_t D = 2560, F = 640, O = 2560;   /* embd, ff_exp, out */
+    uint32_t D = 2560, F = 640;   /* embd, ff_exp */
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--mid-type")) mid_type = (uint32_t)strtoul(argv[i + 1], 0, 0);
         else if (!strcmp(argv[i], "--down-type")) down_type = (uint32_t)strtoul(argv[i + 1], 0, 0);
@@ -59,8 +63,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--iters")) iters = (uint32_t)strtoul(argv[i + 1], 0, 0);
         else if (!strcmp(argv[i], "--experts")) E = (uint32_t)strtoul(argv[i + 1], 0, 0);
         else if (!strcmp(argv[i], "--slots")) S = (uint32_t)strtoul(argv[i + 1], 0, 0);
+        else if (!strcmp(argv[i], "--embd")) D = (uint32_t)strtoul(argv[i + 1], 0, 0);
+        else if (!strcmp(argv[i], "--ff")) F = (uint32_t)strtoul(argv[i + 1], 0, 0);
         else { fprintf(stderr, "unknown arg %s\n", argv[i]); return 2; }
     }
+    const uint32_t O = D;
     const uint32_t mid_rb = row_bytes(mid_type, D), down_rb = row_bytes(down_type, F);
     if (!mid_rb || !down_rb || (D % 64) || (F % 64)) {
         fprintf(stderr, "bad types/dims: mid_rb=%u down_rb=%u\n", mid_rb, down_rb);
@@ -75,11 +82,17 @@ int main(int argc, char **argv) {
     memset(map, 0, bytes);
     /* random-ish packed bytes; timing does not depend on values */
     uint8_t *p = map;
-    for (uint64_t i = 0; i < bytes; i += 4096) {
-        uint32_t w = random_u32();
-        for (uint32_t j = 0; j < 4096 && i + j < bytes; j++) p[i + j] = (uint8_t)(w >> ((j & 3) * 8));
+    for (uint64_t i = 0; i < bytes; i += 4) {
+        const uint32_t w = random_u32();
+        memcpy(p + i, &w, 4);
     }
     const uint64_t gate_off = 0, up_off = align_up(gu, page), down_off = align_up(up_off + gu, page);
+    /* small finite scales in the K types, so that the checksum below compares numbers */
+    const uint64_t at[3] = { gate_off, up_off, down_off }, len[3] = { gu, gu, dw };
+    for (int k = 0; k < 3; k++) {
+        const uint32_t t = k < 2 ? mid_type : down_type, bb = row_bytes(t, 256u), d = 0x10001000u;
+        if (t >= 12u && t <= 14u) for (uint64_t b = 0; b < len[k]; b += bb) memcpy(p + at[k] + b + (t == 14u ? 208u : 0u), &d, t == 14u ? 2u : 4u);
+    }
 
     if (!ds4_gpu_init() || !ds4_gpu_set_model_map(map, bytes)) {
         fprintf(stderr, "gpu init/map failed\n");
@@ -142,6 +155,17 @@ int main(int argc, char **argv) {
         if (it >= 2) { mid_ms += b - a; down_ms += c - b; }
         good++;
     }
+    /* an FNV hash of both outputs, to compare kernels bit for bit */
+    uint64_t hash = 14695981039346656037ull;
+    const uint64_t n_mid = (uint64_t)T * S * F, n_part = (uint64_t)T * S * O;
+    uint32_t *out = malloc(n_part * 4u);
+    for (int k = 0; k < 2 && ok && out; k++) {
+        const uint64_t n = k ? n_part : n_mid;
+        ok = ds4_gpu_tensor_read(k ? part : mid, 0, out, n * 4u);
+        for (uint64_t i = 0; i < n; i++) hash = (hash ^ out[i]) * 1099511628211ull;
+        printf("%s hash %016llx (first %g)\n", k ? "down" : "mid", (unsigned long long)hash, *(float *)out);
+    }
+    free(out);
     if (good > 2)
         printf("moe_mm mid_type=%u down_type=%u T=%u E=%u S=%u iters=%u: mid=%.2f ms down=%.2f ms total=%.2f ms\n",
                mid_type, down_type, T, E, S, iters, mid_ms / iters, down_ms / iters,

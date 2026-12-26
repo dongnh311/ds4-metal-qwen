@@ -201,13 +201,25 @@ int ds4_gpu_tensor_read_after_selected_event(const ds4_gpu_tensor *tensor,
 int ds4_gpu_end_commands(void);
 int ds4_gpu_submit_commands(void);   /* Metal */
 int ds4_gpu_synchronize(void);
-/* How this thread waits for the GPU from here on (Metal): asleep for ms, once,
- * then polling.  A core that only wakes for short steps runs them at a low
- * clock, up to four times slower.  < 0: asleep to the end, the default, and
- * what ms > 0 falls back to where timers come back late (launchd jobs). */
-void ds4_gpu_wait_poll_after(double ms);
+/* How this thread waits for the GPU from here on (Metal): asleep, or, when on,
+ * polling for the last command buffer of a wait.  A core that only wakes for
+ * short steps runs them at a low clock, up to four times slower.  Not a sleep
+ * by timer first: launchd's jobs get their timers 40 ms late. */
+void ds4_gpu_wait_poll(bool on);
 /* Wait for all submitted command buffers but the last. */
 int ds4_gpu_wait_but_last(void);
+/* Commands can be committed before their input is there: a batch begun with
+ * ds4_gpu_gate_begin runs after `after` is written, and what reads `input` in
+ * it not before ds4_gpu_gate_open(). Then what the host wrote there by that
+ * time is what it reads, unless ds4_gpu_gate_passed() says, once the batch is
+ * done, that the GPU gave up waiting. Any other command batch or wait opens the gate too: check
+ * ds4_gpu_gate_closed() before relying on it. One gate at a time. */
+uint32_t ds4_gpu_gate_begin(const ds4_gpu_tensor *after, ds4_gpu_tensor *input);   /* its number, or 0 */
+bool ds4_gpu_gate_closed(uint32_t gate);
+void ds4_gpu_gate_open(void);
+bool ds4_gpu_gate_passed(uint32_t gate);
+/* Wait for everything ahead of a closed gate, or for everything. */
+int ds4_gpu_synchronize_to_gate(void);
 /* DS4_METAL_GPU_STAGE_TIMESTAMPS (Metal): commit the batch in flight without
  * waiting and remember it under a stage tag; the report reads the buffers' GPU
  * start/end once the caller has waited for the token. */
@@ -473,6 +485,8 @@ int ds4_gpu_qwen4_idx_expand_tree_tensor(ds4_gpu_tensor *sel_tokens, ds4_gpu_ten
                                          uint32_t sel_stride);
 /* The DFlash2 drafter's steps (ds4_dflash2.inc); offsets are bytes into its weights w. */
 int ds4_gpu_dflash2_available(void);
+int ds4_gpu_dflash2_head(ds4_gpu_tensor *out, ds4_gpu_tensor *peaks, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w,
+                         uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows);
 int ds4_gpu_dflash2_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w, uint64_t off,
                        uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows, bool i4);
 int ds4_gpu_dflash2_tap(ds4_gpu_tensor *taps, const ds4_gpu_tensor *x, uint32_t slot, uint32_t src_row,

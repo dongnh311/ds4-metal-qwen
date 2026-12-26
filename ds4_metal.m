@@ -1419,37 +1419,25 @@ static void ds4_gpu_invalidate_completion_counters(void) {
     g_dsv4_hc_producer_last_completion = nil;
 }
 
-static _Thread_local double g_wait_poll_ms = -1.0;
+static _Thread_local bool g_wait_poll;
 
-void ds4_gpu_wait_poll_after(double ms) { g_wait_poll_ms = ms; }
+void ds4_gpu_wait_poll(bool on) { g_wait_poll = on; }
 
-static double ds4_gpu_now_ms(void);
-
-/* launchd coalesces the timers of its jobs and of their children: there a sleep
- * of 10 ms ends after 40 to 50, long after the GPU, and no thread or task
- * policy changes it.  So every sleep is timed, and once late ones outnumber the
- * punctual by three the process sleeps by timer no more: false. */
-static bool ds4_gpu_wait_sleep(double ms) {
-    enum { LATE_MS = 8, GIVE_UP = 3 };
-    static _Atomic int late;
-    static double stretch = -1.0;   /* a test's launchd */
-    if (stretch < 0.0) { const char *env = getenv("DS4_METAL_TEST_TIMER_STRETCH_MS"); stretch = env ? atof(env) : 0.0; }
-    const int before = atomic_load(&late);
-    if (before >= GIVE_UP) return false;
-    const double t0 = ds4_gpu_now_ms();
-    usleep((useconds_t)((ms + stretch) * 1e3));
-    const double over = ds4_gpu_now_ms() - t0 - ms;
-    if (over > LATE_MS) {
-        if (atomic_fetch_add(&late, 1) + 1 == GIVE_UP)
-            fprintf(stderr, "ds4: timers come back %.0f ms late here (a launchd job?): waiting for the GPU's signal instead\n", over);
-    } else if (before > 0) atomic_fetch_sub(&late, 1);
-    return true;
+/* A thread that polls uses up its share of the CPU, and the system then lets
+ * Metal's threads take its core whenever they have something to do: for a
+ * tenth of a millisecond after every commit and every end of a command buffer,
+ * just when the GPU waits for the next commands.  Not at this class. */
+static void ds4_gpu_raise_polling_thread(void) {
+    static __thread bool raised;
+    if (raised) return;
+    raised = true;
+    if (qos_class_self() != QOS_CLASS_USER_INTERACTIVE) (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 
-static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *label) {
-    if (g_wait_poll_ms >= 0.0 && cb.status < MTLCommandBufferStatusCompleted &&
-        (g_wait_poll_ms == 0.0 || ds4_gpu_wait_sleep(g_wait_poll_ms))) {
-        g_wait_poll_ms = 0.0;
+/* more: the wait goes on with another one after it */
+static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *label, bool more) {
+    if (g_wait_poll && !more && cb.status < MTLCommandBufferStatusCompleted) {
+        ds4_gpu_raise_polling_thread();
         while (cb.status < MTLCommandBufferStatusCompleted)
             for (int i = 0; i < 32; i++) __asm__ volatile("isb");
     }
@@ -1826,13 +1814,29 @@ static void ds4_gpu_idle_end_group(void) {
     g_gpu_idle_busy = 0.0;
 }
 
-static int ds4_gpu_wait_pending_command_buffers(const char *label) {
+enum { GATE_LINES = 2048, GATE_LINE_WORDS = 32, GATE_RING = 4 };
+static id<MTLBuffer> g_gate_region, g_gate_status;
+static uint32_t g_gate_seq;
+static bool g_gate_closed;
+
+void ds4_gpu_gate_open(void) {
+    if (!g_gate_closed) return;
+    g_gate_closed = false;
+    uint32_t *line = (uint32_t *)g_gate_region.contents + (size_t)(g_gate_seq % GATE_RING) * GATE_LINES * GATE_LINE_WORDS;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* the input before the word */
+    for (uint32_t i = 0; i < GATE_LINES; i++) __atomic_store_n(line + i * GATE_LINE_WORDS, g_gate_seq, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+/* more: the caller waits for another one afterwards */
+static int ds4_gpu_wait_pending_before(const char *label, bool more) {
     int ok = 1;
+    ds4_gpu_gate_open();
     if (g_gpu_idle_prof < 0) g_gpu_idle_prof = getenv("DS4_METAL_GPU_IDLE") != NULL;
     id<MTLCommandBuffer> gate_cb = nil;
     uint32_t gate_ring = 0;
     for (id<MTLCommandBuffer> pending in g_pending_cbs) {
-        if (!ds4_gpu_wait_command_buffer(pending, label)) ok = 0;
+        if (!ds4_gpu_wait_command_buffer(pending, label, more || pending != g_pending_cbs.lastObject)) ok = 0;
         if (g_gpu_idle_prof) ds4_gpu_idle_note_cb(pending);
         if (gate_cb) {
             /* pending opens with the gate's first poll */
@@ -1857,6 +1861,10 @@ static int ds4_gpu_wait_pending_command_buffers(const char *label) {
     return ok;
 }
 
+static int ds4_gpu_wait_pending_command_buffers(const char *label) {
+    return ds4_gpu_wait_pending_before(label, false);
+}
+
 static double g_batch_cb_created_ms;
 static double ds4_gpu_now_ms(void);
 static void ds4_gpu_queue_keepalive_start(void);
@@ -1871,8 +1879,8 @@ static int ds4_gpu_finish_command_buffer(id<MTLCommandBuffer> cb, int owned, con
     const double h_commit = g_gpu_idle_prof > 0 ? ds4_gpu_host_seconds() : 0.0;
     const BOOL had_pending = g_gpu_idle_prof > 0 ? [g_pending_cbs count] != 0 : NO;
     [cb commit];
-    int ok = ds4_gpu_wait_pending_command_buffers(label);
-    if (!ds4_gpu_wait_command_buffer(cb, label)) {
+    int ok = ds4_gpu_wait_pending_before(label, true);
+    if (!ds4_gpu_wait_command_buffer(cb, label, false)) {
         ok = 0;
         ds4_gpu_invalidate_zero_prefix_prefill_block_maps();
     }
@@ -9595,7 +9603,7 @@ int ds4_gpu_test_mxfp4_down_half_lut(uint16_t *legacy_bits,
              threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
         [enc endEncoding];
         [cb commit];
-        if (!ds4_gpu_wait_command_buffer(cb, "MXFP4 half-LUT raw-bit test")) {
+        if (!ds4_gpu_wait_command_buffer(cb, "MXFP4 half-LUT raw-bit test", false)) {
             return 0;
         }
         memcpy(legacy_bits, [legacy contents], bytes);
@@ -9903,6 +9911,7 @@ int ds4_gpu_pack_slot_rows_f32_tensor(
 
 int ds4_gpu_begin_commands(void) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
+    ds4_gpu_gate_open();
     /* A failed concurrent FFN must never affect the next command batch. */
     ds4_gpu_parallel_ffn_reset_state(YES);
     if (g_batch_cb) return 0;
@@ -12146,10 +12155,60 @@ int ds4_gpu_wait_committed_commands(void) {
 
 int ds4_gpu_wait_but_last(void) {
     int ok = 1;
+    ds4_gpu_gate_open();
     while (g_pending_cbs.count > 1u) {
-        if (!ds4_gpu_wait_command_buffer(g_pending_cbs[0], "command batch")) ok = 0;
+        if (!ds4_gpu_wait_command_buffer(g_pending_cbs[0], "command batch", g_pending_cbs.count > 2u)) ok = 0;
         [g_pending_cbs removeObjectAtIndex:0];
     }
+    return ok;
+}
+
+uint32_t ds4_gpu_gate_begin(const ds4_gpu_tensor *after, ds4_gpu_tensor *input) {
+    if (g_batch_cb || g_gate_closed || !after || !input || !ds4_gpu_begin_commands()) return 0;
+    @autoreleasepool {
+        id<MTLComputePipelineState> pipeline = ds4_gpu_get_pipeline("kernel_ds4_gate");
+        if (!g_gate_region) {
+            g_gate_region = [g_device newBufferWithLength:(NSUInteger)GATE_RING * GATE_LINES * GATE_LINE_WORDS * sizeof(uint32_t)
+                                                  options:MTLResourceStorageModeShared];
+            g_gate_status = [g_device newBufferWithLength:GATE_RING * 32u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            if (g_gate_region) memset(g_gate_region.contents, 0, g_gate_region.length);
+        }
+        if (!pipeline || !g_gate_region || !g_gate_status) {
+            (void)ds4_gpu_submit_commands();
+            return 0;
+        }
+        if (++g_gate_seq == 0) g_gate_seq = 1;
+        const uint32_t ring = g_gate_seq % GATE_RING, args[2] = { g_gate_seq, GATE_LINES };
+        id<MTLComputeCommandEncoder> enc = ds4_gpu_compute_encoder(g_batch_cb);
+        [enc setComputePipelineState:pipeline];
+        [enc setBuffer:g_gate_region offset:(NSUInteger)ring * GATE_LINES * GATE_LINE_WORDS * sizeof(uint32_t) atIndex:0];
+        [enc setBytes:args length:sizeof(args) atIndex:1];
+        [enc setBuffer:g_gate_status offset:(NSUInteger)ring * 32u * sizeof(uint32_t) atIndex:2];
+        [enc setBuffer:ds4_gpu_tensor_buffer(after) offset:ds4_gpu_tensor_offset(after) atIndex:3];
+        [enc setBuffer:ds4_gpu_tensor_buffer(input) offset:ds4_gpu_tensor_offset(input) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        ds4_gpu_end_compute_encoder(g_batch_cb, enc);
+    }
+    g_gate_closed = true;
+    return g_gate_seq;
+}
+
+bool ds4_gpu_gate_closed(uint32_t gate) {
+    return gate != 0 && g_gate_closed && gate == g_gate_seq;
+}
+
+bool ds4_gpu_gate_passed(uint32_t gate) {
+    return gate != 0 && g_gate_status && ((const uint32_t *)g_gate_status.contents)[gate % GATE_RING * 32u] == gate;
+}
+
+int ds4_gpu_synchronize_to_gate(void) {
+    if (!g_gate_closed || g_batch_cb) return ds4_gpu_synchronize();
+    int ok = 1;
+    while (g_pending_cbs.count > 1u) {   /* the gate's batch is the last */
+        if (!ds4_gpu_wait_command_buffer(g_pending_cbs[0], "command batch", g_pending_cbs.count > 2u)) ok = 0;
+        [g_pending_cbs removeObjectAtIndex:0];
+    }
+    [g_transient_buffers removeAllObjects];
     return ok;
 }
 
@@ -42139,7 +42198,7 @@ int ds4_gpu_glm_routed_moe_one_tensor(
                 if (resident_owned) {
                     ok = ds4_gpu_wait_command_buffer(
                             resident_cb,
-                            "GLM streaming split resident pair");
+                            "GLM streaming split resident pair", false);
                     ds4_gpu_stream_expert_cache_note_owned_completed();
                 } else {
                     ok = ds4_gpu_wait_pending_command_buffers(
@@ -52162,6 +52221,7 @@ enum {
     QWEN4_K_MOE_DOWN_MXFP4_GROUPED,
     QWEN4_K_MOE_MID_GRP_Q4K,
     QWEN4_K_MOE_MID_GRP_Q5K,
+    QWEN4_K_MOE_MID_GRP_Q6K,
     QWEN4_K_MOE_MID_GRP_IQ4XS,
     QWEN4_K_MOE_DOWN_GRP_Q5K,
     QWEN4_K_MOE_DOWN_GRP_Q6K,
@@ -52169,6 +52229,7 @@ enum {
     QWEN4_K_MOE_TILES_BUILD,
     QWEN4_K_MOE_MID_TILES_Q4K,
     QWEN4_K_MOE_MID_TILES_Q5K,
+    QWEN4_K_MOE_MID_TILES_Q6K,
     QWEN4_K_MOE_MID_TILES_IQ4XS,
     QWEN4_K_MOE_DOWN_TILES_Q5K,
     QWEN4_K_MOE_DOWN_TILES_Q6K,
@@ -52387,6 +52448,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_down_mxfp4_grouped",
     "kernel_qwen4_moe_mid_grp_q4k",
     "kernel_qwen4_moe_mid_grp_q5k",
+    "kernel_qwen4_moe_mid_grp_q6k",
     "kernel_qwen4_moe_mid_grp_iq4xs",
     "kernel_qwen4_moe_down_grp_q5k",
     "kernel_qwen4_moe_down_grp_q6k",
@@ -52394,6 +52456,7 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_moe_tiles_build",
     "kernel_qwen4_moe_mid_tiles_q4k",
     "kernel_qwen4_moe_mid_tiles_q5k",
+    "kernel_qwen4_moe_mid_tiles_q6k",
     "kernel_qwen4_moe_mid_tiles_iq4xs",
     "kernel_qwen4_moe_down_tiles_q5k",
     "kernel_qwen4_moe_down_tiles_q6k",
@@ -57204,7 +57267,7 @@ int ds4_gpu_qwen4_moe_mid_grouped_tensor(
         uint32_t weight_type, uint32_t n_total_expert, uint32_t n_tokens, uint32_t n_slots,
         uint32_t in_dim, uint32_t ff_dim) {
     /* the group-per-lane kernels need whole 1024-column strides; other Q4_K widths keep the block kernel */
-    const bool wide = (in_dim % 1024u) == 0 && (weight_type == 12u || weight_type == 13u || weight_type == 23u);
+    const bool wide = (in_dim % 1024u) == 0 && (weight_type == 12u || weight_type == 13u || weight_type == 14u || weight_type == 23u);
     if (!wide && (weight_type != 12u || (in_dim % 256u) != 0)) return 0;
     const uint32_t row_bytes = qwen4_expert_row_bytes(weight_type, in_dim);
     const uint64_t expert_bytes = (uint64_t)row_bytes * ff_dim;
@@ -57228,8 +57291,8 @@ int ds4_gpu_qwen4_moe_mid_grouped_tensor(
                               MTLSizeMake(32u * nsg, 1, 1), 0);
     }
     const uint32_t nsg = 4u, rows_per_tg = nsg;
-    const int kernel = weight_type == 12u ? QWEN4_K_MOE_MID_GRP_Q4K : weight_type == 13u ? QWEN4_K_MOE_MID_GRP_Q5K
-                                                                                         : QWEN4_K_MOE_MID_GRP_IQ4XS;
+    const int kernel = weight_type == 12u ? QWEN4_K_MOE_MID_GRP_Q4K : weight_type == 13u ? QWEN4_K_MOE_MID_GRP_Q5K :
+                       weight_type == 14u ? QWEN4_K_MOE_MID_GRP_Q6K : QWEN4_K_MOE_MID_GRP_IQ4XS;
     return qwen4_dispatch(kernel, &args, sizeof(args), b, 7,
                           MTLSizeMake((ff_dim + rows_per_tg - 1) / rows_per_tg, n_slots, n_tokens),
                           MTLSizeMake(32u * nsg, 1, 1), 0);
@@ -58321,7 +58384,7 @@ int ds4_gpu_qwen4_few_mm_multi_tensor(
         if (rows == 0 ||
             !qwen4_bind_tensor(&b[1 + P + i], part[i].out, (uint64_t)n_tokens * rows * sizeof(float), "few mm output")) return 0;
     }
-    uint32_t nsg = 8u;
+    uint32_t nsg = tiles < 96u ? 4u : 8u;   /* few tiles spread better over the cores when smaller */
     while (nsg > 1u && in_dim / 32u < 4u * nsg) nsg /= 2u;
     return qwen4_dispatch(QWEN4_K_FEW_MM_MULTI, &args, sizeof(args), b, 1 + 2 * P, MTLSizeMake(tiles, 1, 1),
                           MTLSizeMake(32u * nsg, 1, 1), (NSUInteger)nsg * 8u * 32u * sizeof(float));
@@ -58348,7 +58411,7 @@ int ds4_gpu_qwen4_few_hc_tensor(
         !qwen4_bind_tensor(&bm, mixed, T * n_embd * sizeof(float), "hc mixed") ||
         !qwen4_bind_tensor(&bi, n_inject ? inj : lo, n_inject ? T * n_hc * DS4_QWEN4_HC_CHUNKS * n_inject * sizeof(float) : 0, "hc inject partials")) return 0;
     const qwen4_bind down[4] = { w[0], x, bl, bi }, act[2] = { bl, ba }, up[4] = { w[1], ba, x, bm };
-    const uint32_t nsg = 8u, up_nsg = n_rank >= 256u ? 2u : 1u;
+    const uint32_t nsg = 8u, up_nsg = n_rank >= 256u ? 4u : 1u;
     return qwen4_dispatch(QWEN4_K_FEW_HC_DOWN, &args, sizeof(args), down, 4,
                           MTLSizeMake((n_rank + n_inject + 31u) / 32u * P, 1, 1), MTLSizeMake(32u * nsg, 1, 1), (NSUInteger)nsg * 256u * sizeof(float)) &&
            qwen4_dispatch(QWEN4_K_FEW_HC_ACT, &args, sizeof(args), act, 2,
@@ -58379,7 +58442,7 @@ uint64_t ds4_gpu_qwen4_moe_tiles_scratch_bytes(const ds4_gpu_qwen4_moe_tiles *d)
 bool ds4_gpu_qwen4_moe_tiles_supported(const ds4_gpu_qwen4_moe_tiles *d) {
     return d->n_tokens > 0 && d->n_tokens <= 8u && d->n_slots > 0 && d->n_slots <= 16u && d->n_expert > 0 &&
            d->in_dim > 0 && (d->in_dim % 2048u) == 0 && d->ff_dim > 0 && (d->ff_dim % 512u) == 0 &&
-           (d->gate_up_type == 12u || d->gate_up_type == 13u || d->gate_up_type == 23u) &&
+           (d->gate_up_type == 12u || d->gate_up_type == 13u || d->gate_up_type == 14u || d->gate_up_type == 23u) &&
            (d->down_type == 13u || d->down_type == 14u) && ds4_gpu_mpp_available() &&
            ds4_gpu_env_bool("DS4_QWEN4_MOE_TILES") != 0;
 }
@@ -58416,9 +58479,10 @@ int ds4_gpu_qwen4_moe_tiles_build(const ds4_gpu_qwen4_moe_tiles *d, ds4_gpu_tens
 
 /* The most threadgroups a dispatch can need: one expert per pair, each on the
  * row kernel (rows_per_group matrix rows a threadgroup, QWEN4_TILE_CHUNKS
- * times a simdgroup's), and the shared expert. */
+ * times a simdgroup's, but the last QWEN4_TILE_SINGLES threadgroups take a
+ * quarter of that), and the shared expert. */
 static MTLSize qwen4_moe_tiles_grid(const qwen4_moe_tiles_args *a, uint32_t rows_per_group, uint32_t rows_per_tile) {
-    return MTLSizeMake((NSUInteger)a->n_tokens * a->n_slots * (a->out_rows / rows_per_group) +
+    return MTLSizeMake((NSUInteger)a->n_tokens * a->n_slots * (a->out_rows / rows_per_group) + 64u +
                        a->has_shared * (a->out_rows / rows_per_tile), 1, 1);
 }
 
@@ -58438,7 +58502,8 @@ int ds4_gpu_qwen4_moe_tiles_mid(const ds4_gpu_qwen4_moe_tiles *d, ds4_gpu_tensor
          !qwen4_bind_weight(&b[8], d->map, d->map_size, d->shared_up_offset, shared, "shared up") ||
          !qwen4_bind_tensor(&b[9], shared_mid, (uint64_t)d->n_tokens * d->ff_dim * sizeof(float), "shared mid"))) return 0;
     const int kernel = d->gate_up_type == 12u ? QWEN4_K_MOE_MID_TILES_Q4K :
-                       d->gate_up_type == 13u ? QWEN4_K_MOE_MID_TILES_Q5K : QWEN4_K_MOE_MID_TILES_IQ4XS;
+                       d->gate_up_type == 13u ? QWEN4_K_MOE_MID_TILES_Q5K :
+                       d->gate_up_type == 14u ? QWEN4_K_MOE_MID_TILES_Q6K : QWEN4_K_MOE_MID_TILES_IQ4XS;
     return qwen4_dispatch(kernel, &args, sizeof(args), b, 10, qwen4_moe_tiles_grid(&args, 32, 32), MTLSizeMake(256, 1, 1), 0);
 }
 
@@ -58545,6 +58610,12 @@ int ds4_gpu_dflash2_mm(ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const ds4_g
         if (!ok) return 0;
     }
     return 1;
+}
+
+/* The drafter's output in 4 bits; peaks[t][tile] is the highest of 32 values. */
+int ds4_gpu_dflash2_head(ds4_gpu_tensor *out, ds4_gpu_tensor *peaks, const ds4_gpu_tensor *x, const ds4_gpu_tensor *w,
+                         uint32_t n_tokens, uint32_t in_dim, uint32_t out_rows) {
+    return qwen4_few_mm_i4(out, peaks, x, w, 0, n_tokens, in_dim, out_rows);
 }
 
 int ds4_gpu_dflash2_tap(ds4_gpu_tensor *taps, const ds4_gpu_tensor *x, uint32_t slot, uint32_t src_row,
