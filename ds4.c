@@ -80007,6 +80007,7 @@ static int qwen4_span_verify(ds4_session *s, int first_token, const int *span, i
     return k + 1;
 }
 
+#ifdef DS4_HAS_QWEN4_METAL
 /* Test hook: the drafter taps of the last forward's rows, [T][5][E]. */
 int ds4_test_qwen4_dflash_taps(ds4_session *s, uint32_t T, float *out) {
     ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
@@ -80053,6 +80054,7 @@ int ds4_test_dflash2_run(ds4_engine *e, const float *taps, const int *tok, uint3
     dfl_state_free(s);
     return ok ? 0 : 1;
 }
+#endif
 
 /* Bench/test hook: one all-rows forward of toks[0..T) from the current state,
  * which is restored afterwards.  rows (T x vocab) may be NULL.  Returns the

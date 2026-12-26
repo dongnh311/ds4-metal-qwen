@@ -434,7 +434,7 @@ static bool dfl_encode_block(const ds4_dflash2 *d, ds4_dflash2_state *s, int anc
 /* The indices of the 16 largest of x[0..n), in no order.  peak: the largest of
  * every 32 values, or NULL. */
 static void dfl_top(const float *x, const float *peak, uint32_t n, uint32_t *id) {
-    float v[DFL_TOPK], low = -INFINITY;
+    float v[DFL_TOPK], low = DS4_NEG_INF;
     uint32_t have = 0, at = 0;
     for (uint32_t i = 0; i < n; ) {
         /* skip blocks that hold nothing above the 16th */
@@ -663,10 +663,12 @@ static bool qwen4_graph_spec_end(ds4_qwen4_gpu_graph *g, uint32_t T) {
 /* Commit the start of the next verify behind a gate while the GPU drafts, so
  * that it need not wait for the host to encode and launch it once the tree is
  * known.  The first layer's mixer and projections take the rows' embeddings
- * and nothing else of the tree, and cost the same for any number of rows. */
+ * and nothing else of the tree, and cost the same for any number of rows.
+ * Opt-in (DS4_QWEN4_SPEC_GATE=1): kernel_ds4_gate relies on post-commit CPU->GPU
+ * shared-buffer visibility outside the Metal specification. */
 static void qwen4_graph_spec_ahead(ds4_qwen4_gpu_graph *g, const ds4_model *m, const ds4_weights *w) {
     static int on = -1;
-    if (on < 0) { const char *env = getenv("DS4_QWEN4_SPEC_GATE"), *few = getenv("DS4_QWEN4_FEW_ROWS"); on = !(env && env[0] == '0') && !(few && few[0] == '0'); }
+    if (on < 0) { const char *env = getenv("DS4_QWEN4_SPEC_GATE"), *few = getenv("DS4_QWEN4_FEW_ROWS"); on = (env && env[0] == '1') && !(few && few[0] == '0'); }
     const ds4_layer_weights *l = &w->layer[0];
     if (!on || ds4_gpu_ssd_streaming_enabled() || !ds4_qwen4_layer_is_linear(0) || ds4_qwen4_layer_is_ple(0) ||
         g->cap_tokens < DFL_ROWS || ds4_gpu_commands_active()) return;

@@ -15242,6 +15242,15 @@ static int logits_argmax_ignoring_stops(ds4_engine *e, const float *logits, int 
     return best;
 }
 
+/* Pure-ban logit_bias (no soft boosts/penalties) can draw directly from the
+ * session first and fall back to full masked sampling only when the draw hits
+ * a ban — matching logit_bias_block_reject's rejection-sampling contract while
+ * preserving ahead-drawn tokens, ahead-drafted DFlash2 blocks and 4-bit logit
+ * screening on the common unbanned path. */
+static bool logit_bias_can_reject_sample(const request *r) {
+    return r && r->logit_bias_n > 0 && !r->logit_bias_has_soft && !r->ignore_eos;
+}
+
 /* Token selection for one decode step. Without logit_bias this is exactly the
  * old call. With it, the session logits are copied, biased and sampled from the
  * copy, so the session (and any checkpoint taken from it) keeps raw logits. */
@@ -15252,6 +15261,12 @@ static int server_select_token(server *s, server_slot *slot, request *r,
         return r->ignore_eos ?
             ds4_session_argmax_ignoring_eos(slot->session, r->think_mode) :
             ds4_session_sample(slot->session, temperature, top_k, top_p, min_p, rng);
+    }
+    if (logit_bias_can_reject_sample(r)) {
+        const uint64_t saved_rng = rng ? *rng : 0;
+        const int cand = ds4_session_sample(slot->session, temperature, top_k, top_p, min_p, rng);
+        if (cand >= 0 && !logit_bias_bans(r, cand)) return cand;
+        if (rng) *rng = saved_rng;
     }
     const int n_vocab = ds4_engine_vocab_size(s->engine);
     if (n_vocab <= 0) return -1;
@@ -20549,6 +20564,10 @@ static void test_logit_bias_biased_sampling_never_picks_a_ban(void) {
     const char *p = "{\"2\":-100}";
     TEST_ASSERT(parse_logit_bias_value(&p, &r));
     TEST_ASSERT(request_validate_logit_bias(&r, 6, err, sizeof(err)));
+    TEST_ASSERT(logit_bias_can_reject_sample(&r));
+    r.ignore_eos = true;
+    TEST_ASSERT(!logit_bias_can_reject_sample(&r));
+    r.ignore_eos = false;
     const float raw[6] = {1.0f, 2.0f, 30.0f, 3.0f, 0.5f, 0.0f};
     float lg[6];
     memcpy(lg, raw, sizeof(lg));
@@ -20558,6 +20577,13 @@ static void test_logit_bias_biased_sampling_never_picks_a_ban(void) {
     uint64_t rng = 12345;
     for (int i = 0; i < 2000; i++)
         TEST_ASSERT(ds4_sample_logits(lg, 6, 1.0f, 0, 1.0f, 0.0f, &rng) != 2);
+    request_free(&r);
+    /* Soft bias disables rejection sampling so full masked logits are used. */
+    request_init(&r, REQ_CHAT, 128);
+    p = "{\"2\":-100,\"3\":1.5}";
+    TEST_ASSERT(parse_logit_bias_value(&p, &r));
+    TEST_ASSERT(request_validate_logit_bias(&r, 6, err, sizeof(err)));
+    TEST_ASSERT(!logit_bias_can_reject_sample(&r));
     request_free(&r);
 }
 

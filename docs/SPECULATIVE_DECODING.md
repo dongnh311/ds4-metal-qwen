@@ -121,11 +121,12 @@ it sleep until the GPU signals. No timer is involved: macOS batches those of a
 server that launchd or one of its jobs started, and a sleep of 10 ms takes 40
 to 50 there.
 
-The first layer's start of the next verify is committed while the drafter
-still runs, behind a kernel that holds the GPU until the host has written the
-tree's rows (`kernel_ds4_gate`). When the host is late by more than some
-milliseconds, the GPU goes on without them and the verify is run again.
-`DS4_QWEN4_SPEC_GATE=0` turns this off.
+With `DS4_QWEN4_SPEC_GATE=1`, the first layer's start of the next verify is
+committed while the drafter still runs, behind a kernel that holds the GPU
+until the host has written the tree's rows (`kernel_ds4_gate`). When the host
+is late by more than some milliseconds, the GPU goes on without them and the
+verify is run again. It defaults to off because it relies on post-commit
+CPU-to-GPU shared-buffer visibility outside the Metal specification.
 
 With the drafter, every verified row is sampled with the request's settings,
 with or without `--mtp-exact-sampling`: a seeded request follows the same

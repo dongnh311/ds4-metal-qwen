@@ -1434,12 +1434,17 @@ static void ds4_gpu_raise_polling_thread(void) {
     if (qos_class_self() != QOS_CLASS_USER_INTERACTIVE) (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 
+static double ds4_gpu_now_ms(void);
+
 /* more: the wait goes on with another one after it */
 static int ds4_gpu_wait_command_buffer(id<MTLCommandBuffer> cb, const char *label, bool more) {
     if (g_wait_poll && !more && cb.status < MTLCommandBufferStatusCompleted) {
         ds4_gpu_raise_polling_thread();
-        while (cb.status < MTLCommandBufferStatusCompleted)
+        const double deadline = ds4_gpu_now_ms() + 100.0;
+        for (uint32_t spins = 0; cb.status < MTLCommandBufferStatusCompleted; spins++) {
             for (int i = 0; i < 32; i++) __asm__ volatile("isb");
+            if ((spins & 255u) == 255u && ds4_gpu_now_ms() >= deadline) break;
+        }
     }
     [cb waitUntilCompleted];
     if (getenv("DS4_METAL_CB_TIMES")) {
@@ -9911,7 +9916,12 @@ int ds4_gpu_pack_slot_rows_f32_tensor(
 
 int ds4_gpu_begin_commands(void) {
     if (!g_initialized && !ds4_gpu_init()) return 0;
-    ds4_gpu_gate_open();
+    if (g_gate_closed) {
+        /* Another batch interrupted an unopened gate: open it and drain its
+         * pending command buffer before anything overwrites shared scratch. */
+        (void)ds4_gpu_wait_pending_command_buffers("abandoned gate");
+        [g_transient_buffers removeAllObjects];
+    }
     /* A failed concurrent FFN must never affect the next command batch. */
     ds4_gpu_parallel_ffn_reset_state(YES);
     if (g_batch_cb) return 0;
@@ -12208,7 +12218,7 @@ int ds4_gpu_synchronize_to_gate(void) {
         if (!ds4_gpu_wait_command_buffer(g_pending_cbs[0], "command batch", g_pending_cbs.count > 2u)) ok = 0;
         [g_pending_cbs removeObjectAtIndex:0];
     }
-    [g_transient_buffers removeAllObjects];
+    if (g_pending_cbs.count == 0) [g_transient_buffers removeAllObjects];
     return ok;
 }
 
@@ -12580,6 +12590,10 @@ void ds4_gpu_cleanup(void) {
         g_model_buffer_cache = nil;
         g_transient_buffers = nil;
         g_pending_cbs = nil;
+        g_gate_region = nil;
+        g_gate_status = nil;
+        g_gate_closed = false;
+        g_gate_seq = 0;
         g_library = nil;
         g_queue = nil;
         g_device = nil;

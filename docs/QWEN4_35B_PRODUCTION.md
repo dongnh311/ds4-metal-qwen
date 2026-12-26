@@ -105,8 +105,9 @@ Each of these set to 0 removes one part, to find which one a fault comes from:
 screening of the output matrix), `DS4_QWEN4_DFLASH_I4` (4-bit drafter, and the
 screen with it), `DS4_QWEN4_SPEC_TILES` and `DS4_QWEN4_MOE_TILES` (tensor-op
 layouts), `DS4_QWEN4_FEW_ROWS` (kernels for a few rows), `DS4_QWEN4_SPEC_POLL`
-(polling for the GPU), `DS4_QWEN4_SPEC_GATE` (the next verify's start committed
-ahead). [SPECULATIVE_DECODING.md](SPECULATIVE_DECODING.md)
+(polling for the GPU). `DS4_QWEN4_SPEC_GATE=1` opts into committing the next
+verify's start ahead behind `kernel_ds4_gate` (off by default).
+[SPECULATIVE_DECODING.md](SPECULATIVE_DECODING.md)
 explains them. Greedy text may part from the reference where two tokens are
 nearly tied; that is rounding, not a fault.
 
