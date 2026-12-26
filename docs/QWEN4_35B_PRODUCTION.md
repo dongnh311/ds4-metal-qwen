@@ -54,8 +54,7 @@ Both are in the public Hugging Face repository
 Settings that look removable and are not:
 
 - `DS4_QWEN4_PLD=1` drafts from the text itself: file edits gain about half,
-  prose loses 1.5%. Do not copy it to rows that receive `logit_bias` bans
-  without measuring.
+  prose loses 1.5%.
 - `DS4_QWEN4_KV_Q4=0` keeps the KV cache at F16.
 - `--kv-disk-dir`: one per quantization. A checkpoint names only the
   architecture, so one of Q4_K_M would load into Q5_K_XL without a word.
@@ -144,6 +143,10 @@ nearly tied; that is rounding, not a fault.
 - **Greedy tests miss the tool-call path.** The server goes back to a block's
   start where the sampling changes, only at a temperature above zero. Test with
   agent turns, 12K tokens of context or more, at the live temperatures.
+- **Test with the gateway's ban list.** It sends a `logit_bias` with 55,571 bans
+  in every request; the evaluations and smokes sent none, and so missed a fault
+  that every live turn had (see "The redraw fault"). Take the list from
+  `~/.local/mlx-server/lang-bias/`, or run `tests/test_qwen4_bias_spec.py`.
 - **`ds4-eval` never loads a drafter.** Evaluate it through the server.
 - **Two test servers must not share a `--kv-disk-dir`.**
 - `kill -0` succeeds on a gateway child that has exited; read `ps -o stat=` and
@@ -151,11 +154,22 @@ nearly tied; that is rounding, not a fault.
 
 ## Open
 
-0. **The model can loop in its thinking at long context.** On 2026-12-26 eight
-   turns of one agent conversation (37K to 141K tokens) did, with Q4_K_M while
-   the gateway's temperature was 0.6 and with Q5_K_XL when it was 1.0. The gateway notices and asks again, twice; three of
-   the eight were cut all the same. Its retry climbs to temperature 1.3 since
-   that day, which is not shown to help. ds4 has no repetition penalty.
+0. **The redraw fault**, in every build with the drafter up to
+   `prod/qwen4-q5-20261226`. A sampled block ends at the token its verify drew
+   outside the draft, and that token has to be the next one. For a request with
+   a `logit_bias` the server drew the position again, which gives every drafted
+   token a second chance: p(x) (2 - P(draft)), and p(x) (1 - P(draft)) for all
+   others. The gateway bans 55,571 CJK tokens in every request, so every live
+   turn had it, and no evaluation did. On that build, 400 seeds, one four-word
+   opening came up in 77.5% of the texts with the bans and in 53.5% without; with
+   the fix in 53.5% both ways, seed by seed the same.
+   It fits the loops of 2026-12-26 (eight thinking turns of one conversation at
+   37K to 141K tokens, the first 100 minutes after the drafter went on, at
+   temperature 0.6 with Q4_K_M and at 1.0 with Q5_K_XL): repeated text is drafted
+   almost surely, which makes the way out of it that much less likely. Before
+   that day only three live turns had thought for 1000 tokens above 30K of
+   context, so their being clean says little. Watch for `loop-` lines in the
+   gateway's log after the fix is installed.
 1. Smoke Qwen3.8 on the installed build. Every ds4 row shares the binary, and
    this deploy went out without it for want of memory; the owner agreed. With
    that row's settings the change only allocates one more row of logits.
@@ -166,10 +180,9 @@ nearly tied; that is rounding, not a fault.
    stored one is stale.
 3. A Q6 build of the model was to wait until 200 t/s is reached; code is there,
    Vietnamese (about 120) is not. Q5_K_XL gained nothing, so expect little of it.
-4. `b23bff9f` on develop is not installed: it turns the gate off by default and
-   draws under a pure ban list without copying the logits. After a banned draw it
-   puts the random state back and draws again with the same number, which skews
-   that second draw; fix it, then measure, before a deploy.
+4. Not installed: `b23bff9f` draws from the session first under a pure ban list
+   and so avoids the redraw fault; the commit after it no longer puts the random
+   state back after a banned draw. It also turns the gate off by default.
 
 ## Rollback
 

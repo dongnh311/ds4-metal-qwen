@@ -15242,11 +15242,14 @@ static int logits_argmax_ignoring_stops(ds4_engine *e, const float *logits, int 
     return best;
 }
 
-/* Pure-ban logit_bias (no soft boosts/penalties) can draw directly from the
- * session first and fall back to full masked sampling only when the draw hits
- * a ban — matching logit_bias_block_reject's rejection-sampling contract while
- * preserving ahead-drawn tokens, ahead-drafted DFlash2 blocks and 4-bit logit
- * screening on the common unbanned path. */
+/* With bans only (no soft bias, not ignore_eos) the token is drawn from the
+ * session, and from the masked logits only if that hits a ban.  This is needed
+ * for the right distribution, not just for speed: a sampled DFlash2 block ends
+ * at the token its verify drew outside the draft, and drawing that position
+ * anew gives every drafted token a second chance, p(x) * (2 - P(draft)), and
+ * leaves the others p(x) * (1 - P(draft)).  Text that repeats itself is
+ * drafted almost surely, so it then hardly gets out of the repetition.
+ * tests/test_qwen4_bias_spec.py checks it. */
 static bool logit_bias_can_reject_sample(const request *r) {
     return r && r->logit_bias_n > 0 && !r->logit_bias_has_soft && !r->ignore_eos;
 }
@@ -15263,10 +15266,10 @@ static int server_select_token(server *s, server_slot *slot, request *r,
             ds4_session_sample(slot->session, temperature, top_k, top_p, min_p, rng);
     }
     if (logit_bias_can_reject_sample(r)) {
-        const uint64_t saved_rng = rng ? *rng : 0;
         const int cand = ds4_session_sample(slot->session, temperature, top_k, top_p, min_p, rng);
         if (cand >= 0 && !logit_bias_bans(r, cand)) return cand;
-        if (rng) *rng = saved_rng;
+        /* The generator stays advanced: the number that led to a ban says where
+         * in the distribution it fell, so the second draw needs a new one. */
     }
     const int n_vocab = ds4_engine_vocab_size(s->engine);
     if (n_vocab <= 0) return -1;
