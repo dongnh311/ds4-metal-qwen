@@ -58,6 +58,16 @@ Settings that look removable and are not:
 - `--think-budget 4096` ends greedy thinking that would loop to the context's end.
 - `max_concurrent` is 1 in the registry: a second request gets a 429.
 
+Temperature, since 2026-12-26 and by the owner's decision: **1.0 with thinking
+on, 0.7 with thinking off**, the same for Qwen3.8 (top_p 0.95, top_k 20). It is
+the gateway's, not the server's: `temperature` and `temperature_think_off` in
+the model's profile (`config/model-profiles/` in AI-Gateway-MLX, staged by
+`scripts/restage.sh`). A temperature a client sends wins, and one in the
+registry row's `options` holds for both modes, so the rows carry none: saving a
+temperature in the Dashboard puts one back. A gateway older than that date
+rejects the whole profile for the unknown key and falls back to its global
+sampling. Until then both modes ran at 0.6, and so did every measurement below.
+
 ## Measured
 
 Full nextgen evaluation (seven suites, no errors), without and with the
@@ -87,7 +97,8 @@ Each of these set to 0 removes one part, to find which one a fault comes from:
 screening of the output matrix), `DS4_QWEN4_DFLASH_I4` (4-bit drafter, and the
 screen with it), `DS4_QWEN4_SPEC_TILES` and `DS4_QWEN4_MOE_TILES` (tensor-op
 layouts), `DS4_QWEN4_FEW_ROWS` (kernels for a few rows), `DS4_QWEN4_SPEC_POLL`
-(polling for the GPU). [SPECULATIVE_DECODING.md](SPECULATIVE_DECODING.md)
+(polling for the GPU), `DS4_QWEN4_SPEC_GATE` (the next verify's start committed
+ahead). [SPECULATIVE_DECODING.md](SPECULATIVE_DECODING.md)
 explains them. Greedy text may part from the reference where two tokens are
 nearly tied; that is rounding, not a fault.
 
@@ -98,7 +109,7 @@ nearly tied; that is rounding, not a fault.
   after a deploy.
 - **Greedy tests miss the tool-call path.** The server goes back to a block's
   start where the sampling changes, only at a temperature above zero. Test with
-  agent turns, 12K tokens of context or more, temperature 0.6.
+  agent turns, 12K tokens of context or more, at the live temperatures.
 - **`ds4-eval` never loads a drafter.** Evaluate it through the server.
 - **Two test servers must not share a `--kv-disk-dir`.**
 - `kill -0` succeeds on a gateway child that has exited; read `ps -o stat=` and
