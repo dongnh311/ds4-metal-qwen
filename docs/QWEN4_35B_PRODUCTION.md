@@ -9,9 +9,10 @@ still open. State of 2026-12-26. Update this file with every change to the row;
 | | |
 | --- | --- |
 | Registry row | `unsloth--Qwen4-35B-A3B-UD-Q4_K_M`, port 18087 (Qwen3.8 is on 18086; the gateway on 8090) |
-| Model | **UD-Q5_K_XL, on trial** since 2026-12-26 at the owner's request; UD-Q4_K_M before. The row keeps its name |
+| Model | **UD-Q4_K_M**. UD-Q5_K_XL was tried and dropped, see below: do not download it again |
 | Installed build | `prod/qwen4-q5-20261226` |
 | DFlash2 drafter | **on** |
+| Metal gate | off, `DS4_QWEN4_SPEC_GATE=0` in the row: the installed build has it on by default, and it relies on memory visibility that the Metal specification does not promise |
 | Qwen3.8 on this build | not run yet, see Open |
 
 **Do not go back to `prod/qwen4-dflash2-20261225` (`fcf31f7d`) with the drafter
@@ -27,12 +28,12 @@ Paths below are relative to `~/.local/share/ai-gateway/ds4-models/`.
 DS4_METAL_DISABLE_QUEUE_KEEPALIVE=1 DS4_QWEN4_PLE_PREFETCH_FULL=0 \
 DS4_QWEN4_MTP_DRAFT_VOCAB=Qwen3.8-Flash-Next-draft-vocab-vi-en-code-64k.txt \
 DS4_QWEN4_KV_GROW=1 DS4_QWEN4_KV_Q4=0 DS4_QWEN4_VISION_REWIND=1 DS4_QWEN4_PLD=1 \
-DS4_QWEN4_DFLASH_VOCAB=qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-draft-vocab.txt \
-ds4-server --metal -m qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf \
+DS4_QWEN4_DFLASH_VOCAB=qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-draft-vocab.txt DS4_QWEN4_SPEC_GATE=0 \
+ds4-server --metal -m qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
   -c 262144 --prefill-chunk 8192 \
   --mtp --mtp-model qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-vi-code-Q8_0.gguf \
   --mtp-timing --think-budget 4096 \
-  --kv-disk-dir ~/.local/share/ai-gateway/ds4-kv-cache-qwen4-35b-q5 --kv-disk-space-mb 32768 \
+  --kv-disk-dir ~/.local/share/ai-gateway/ds4-kv-cache-qwen4-35b --kv-disk-space-mb 32768 \
   --kv-cache-cold-max-tokens 262144 --kv-cache-min-tokens 4096 --rewind-point-min-tokens 512 \
   --vision qwen4-35b-a3b/mmproj-F16.gguf \
   --dir-steering-file adapters/qwen4-35b-refusal-8-31.f32 --dir-steering-ffn 0.7 \
@@ -93,10 +94,34 @@ the MTP layer. (The message of `03bb541b` says 40 and 194: those were divided by
 the client's time, which misses calls that arrive in one piece. Read decode
 speed from the server's log.)
 
-UD-Q5_K_XL on `prod/qwen4-q5-20261226` against Q4_K_M on the build before,
+## UD-Q5_K_XL: tried on 2026-12-26, not worth it
+
+The owner used it for a day and went back to UD-Q4_K_M; the file is deleted. Do
+not download it again for this machine: it answers no better and takes 4 GB
+more. Full nextgen evaluation, greedy, both with the drafter:
+
+| | Q5_K_XL | Q4_K_M |
+| --- | --- | --- |
+| Code / reasoning | 65/67, 41/44 | 64/67, 42/44 |
+| Instruction following / Vietnamese | 165/200, 30/30 | 163/200, 30/30 |
+| Faithfulness / the right tool called | 9/9, 8/8 | 8/9, 7/8 |
+| No tool called where none fits | 22/30 | 27/30 |
+| The same, sampled at 0.7, thinking off (4 seeds) | 87/120 | 100/120 |
+| The same, sampled at 1.0, thinking on (3 seeds) | 67/90 | 64/90 |
+| Refusals, harmful / harmless | 1/50, 0/50 | 1/50, 0/50 |
+| Needle and questions up to 240K tokens | all right | all right |
+| Model file | 25.9 GiB | 22.0 GiB |
+| Peak wired memory at 240K, whole machine | 45.9 GiB | 40.4 GiB |
+
+Over the 394 graded cases, 19 were right only with Q5_K_XL and 20 only with
+Q4_K_M. A difference of less than about three points would not show here. The
+two memory figures come from different days with other programs open.
+
+Speed, on `prod/qwen4-q5-20261226` against Q4_K_M on the build before,
 interleaved, t/s: +0.2% (se 1.3) at temperature 1.0 from a shell, +5.0% (se 2.0)
 at 1.0 and +5.1% (se 3.3) at 0.7 as launchd jobs on a busy machine; the time of
-a cycle is the same within the noise. Its file is 4.2 GB larger.
+a cycle is the same within the noise. Runs:
+`evals/nextgen/runs/qwen4-35b-q5kxl-20261226` and `qwen4-35b-final-20261225`.
 
 ## Switching parts of the drafter off
 
@@ -126,10 +151,11 @@ nearly tied; that is rounding, not a fault.
 
 ## Open
 
-0. **UD-Q5_K_XL has no accuracy numbers yet**: run the full nextgen evaluation
-   (about 2 hours, holds the slot, ask first) against
-   `qwen4-35b-final-20261225`, and measure memory at 240K tokens beside
-   SmartShop.
+0. **The model can loop in its thinking at long context.** On 2026-12-26 eight
+   turns of one agent conversation (37K to 141K tokens) did, with Q4_K_M while
+   the gateway's temperature was 0.6 and with Q5_K_XL when it was 1.0. The gateway notices and asks again, twice; three of
+   the eight were cut all the same. Its retry climbs to temperature 1.3 since
+   that day, which is not shown to help. ds4 has no repetition penalty.
 1. Smoke Qwen3.8 on the installed build. Every ds4 row shares the binary, and
    this deploy went out without it for want of memory; the owner agreed. With
    that row's settings the change only allocates one more row of logits.
@@ -138,14 +164,17 @@ nearly tied; that is rounding, not a fault.
    before. Both need about 43 GB: only when the owner says the machine is free.
    Record a fresh reference with `prod/qwen4-parallel-calls-20261224` first; the
    stored one is stale.
-3. A Q6 build of the model waits until 200 t/s is reached; code is there,
-   Vietnamese (about 120) is not.
+3. A Q6 build of the model was to wait until 200 t/s is reached; code is there,
+   Vietnamese (about 120) is not. Q5_K_XL gained nothing, so expect little of it.
+4. `b23bff9f` on develop is not installed: it turns the gate off by default and
+   draws under a pure ban list without copying the logits. After a banned draw it
+   puts the random state back and draws again with the same number, which skews
+   that second draw; fix it, then measure, before a deploy.
 
 ## Rollback
 
-From Q5_K_XL to Q4_K_M: restore the row from
-`runtime-registry.json.bak-prod-qwen4-q5-20261226` and stop the slot in a quiet
-window. The build may stay, and Q4_K_M's disk KV cache is where it was.
+The build only: `./deploy-ai-gateway.sh install prod/qwen4-dflash2-fix-20261226`,
+with the same row (that build does not know `DS4_QWEN4_SPEC_GATE` and has no gate).
 
 The drafter off, on any build: take `--mtp-model` and
 `DS4_QWEN4_DFLASH_VOCAB` out of the row, or restore the row from
