@@ -10,10 +10,13 @@ still open. State of 2026-12-26. Update this file with every change to the row;
 | --- | --- |
 | Registry row | `unsloth--Qwen4-35B-A3B-UD-Q4_K_M`, port 18087 (Qwen3.8 is on 18086; the gateway on 8090) |
 | Model | **UD-Q4_K_M**. UD-Q5_K_XL was tried and dropped, see below: do not download it again |
-| Installed build | `prod/qwen4-q5-20261226` |
+| Installed build | `prod/qwen4-bias-redraw-20261226` (`85753474`), since 21:02 |
 | DFlash2 drafter | **on** |
-| Metal gate | off, `DS4_QWEN4_SPEC_GATE=0` in the row: the installed build has it on by default, and it relies on memory visibility that the Metal specification does not promise |
+| Metal gate | off, the default of the installed build, and `DS4_QWEN4_SPEC_GATE=0` stays in the row for older ones: it relies on memory visibility that the Metal specification does not promise |
 | Qwen3.8 on this build | not run yet, see Open |
+
+**No earlier build may run with the drafter on**: all of them draw the token
+after a sampled block twice (see Open, 0).
 
 **Do not go back to `prod/qwen4-dflash2-20261225` (`fcf31f7d`) with the drafter
 on.** That build replays the whole conversation at most tool calls (10 s and
@@ -154,9 +157,9 @@ nearly tied; that is rounding, not a fault.
 
 ## Open
 
-0. **The redraw fault**, in every build with the drafter up to
-   `prod/qwen4-q5-20261226`. A sampled block ends at the token its verify drew
-   outside the draft, and that token has to be the next one. For a request with
+0. **The redraw fault: fixed in the installed build; whether the loops are gone
+   is open.** Every build with the drafter up to `prod/qwen4-q5-20261226` had it.
+   A sampled block ends at the token its verify drew outside the draft, and that token has to be the next one. For a request with
    a `logit_bias` the server drew the position again, which gives every drafted
    token a second chance: p(x) (2 - P(draft)), and p(x) (1 - P(draft)) for all
    others. The gateway bans 55,571 CJK tokens in every request, so every live
@@ -168,11 +171,17 @@ nearly tied; that is rounding, not a fault.
    temperature 0.6 with Q4_K_M and at 1.0 with Q5_K_XL): repeated text is drafted
    almost surely, which makes the way out of it that much less likely. Before
    that day only three live turns had thought for 1000 tokens above 30K of
-   context, so their being clean says little. Watch for `loop-` lines in the
-   gateway's log after the fix is installed.
+   context, so their being clean says little.
+   **Not shown:** that the fault caused those loops. 16 synthetic agent turns at
+   40K tokens looped on neither build, and both leave a short prompt that ends in
+   real loop text. Watch for `loop-retry(thinking)` and
+   `loop-cut(thinking)` in the gateway's log: if they come back on this build,
+   the cause is another one. Speed is unchanged (92.8 against 89.9 t/s over
+   those turns).
 1. Smoke Qwen3.8 on the installed build. Every ds4 row shares the binary, and
-   this deploy went out without it for want of memory; the owner agreed. With
-   that row's settings the change only allocates one more row of logits.
+   none of the deploys of 2026-12-26 ran it, for want of memory. What reaches it:
+   one more row of logits, polling waits that end after 100 ms, and a pure ban
+   list that is applied by drawing first and masking only after a hit.
 2. Qwen3.8's full regression gate (`speed-bench/qwen-regression`) has not run
    against this work, only its smokes on `fcf31f7d`, identical to the build
    before. Both need about 43 GB: only when the owner says the machine is free.
@@ -180,14 +189,11 @@ nearly tied; that is rounding, not a fault.
    stored one is stale.
 3. A Q6 build of the model was to wait until 200 t/s is reached; code is there,
    Vietnamese (about 120) is not. Q5_K_XL gained nothing, so expect little of it.
-4. Not installed: `b23bff9f` draws from the session first under a pure ban list
-   and so avoids the redraw fault; the commit after it no longer puts the random
-   state back after a banned draw. It also turns the gate off by default.
 
 ## Rollback
 
-The build only: `./deploy-ai-gateway.sh install prod/qwen4-dflash2-fix-20261226`,
-with the same row (that build does not know `DS4_QWEN4_SPEC_GATE` and has no gate).
+An earlier build has the redraw fault with the drafter on, so take the drafter
+off with it: `./deploy-ai-gateway.sh install prod/qwen4-q5-20261226`.
 
 The drafter off, on any build: take `--mtp-model` and
 `DS4_QWEN4_DFLASH_VOCAB` out of the row, or restore the row from
