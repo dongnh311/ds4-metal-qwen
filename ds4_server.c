@@ -924,6 +924,12 @@ typedef struct {
     int logit_bias_ban_len;
     int logit_bias_bans_n;
     float *logit_bias_scratch;
+    /* DRY repetition-penalty scratch, reused across the request's decode steps.
+     * dry_pen is a per-vocabulary max-penalty accumulator left zeroed between
+     * calls; dry_touched lists the tokens it touched so they reset in O(touched)
+     * rather than O(vocab). Allocated on first use, freed with the request. */
+    float *dry_pen;
+    int *dry_touched;
 } request;
 
 static void tool_call_free(tool_call *tc) {
@@ -1242,6 +1248,121 @@ static void logit_bias_apply(const request *r, float *logits, int n_vocab) {
     }
 }
 
+/* DRY (don't-repeat-yourself) repetition penalty, ported to ds4's sampling.
+ * It penalizes only tokens that would extend an exact suffix repeat of at least
+ * dry.allowed_len tokens, so ordinary prose and code (short, non-degenerate
+ * repeats) are untouched while a degenerate reasoning loop -- the observed
+ * "Let me do it.\n\nNow.\n\nLet me do it.\n\n..." -- is suppressed. The boundary
+ * token of every speculative block is penalized through the logit-copy path;
+ * the drafted tail of a block is enforced by rejecting any token whose repeat
+ * reaches dry.reject_len, which rewinds to that position so the next boundary is
+ * resampled with the penalty. Off unless DS4_DRY_MULTIPLIER > 0; by default it
+ * applies only inside <think>, where every observed loop occurred, so tool-call
+ * syntax and code are never touched. The GPU speculative cycles are unchanged. */
+#define DRY_WINDOW_MAX 2048
+#define DRY_MAX_MATCH  64
+
+typedef struct {
+    float multiplier;   /* 0 disables DRY */
+    float base;         /* penalty = multiplier * base^(match_len - allowed_len) */
+    int   allowed_len;  /* a repeat this long or shorter is free */
+    int   window;       /* only the last `window` generated tokens are matched */
+    int   reject_len;   /* a drafted tail token repeating this long is rejected */
+    bool  thinking_only;
+} dry_config;
+
+static dry_config dry_config_from_env(void) {
+    dry_config d = {0};
+    const char *m = getenv("DS4_DRY_MULTIPLIER");
+    d.multiplier = m && m[0] ? (float)atof(m) : 0.0f;
+    if (!(d.multiplier > 0.0f)) { d.multiplier = 0.0f; return d; }
+    const char *b = getenv("DS4_DRY_BASE");
+    d.base = b && b[0] ? (float)atof(b) : 1.75f;
+    if (d.base < 1.0f) d.base = 1.0f;
+    const char *a = getenv("DS4_DRY_ALLOWED_LEN");
+    d.allowed_len = a && a[0] ? atoi(a) : 2;
+    if (d.allowed_len < 1) d.allowed_len = 1;
+    const char *w = getenv("DS4_DRY_WINDOW");
+    d.window = w && w[0] ? atoi(w) : 512;
+    if (d.window < 8) d.window = 8;
+    if (d.window > DRY_WINDOW_MAX) d.window = DRY_WINDOW_MAX;
+    const char *rj = getenv("DS4_DRY_REJECT_LEN");
+    d.reject_len = rj && rj[0] ? atoi(rj) : d.allowed_len + 1;
+    if (d.reject_len < d.allowed_len) d.reject_len = d.allowed_len;
+    const char *t = getenv("DS4_DRY_THINKING_ONLY");
+    d.thinking_only = t && t[0] ? atoi(t) != 0 : true;
+    return d;
+}
+
+static inline bool dry_enabled(const dry_config *d) {
+    return d && d->multiplier > 0.0f;
+}
+
+/* Length of the longest common suffix of hist[..a] and hist[..b] (a < b).
+ * Capped at DRY_MAX_MATCH, and at the gap b-a so the two matched ranges stay
+ * disjoint -- without that cap a run would match itself and read as infinite. */
+static int dry_common_suffix(const int *hist, int a, int b) {
+    int cs = 0;
+    const int gap = b - a;
+    while (a >= 0 && cs < gap && cs < DRY_MAX_MATCH && hist[a] == hist[b]) {
+        cs++; a--; b--;
+    }
+    return cs;
+}
+
+/* The repeat length that placing `token` after hist[0..n-1] would complete:
+ * the longest context ending at an earlier copy of `token` that matches the
+ * context ending now. Scans only the last d->window tokens and stops once it
+ * reaches stop_at, so the speculative-tail check is O(window) worst case. */
+static int dry_token_match_len(const dry_config *d, const int *hist, int n,
+                               int token, int stop_at) {
+    if (n <= 0) return 0;
+    int lo = n - d->window; if (lo < 0) lo = 0;
+    int best = 0;
+    for (int i = n - 1; i >= lo; i--) {
+        if (hist[i] != token) continue;
+        const int cs = dry_common_suffix(hist, i - 1, n - 1);
+        if (cs > best) { best = cs; if (best >= stop_at) break; }
+    }
+    return best;
+}
+
+/* Subtract the DRY penalty from every token that would extend a repeat of at
+ * least allowed_len. pen (n_vocab) and touched (>= window) dedupe to the largest
+ * penalty per token and are left zeroed for the next call. */
+static void dry_apply(const dry_config *d, const int *hist, int n,
+                      float *logits, int n_vocab, float *pen, int *touched) {
+    if (n < 2) return;
+    int lo = n - d->window; if (lo < 0) lo = 0;
+    int ntouched = 0;
+    for (int i = n - 1; i >= lo + 1; i--) {
+        const int cs = dry_common_suffix(hist, i - 1, n - 1);
+        if (cs < d->allowed_len) continue;
+        const int tok = hist[i];
+        if (tok < 0 || tok >= n_vocab) continue;
+        int e = cs - d->allowed_len; if (e > 32) e = 32;
+        const float p = d->multiplier * powf(d->base, (float)e);
+        if (p > pen[tok]) {
+            if (pen[tok] == 0.0f) touched[ntouched++] = tok;
+            pen[tok] = p;
+        }
+    }
+    for (int i = 0; i < ntouched; i++) {
+        logits[touched[i]] -= pen[touched[i]];
+        pen[touched[i]] = 0.0f;
+    }
+}
+
+/* True when the drafted tail token toks[ti>0] continues a verbatim repeat of at
+ * least reject_len: keep the block's prefix, rewind here, and let the next
+ * boundary be resampled with the penalty (mirrors logit_bias_block_reject). */
+static bool dry_block_reject(const dry_config *d, bool thinking_inside,
+                             const int *hist, int n, int ti, int token) {
+    if (ti <= 0 || !dry_enabled(d)) return false;
+    if (d->thinking_only && !thinking_inside) return false;
+    return dry_token_match_len(d, hist, n, token, d->reject_len) >= d->reject_len;
+}
+
 static void request_free(request *r) {
     ds4_tokens_free(&r->prompt);
     for (size_t i = 0; i < r->image_count; i++)
@@ -1264,6 +1385,8 @@ static void request_free(request *r) {
     free(r->logit_bias_vals);
     free(r->logit_bias_ban);
     free(r->logit_bias_scratch);
+    free(r->dry_pen);
+    free(r->dry_touched);
     memset(r, 0, sizeof(*r));
 }
 
@@ -11185,6 +11308,7 @@ struct server {
     bool enable_cors;
     int think_budget;                   /* --think-budget; 0 = off */
     const char *think_budget_message;   /* NULL = DS4_THINK_BUDGET_DEFAULT_MESSAGE */
+    dry_config dry;                     /* DRY repetition penalty; off unless DS4_DRY_MULTIPLIER>0 */
     int rewind_point_min_tokens;        /* 0 = no in-memory rewind point */
     /* How the live text renders an image's token block (start, pad, end) for
      * the Qwen-VL-style blocks ds4_prompt_append_vision emits; NULL without
@@ -15251,18 +15375,23 @@ static bool logit_bias_can_reject_sample(const request *r) {
     return r && r->logit_bias_n > 0 && !r->logit_bias_has_soft && !r->ignore_eos;
 }
 
-/* Token selection for one decode step. Without logit_bias this is exactly the
- * old call. With it, the session logits are copied, biased and sampled from the
- * copy, so the session (and any checkpoint taken from it) keeps raw logits. */
+/* Token selection for one decode step. With neither logit_bias nor an active
+ * DRY penalty this is exactly the old call. Otherwise the session logits are
+ * copied, the DRY penalty and the bias applied to the copy, and the copy
+ * sampled, so the session (and any checkpoint taken from it) keeps raw logits.
+ * dry/hist/hist_n/thinking_inside carry the repetition state of this decode. */
 static int server_select_token(server *s, server_slot *slot, request *r,
                                float temperature, int top_k, float top_p, float min_p,
-                               uint64_t *rng) {
-    if (r->logit_bias_n == 0) {
+                               uint64_t *rng, const dry_config *dry,
+                               const int *hist, int hist_n, bool thinking_inside) {
+    const bool want_dry = dry_enabled(dry) && hist_n >= dry->allowed_len &&
+                          (thinking_inside || !dry->thinking_only);
+    if (r->logit_bias_n == 0 && !want_dry) {
         return r->ignore_eos ?
             ds4_session_argmax_ignoring_eos(slot->session, r->think_mode) :
             ds4_session_sample(slot->session, temperature, top_k, top_p, min_p, rng);
     }
-    if (logit_bias_can_reject_sample(r)) {
+    if (!want_dry && logit_bias_can_reject_sample(r)) {
         const uint64_t saved_rng = rng ? *rng : 0;
         const int cand = ds4_session_sample(slot->session, temperature, top_k, top_p, min_p, rng);
         if (cand >= 0 && !logit_bias_bans(r, cand)) return cand;
@@ -15276,9 +15405,10 @@ static int server_select_token(server *s, server_slot *slot, request *r,
         /* The output row and the tokenizer disagree on the vocabulary size (equal
          * for every model this server runs today). Degrade to the unbiased call
          * rather than failing every request that carries a bias; say so loudly. */
-        server_log(DS4_LOG_DEFAULT,
-                   "ds4-server: logit_bias IGNORED: session logits length differs from the %d-token vocabulary",
-                   n_vocab);
+        if (r->logit_bias_n > 0)
+            server_log(DS4_LOG_DEFAULT,
+                       "ds4-server: logit_bias IGNORED: session logits length differs from the %d-token vocabulary",
+                       n_vocab);
         r->logit_bias_n = 0;
         free(r->logit_bias_ban);
         r->logit_bias_ban = NULL;
@@ -15286,6 +15416,14 @@ static int server_select_token(server *s, server_slot *slot, request *r,
         return r->ignore_eos ?
             ds4_session_argmax_ignoring_eos(slot->session, r->think_mode) :
             ds4_session_sample(slot->session, temperature, top_k, top_p, min_p, rng);
+    }
+    if (want_dry) {
+        if (!r->dry_pen) {
+            r->dry_pen = xmalloc((size_t)n_vocab * sizeof(r->dry_pen[0]));
+            memset(r->dry_pen, 0, (size_t)n_vocab * sizeof(r->dry_pen[0]));
+        }
+        if (!r->dry_touched) r->dry_touched = xmalloc((size_t)dry->window * sizeof(r->dry_touched[0]));
+        dry_apply(dry, hist, hist_n, r->logit_bias_scratch, n_vocab, r->dry_pen, r->dry_touched);
     }
     logit_bias_apply(r, r->logit_bias_scratch, n_vocab);
     if (r->ignore_eos)
@@ -15960,6 +16098,14 @@ decode_again:
     int think_forced_next = 0;
     bool think_budget_pending = false;
     int bias_rejects = 0;
+    /* DRY repetition penalty: a rolling list of the tokens generated in this
+     * turn (not the prompt), grown on demand, used to penalize and reject
+     * verbatim repeats. Empty and inert unless the penalty is enabled. */
+    static const dry_config dry_off = {0};
+    const dry_config *dry = s->batched_mode ? &dry_off : &s->dry;
+    int *dry_hist = NULL;
+    int dry_hist_n = 0, dry_hist_cap = 0;
+    int dry_rejects = 0;
     int calls_end_pos = 0;  /* session position after the last complete Qwen call */
     size_t calls_end_len = 0;   /* and the length of the text there */
 
@@ -15997,7 +16143,8 @@ decode_again:
         int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
-        if (think_forced_next < think_forced.len) {
+        const bool from_forced = think_forced_next < think_forced.len;
+        if (from_forced) {
             /* Forced thinking close: feed the queued suffix one token per
              * iteration through the plain eval path; the per-token body below
              * streams it exactly like a sampled token. */
@@ -16010,7 +16157,8 @@ decode_again:
             ntok = 1;
         } else {
             token = server_select_token(s, slot, &j->req, temperature, top_k,
-                                        top_p, min_p, &rng);
+                                        top_p, min_p, &rng, dry,
+                                        dry_hist, dry_hist_n, thinking.inside);
             if (token < 0) {
                 finish = "error";
                 snprintf(err, sizeof(err), "failed to select a non-EOS token");
@@ -16091,6 +16239,15 @@ decode_again:
                 bias_rejects++;
                 break;
             }
+            if (dry_block_reject(dry, thinking.inside, dry_hist, dry_hist_n, ti, token)) {
+                /* A drafted tail token that continues a verbatim repeat: keep the
+                 * prefix and stop here, exactly like a banned draft above, so the
+                 * tail rewinds to block_start + kept and the next boundary token
+                 * is resampled with the DRY penalty. Breaks a degenerate loop
+                 * within reject_len tokens without touching the GPU spec cycle. */
+                dry_rejects++;
+                break;
+            }
             if (ds4_token_is_stop_for_think_mode(s->engine,
                                                  token,
                                                  j->req.think_mode)) {
@@ -16114,6 +16271,14 @@ decode_again:
             char *piece = ds4_token_text(s->engine, token, &piece_len);
             completion++;
             kept++;
+
+            if (dry_enabled(dry) && !from_forced) {
+                if (dry_hist_n == dry_hist_cap) {
+                    dry_hist_cap = dry_hist_cap ? dry_hist_cap * 2 : 256;
+                    dry_hist = xrealloc(dry_hist, (size_t)dry_hist_cap * sizeof(dry_hist[0]));
+                }
+                dry_hist[dry_hist_n++] = token;
+            }
 
             trace_piece(s, trace_id, piece, piece_len);
             buf_append(&text, piece, piece_len);
@@ -16379,6 +16544,11 @@ decode_again:
         server_log(DS4_LOG_GENERATION, "ds4-server: logit_bias rejected %d speculative tokens",
                    bias_rejects);
     }
+    if (dry_rejects) {
+        server_log(DS4_LOG_GENERATION, "ds4-server: DRY rejected %d repeating speculative tokens",
+                   dry_rejects);
+    }
+    free(dry_hist);
 
     if (job_cancelled(j)) {
         request_live_state_clear(s, slot);
@@ -18128,9 +18298,20 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 3; i++) s.vision_block_text[i] = ds4_token_text(engine, vision_block[i], NULL);
     }
     s.think_budget_message = cfg.think_budget_message;
+    s.dry = dry_config_from_env();
+    if (dry_enabled(&s.dry)) {
+        server_log(DS4_LOG_DEFAULT,
+                   "ds4-server: DRY repetition penalty on: multiplier=%.2f base=%.2f allowed=%d window=%d reject=%d%s",
+                   s.dry.multiplier, s.dry.base, s.dry.allowed_len, s.dry.window,
+                   s.dry.reject_len, s.dry.thinking_only ? " (thinking only)" : "");
+    }
     if (s.batched_mode && s.think_budget > 0) {
         server_log(DS4_LOG_WARNING,
                    "ds4-server: --think-budget is ignored with --batched-session");
+    }
+    if (s.batched_mode && dry_enabled(&s.dry)) {
+        server_log(DS4_LOG_WARNING,
+                   "ds4-server: DRY repetition penalty is ignored with --batched-session");
     }
     s.slots = xmalloc((size_t)slot_count * sizeof(*s.slots));
     memset(s.slots, 0, (size_t)slot_count * sizeof(*s.slots));
@@ -20516,6 +20697,58 @@ static void test_logit_bias_parse_and_validate(void) {
         TEST_ASSERT(r.logit_bias_ban == NULL && !logit_bias_bans(&r, 0));
         request_free(&r);
     }
+}
+
+static void test_dry_repetition_penalty(void) {
+    dry_config d = { .multiplier = 1.0f, .base = 2.0f, .allowed_len = 2,
+                     .window = 64, .reject_len = 3, .thinking_only = false };
+    /* A degenerate repeat "1 2 3" three times then "1 2": the model that is
+     * about to predict after "...1 2" strongly repeats 3. Only 3 is a long-repeat
+     * continuation here, so only 3 is penalized. */
+    int hist[] = {1,2,3, 1,2,3, 1,2,3, 1,2};
+    const int n = (int)(sizeof(hist) / sizeof(hist[0]));
+    float pen[16]; int touched[64];
+    for (int i = 0; i < 16; i++) pen[i] = 0.0f;
+    float logits[16]; for (int i = 0; i < 16; i++) logits[i] = 0.0f;
+    dry_apply(&d, hist, n, logits, 16, pen, touched);
+    TEST_ASSERT(logits[3] < 0.0f);          /* the repeat continuation is penalized */
+    TEST_ASSERT(logits[1] == 0.0f);         /* starting, not extending, a long repeat */
+    TEST_ASSERT(logits[2] == 0.0f);
+    for (int i = 0; i < 16; i++) TEST_ASSERT(pen[i] == 0.0f);  /* scratch left clean */
+
+    /* The reject check sees that drafting 3 would complete a >= reject_len repeat;
+     * index 0 (the boundary) never rejects, and a token that does not extend a
+     * long repeat is kept. */
+    TEST_ASSERT(dry_token_match_len(&d, hist, n, 3, d.reject_len) >= d.reject_len);
+    TEST_ASSERT(dry_block_reject(&d, true, hist, n, 1, 3));
+    TEST_ASSERT(!dry_block_reject(&d, true, hist, n, 0, 3));   /* ti==0 is the boundary */
+    TEST_ASSERT(!dry_block_reject(&d, true, hist, n, 1, 1));   /* 1 does not continue the repeat */
+    TEST_ASSERT(!dry_block_reject(&d, true, hist, n, 1, 7));   /* unseen token */
+
+    /* thinking_only gates everything off outside <think>. */
+    dry_config dt = d; dt.thinking_only = true;
+    TEST_ASSERT(!dry_block_reject(&dt, false, hist, n, 1, 3));
+    TEST_ASSERT(dry_block_reject(&dt, true, hist, n, 1, 3));
+
+    /* Non-degenerate text (all tokens distinct) gets no penalty at all. */
+    int plain[] = {4,5,6,7,8,9,10,11,12,13};
+    const int pn = (int)(sizeof(plain) / sizeof(plain[0]));
+    float plog[16]; for (int i = 0; i < 16; i++) plog[i] = 0.0f;
+    dry_apply(&d, plain, pn, plog, 16, pen, touched);
+    for (int i = 0; i < 16; i++) TEST_ASSERT(plog[i] == 0.0f);
+
+    /* A longer verbatim repeat earns a strictly larger penalty than a shorter
+     * one (base^(match-allowed) grows), and the overlap cap keeps a run from
+     * matching itself. */
+    int lo[]  = {1,2,3,4, 1,2,3,4};            /* match length 3 before the next 4-ish */
+    int hi[]  = {1,2,3,4,5,6, 1,2,3,4,5,6};    /* a longer verbatim match */
+    const int lon = (int)(sizeof(lo)/sizeof(lo[0])), hin = (int)(sizeof(hi)/sizeof(hi[0]));
+    float llog[16], hlog[16];
+    for (int i = 0; i < 16; i++) { llog[i] = 0.0f; hlog[i] = 0.0f; }
+    dry_apply(&d, lo, lon - 1, llog, 16, pen, touched);   /* predicting after "...1 2 3" */
+    dry_apply(&d, hi, hin - 1, hlog, 16, pen, touched);   /* predicting after "...1 2 3 4 5" */
+    TEST_ASSERT(llog[4] < 0.0f && hlog[6] < 0.0f);
+    TEST_ASSERT(-hlog[6] > -llog[4]);
 }
 
 static void test_logit_bias_large_object(void) {
@@ -27724,6 +27957,7 @@ static void ds4_server_unit_tests_run(void) {
     test_logit_bias_large_object();
     test_logit_bias_block_reject_rule();
     test_logit_bias_biased_sampling_never_picks_a_ban();
+    test_dry_repetition_penalty();
     test_chat_request_carries_logit_bias();
     test_reasoning_effort_mapping();
     test_model_alias_thinking_controls();
