@@ -141,8 +141,13 @@ with `./download_model.sh qwen38-vision`, then use
 `--vision gguf/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf`. The CLI accepts
 `/read image.png`; the server accepts `image_url` parts. Each image is resized to
 multiples of 32 pixels within 64 to 1024 tokens (`DS4_QWEN4_IMAGE_MAX_TOKENS`
-raises the cap), encoded on the GPU, and takes the model's 3D rope positions;
-live KV reuse keys on the image fingerprints. `make test-qwen4-vision`
+raises the cap; a token is 32x32 pixels, so small text in a screenshot needs
+more), encoded on the GPU, and takes the model's 3D rope positions;
+live KV reuse keys on the image fingerprints. The resize is the bicubic one of
+the official image processor, in the same fixed point. With Metal 4 tensors the
+attention and the F16 matrices run on the neural accelerators, in fp32
+(`DS4_QWEN4_VISION_NAX=0` goes back to the plain kernels, same output).
+`make test-qwen4-vision`
 compares the tower with the Hugging Face implementation using the same GGUF
 weights, dequantized to float32. It separately reports GGUF-versus-original
 checkpoint quality and GPU-versus-original agreement. Both comparisons use

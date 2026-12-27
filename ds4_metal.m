@@ -52317,6 +52317,9 @@ enum {
     QWEN4_K_VIS_LAYERNORM,
     QWEN4_K_VIS_QKV_ROPE,
     QWEN4_K_VIS_ATTENTION,
+    QWEN4_K_VIS_QKV_ROPE_PACKED,
+    QWEN4_K_VIS_ATTENTION_NAX,
+    QWEN4_K_VIS_MM_NAX,
     QWEN4_K_VIS_BIAS_RESIDUAL,
     QWEN4_K_VIS_BIAS_ACT,
     QWEN4_K_QWEN35_MOE_MID,
@@ -52544,6 +52547,9 @@ static const char *const qwen4_kernel_names[QWEN4_K_COUNT] = {
     "kernel_qwen4_vis_layernorm",
     "kernel_qwen4_vis_qkv_rope",
     "kernel_qwen4_vis_attention",
+    "kernel_qwen4_vis_qkv_rope_packed",
+    "kernel_qwen4_vis_attention_nax",
+    "kernel_qwen4_vis_mm_nax",
     "kernel_qwen4_vis_bias_residual",
     "kernel_qwen4_vis_bias_act",
     "kernel_qwen35_moe_mid",
@@ -58759,7 +58765,7 @@ typedef struct { uint32_t rows, width, grid_w, n_head, head_dim, mode; float eps
 
 static int qwen4_vis_rows(int kernel, const qwen4_vis_args *a, qwen4_bind *b, int n_bind, uint32_t rows, uint32_t y) {
     const int ok = qwen4_dispatch(kernel, a, sizeof(*a), b, n_bind, MTLSizeMake(rows, y, 1),
-                                  MTLSizeMake(kernel == QWEN4_K_VIS_ATTENTION ? 32 : 256, 1, 1), 0);
+                                  MTLSizeMake(kernel == QWEN4_K_VIS_ATTENTION || kernel == QWEN4_K_VIS_ATTENTION_NAX ? 32 : 256, 1, 1), 0);
     if (!ok) fprintf(stderr, "ds4: Qwen3.8 vision kernel %s failed\n", qwen4_kernel_names[kernel]);
     return ok;
 }
@@ -58778,6 +58784,21 @@ static bool qwen4_vis_w(qwen4_bind *b, const void *map, uint64_t size, uint64_t 
 
 static bool qwen4_vis_t(qwen4_bind *b, const ds4_gpu_tensor *t, uint64_t n, const char *what) {
     return qwen4_bind_tensor(b, t, n * sizeof(float), what);
+}
+
+/* out = x times w: on the accelerators, in fp32, for the F16 matrices of an mmproj. */
+static int qwen4_vis_mm(bool nax, ds4_gpu_tensor *out, const ds4_gpu_tensor *x, const void *map, uint64_t size,
+                        uint64_t off, uint32_t type, uint32_t rows, uint32_t n_in, uint32_t n_out) {
+    if (!nax || type != 1u || (n_in % 16u) != 0) {
+        return ds4_gpu_qwen4_dense_mm_tensor(out, x, map, size, off, type, rows, n_in, n_out);
+    }
+    const struct { uint32_t rows, n_in, n_out, pad; } args = { rows, n_in, n_out, 0 };
+    qwen4_bind b[3];
+    return qwen4_bind_weight(&b[0], map, size, off, (uint64_t)n_in * n_out * 2u, "vision matrix") &&
+           qwen4_bind_tensor(&b[1], x, (uint64_t)rows * n_in * sizeof(float), "vision matrix input") &&
+           qwen4_bind_tensor(&b[2], out, (uint64_t)rows * n_out * sizeof(float), "vision matrix output") &&
+           qwen4_dispatch(QWEN4_K_VIS_MM_NAX, &args, sizeof(args), b, 3,
+                          MTLSizeMake((rows + 15u) / 16u, (n_out + 31u) / 32u, 1), MTLSizeMake(32, 1, 1), 0);
 }
 
 int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *pos_embed, uint32_t n_patches,
@@ -58811,9 +58832,13 @@ int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *p
     QWEN4_VISION_ALLOC(x, N * E);
     QWEN4_VISION_ALLOC(tmp, N * E);
     QWEN4_VISION_ALLOC(qkv, N * 3u * E);
-    QWEN4_VISION_ALLOC(q, N * E);
-    QWEN4_VISION_ALLOC(k, N * E);
-    QWEN4_VISION_ALLOC(v, N * E);
+    /* on the accelerators: packed by head, 80 floats a row (kernel_qwen4_vis_attention_nax) */
+    const bool nax = ds4_gpu_mpp_available() && ds4_gpu_env_bool("DS4_QWEN4_VISION_NAX") != 0;
+    const uint32_t padded = (n_patches + 31u) & ~31u;
+    const uint64_t kept = nax ? (uint64_t)padded * H * 80u : N * E;
+    QWEN4_VISION_ALLOC(q, kept);
+    QWEN4_VISION_ALLOC(k, kept);
+    QWEN4_VISION_ALLOC(v, kept);
     QWEN4_VISION_ALLOC(attn, N * E);
     QWEN4_VISION_ALLOC(ffn, N * FF);
     QWEN4_VISION_ALLOC(m0, (uint64_t)merged * ME);
@@ -58822,8 +58847,8 @@ int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *p
     if (!ds4_gpu_tensor_write(patch, 0, patches, N * in_patch * sizeof(float)) ||
         !ds4_gpu_tensor_write(pos, 0, pos_embed, N * E * sizeof(float))) goto cleanup;
     if (!ds4_gpu_begin_commands()) goto cleanup;
-    ok = ds4_gpu_qwen4_dense_mm_tensor(a0, patch, map, size, w->patch_w0, w->patch_type, n_patches, in_patch, E) &&
-         ds4_gpu_qwen4_dense_mm_tensor(a1, patch, map, size, w->patch_w1, w->patch_type, n_patches, in_patch, E) &&
+    ok = qwen4_vis_mm(nax, a0, patch, map, size, w->patch_w0, w->patch_type, n_patches, in_patch, E) &&
+         qwen4_vis_mm(nax, a1, patch, map, size, w->patch_w1, w->patch_type, n_patches, in_patch, E) &&
          qwen4_vis_t(&b[0], a0, N * E, "vision patch a0") &&
          qwen4_vis_t(&b[1], a1, N * E, "vision patch a1") &&
          qwen4_vis_w(&b[2], map, size, w->patch_b, E, "vision patch bias") &&
@@ -58838,19 +58863,20 @@ int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *p
              qwen4_vis_w(&b[2], map, size, l->ln1_b, E, "vision ln1 bias") &&
              qwen4_vis_t(&b[3], tmp, N * E, "vision tmp") &&
              qwen4_vis_rows(QWEN4_K_VIS_LAYERNORM, &a, b, 4, n_patches, 1) &&
-             ds4_gpu_qwen4_dense_mm_tensor(qkv, tmp, map, size, l->qkv_w, l->qkv_type, n_patches, E, 3u * E) &&
+             qwen4_vis_mm(nax, qkv, tmp, map, size, l->qkv_w, l->qkv_type, n_patches, E, 3u * E) &&
              qwen4_vis_t(&b[0], qkv, N * 3u * E, "vision qkv") &&
              qwen4_vis_w(&b[1], map, size, l->qkv_b, 3u * E, "vision qkv bias") &&
-             qwen4_vis_t(&b[2], q, N * E, "vision q") &&
-             qwen4_vis_t(&b[3], k, N * E, "vision k") &&
-             qwen4_vis_t(&b[4], v, N * E, "vision v") &&
-             qwen4_vis_rows(QWEN4_K_VIS_QKV_ROPE, &a, b, 5, n_patches, 1) &&
-             qwen4_vis_t(&b[0], q, N * E, "vision q") &&
-             qwen4_vis_t(&b[1], k, N * E, "vision k") &&
-             qwen4_vis_t(&b[2], v, N * E, "vision v") &&
+             qwen4_vis_t(&b[2], q, kept, "vision q") &&
+             qwen4_vis_t(&b[3], k, kept, "vision k") &&
+             qwen4_vis_t(&b[4], v, kept, "vision v") &&
+             qwen4_vis_rows(nax ? QWEN4_K_VIS_QKV_ROPE_PACKED : QWEN4_K_VIS_QKV_ROPE, &a, b, 5, nax ? padded : n_patches, 1) &&
+             qwen4_vis_t(&b[0], q, kept, "vision q") &&
+             qwen4_vis_t(&b[1], k, kept, "vision k") &&
+             qwen4_vis_t(&b[2], v, kept, "vision v") &&
              qwen4_vis_t(&b[3], attn, N * E, "vision attn") &&
-             qwen4_vis_rows(QWEN4_K_VIS_ATTENTION, &a, b, 4, n_patches, H) &&
-             ds4_gpu_qwen4_dense_mm_tensor(tmp, attn, map, size, l->out_w, l->out_type, n_patches, E, E) &&
+             (nax ? qwen4_vis_rows(QWEN4_K_VIS_ATTENTION_NAX, &a, b, 4, (n_patches + 15u) / 16u, H)
+                  : qwen4_vis_rows(QWEN4_K_VIS_ATTENTION, &a, b, 4, n_patches, H)) &&
+             qwen4_vis_mm(nax, tmp, attn, map, size, l->out_w, l->out_type, n_patches, E, E) &&
              qwen4_vis_t(&b[0], x, N * E, "vision x") &&
              qwen4_vis_t(&b[1], tmp, N * E, "vision tmp") &&
              qwen4_vis_w(&b[2], map, size, l->out_b, E, "vision out bias") &&
@@ -58860,13 +58886,13 @@ int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *p
              qwen4_vis_w(&b[2], map, size, l->ln2_b, E, "vision ln2 bias") &&
              qwen4_vis_t(&b[3], tmp, N * E, "vision tmp") &&
              qwen4_vis_rows(QWEN4_K_VIS_LAYERNORM, &a, b, 4, n_patches, 1) &&
-             ds4_gpu_qwen4_dense_mm_tensor(ffn, tmp, map, size, l->up_w, l->up_type, n_patches, E, FF);
+             qwen4_vis_mm(nax, ffn, tmp, map, size, l->up_w, l->up_type, n_patches, E, FF);
         if (!ok) break;
         a.width = FF; a.mode = 0;
         ok = qwen4_vis_t(&b[0], ffn, N * FF, "vision ffn") &&
              qwen4_vis_w(&b[1], map, size, l->up_b, FF, "vision up bias") &&
              qwen4_vis_elems(QWEN4_K_VIS_BIAS_ACT, &a, b, 2) &&
-             ds4_gpu_qwen4_dense_mm_tensor(tmp, ffn, map, size, l->down_w, l->down_type, n_patches, FF, E);
+             qwen4_vis_mm(nax, tmp, ffn, map, size, l->down_w, l->down_type, n_patches, FF, E);
         a.width = E;
         ok = ok && qwen4_vis_t(&b[0], x, N * E, "vision x") &&
              qwen4_vis_t(&b[1], tmp, N * E, "vision tmp") &&
@@ -58880,12 +58906,12 @@ int ds4_gpu_qwen4_vision_encode(float *out, const float *patches, const float *p
              qwen4_vis_w(&b[2], map, size, w->post_ln_b, E, "vision post ln bias") &&
              qwen4_vis_t(&b[3], tmp, N * E, "vision tmp") &&
              qwen4_vis_rows(QWEN4_K_VIS_LAYERNORM, &a, b, 4, n_patches, 1) &&
-             ds4_gpu_qwen4_dense_mm_tensor(m0, tmp, map, size, w->mm0_w, w->mm0_type, merged, ME, ME);
+             qwen4_vis_mm(nax, m0, tmp, map, size, w->mm0_w, w->mm0_type, merged, ME, ME);
         a.rows = merged; a.width = ME; a.mode = 1;
         ok = ok && qwen4_vis_t(&b[0], m0, (uint64_t)merged * ME, "vision merger") &&
              qwen4_vis_w(&b[1], map, size, w->mm0_b, ME, "vision merger bias") &&
              qwen4_vis_elems(QWEN4_K_VIS_BIAS_ACT, &a, b, 2) &&
-             ds4_gpu_qwen4_dense_mm_tensor(res, m0, map, size, w->mm2_w, w->mm2_type, merged, ME, O);
+             qwen4_vis_mm(nax, res, m0, map, size, w->mm2_w, w->mm2_type, merged, ME, O);
         a.width = O; a.mode = 2;
         ok = ok && qwen4_vis_t(&b[0], res, (uint64_t)merged * O, "vision out") &&
              qwen4_vis_w(&b[1], map, size, w->mm2_b, O, "vision out bias") &&

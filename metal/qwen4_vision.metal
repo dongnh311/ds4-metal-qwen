@@ -133,6 +133,213 @@ kernel void kernel_qwen4_vis_attention(
     if (has2) out[qb + lane + 64] = acc2 / denom;
 }
 
+#ifdef DS4_METAL_HAS_TENSOR
+/* The same attention on the M5 neural accelerators: q, k and v come packed by
+ * head, [head][rows padded to 32][QWEN4_VIS_DP], k with every 32 rows turned to
+ * [QWEN4_VIS_DP][32]; zeros where nothing is.  All of it fp32. */
+#define QWEN4_VIS_DP 80u
+
+/* kernel_qwen4_vis_qkv_rope with that output; q takes the scale and log2(e). */
+kernel void kernel_qwen4_vis_qkv_rope_packed(
+        constant ds4_metal_args_qwen4_vis & args,
+        device const float *qkv,
+        device const float *bias,
+        device float       *q,
+        device float       *k,
+        device float       *v,
+        uint row [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const uint D = args.head_dim, H = args.n_head, W = H * D, pad = (args.rows + 31u) & ~31u;
+    if (row >= pad) return;
+    const bool live = row < args.rows;
+    const uint hd = D / 2, qd = D / 4;
+    const uint blk = row / 4, within = row % 4, w2 = args.grid_w / 2;
+    const float hpos = (float)((blk / w2) * 2 + within / 2);
+    const float wpos = (float)((blk % w2) * 2 + within % 2);
+    const float qscale = args.scale * 1.4426950408889634f;
+    device const float *src = qkv + (uint64_t)row * 3 * W;
+    for (uint idx = tid; idx < H * QWEN4_VIS_DP; idx += 256) {
+        const uint h = idx / QWEN4_VIS_DP, i = idx % QWEN4_VIS_DP;
+        const uint64_t head = (uint64_t)h * pad * QWEN4_VIS_DP, at = head + (uint64_t)row * QWEN4_VIS_DP + i;
+        const uint64_t at_k = head + (uint64_t)(row / 32u) * 32u * QWEN4_VIS_DP + i * 32u + row % 32u;
+        if (!live || i >= D) { q[at] = 0.0f; k[at_k] = 0.0f; v[at] = 0.0f; continue; }
+        const uint p = i % hd, b = h * D + p, j = p < qd ? p : p - qd;
+        const float theta = (p < qd ? hpos : wpos) * pow(10000.0f, -2.0f * (float)j / (float)hd);
+        const float c = cos(theta), s = i < hd ? -sin(theta) : sin(theta);
+        /* the pair's value at i, and its other one */
+        const uint own = h * D + i, other = i < hd ? b + hd : b;
+        q[at] = ((src[own] + bias[own]) * c + (src[other] + bias[other]) * s) * qscale;
+        k[at_k] = (src[W + own] + bias[W + own]) * c + (src[W + other] + bias[W + other]) * s;
+        v[at] = src[2 * W + own] + bias[2 * W + own];
+    }
+}
+
+/* How a 16x32x16 fp32 product lies in the lanes (as the hardware wants it, other
+ * than for halves): a lane has columns c + {0, 1, 8, 9} of rows r and r + 8, and
+ * of the 32-wide operands those 16 further on as well. */
+static inline short2 qwen4_vis_coord(ushort lane) {
+    return short2((lane & 1) * 2 + ((lane >> 3) & 1) * 4,
+                  ((lane >> 1) & 1) + ((lane >> 2) & 1) * 2 + ((lane >> 4) & 1) * 4);
+}
+
+static inline float4 qwen4_vis_load4(device const float *p) {
+    return float4(*(device const packed_float2 *)p, *(device const packed_float2 *)(p + 8));
+}
+
+/* One simdgroup per head and 16 rows.  Keys go by in blocks of 32, scores in
+ * log2 units; the softmax keeps the highest score so far and rescales what it
+ * has summed when that rises.  The lanes that share a row differ in bits 0 and 3. */
+kernel void kernel_qwen4_vis_attention_nax(
+        constant ds4_metal_args_qwen4_vis & args,
+        device const float *q,
+        device const float *k,
+        device const float *v,
+        device float       *out,          /* [rows][n_head*head_dim] */
+        uint2 tg [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr uint DP = QWEN4_VIS_DP;
+    constexpr short NK = DP / 16u, NV = (DP + 31u) / 32u;
+    constexpr float NEG = -3.0e38f;       /* finite: this file builds under fast math */
+    const uint row0 = tg.x * 16u, head = tg.y, N = args.rows, D = args.head_dim;
+    if (row0 >= N) return;
+    const uint64_t base = (uint64_t)head * ((N + 31u) & ~31u) * DP;
+    const short2 c = qwen4_vis_coord(lane);
+    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto ca = op.get_left_input_cooperative_tensor<float, float, float>();
+    auto cb = op.get_right_input_cooperative_tensor<float, float, float>();
+    auto cc = op.get_destination_cooperative_tensor<decltype(ca), decltype(cb), float>();
+    float4 O[NV][4];
+QWEN35_NAX_UNROLL
+    for (short n = 0; n < NV; n++) {
+QWEN35_NAX_UNROLL
+        for (short i = 0; i < 4; i++) O[n][i] = float4(0.0f);
+    }
+    float m[2] = { NEG, NEG }, l[2] = { 0.0f, 0.0f };
+    device const float *qr = q + base + (uint64_t)(row0 + (uint)c.y) * DP + c.x;
+    for (uint kb0 = 0; kb0 < N; kb0 += 32u) {
+        device const float *kp = k + base + (uint64_t)kb0 * DP + (uint)c.y * 32u + c.x;
+        device const float *vp = v + base + (uint64_t)(kb0 + (uint)c.y) * DP + c.x;
+        float4 p[4];                      /* [row][16 keys] */
+QWEN35_NAX_UNROLL
+        for (short i = 0; i < 16; i++) cc[i] = 0.0f;
+QWEN35_NAX_UNROLL
+        for (short id = 0; id < NK; id++) {
+QWEN35_NAX_UNROLL
+            for (short r = 0; r < 2; r++) {
+                device const float *kr = kp + (uint)(id * 16 + r * 8) * 32u;
+                const float4 x = qwen4_vis_load4(qr + (uint)(r * 8) * DP + id * 16);
+                const float4 y0 = qwen4_vis_load4(kr), y1 = qwen4_vis_load4(kr + 16);
+QWEN35_NAX_UNROLL
+                for (short i = 0; i < 4; i++) { ca[r * 4 + i] = x[i]; cb[r * 8 + i] = y0[i]; cb[r * 8 + 4 + i] = y1[i]; }
+            }
+            op.run(ca, cb, cc);
+        }
+QWEN35_NAX_UNROLL
+        for (short i = 0; i < 16; i++) p[i >> 2][i & 3] = cc[i];
+        if (kb0 + 32u > N) {
+            const uint4 key = kb0 + (uint)c.x + uint4(0u, 1u, 8u, 9u);
+QWEN35_NAX_UNROLL
+            for (short i = 0; i < 4; i++) p[i] = select(p[i], float4(NEG), key + (uint)(i & 1) * 16u >= N);
+        }
+QWEN35_NAX_UNROLL
+        for (short r = 0; r < 2; r++) {
+            const float4 h = max(p[r * 2], p[r * 2 + 1]);
+            float mx = max(max(h.x, h.y), max(h.z, h.w));
+            mx = max(mx, simd_shuffle_xor(mx, 1));
+            mx = max(mx, simd_shuffle_xor(mx, 8));
+            const float mn = max(m[r], mx);
+            p[r * 2] = select(exp2(p[r * 2] - mn), float4(0.0f), p[r * 2] <= NEG);
+            p[r * 2 + 1] = select(exp2(p[r * 2 + 1] - mn), float4(0.0f), p[r * 2 + 1] <= NEG);
+            const float4 t = p[r * 2] + p[r * 2 + 1];
+            float s = t.x + t.y + t.z + t.w;
+            s += simd_shuffle_xor(s, 1);
+            s += simd_shuffle_xor(s, 8);
+            const float f = m[r] > NEG ? exp2(m[r] - mn) : 0.0f;
+            l[r] = l[r] * f + s;
+            m[r] = mn;
+QWEN35_NAX_UNROLL
+            for (short n = 0; n < NV; n++) { O[n][r * 2] *= f; O[n][r * 2 + 1] *= f; }
+        }
+QWEN35_NAX_UNROLL
+        for (short n = 0; n < NV; n++) {
+QWEN35_NAX_UNROLL
+            for (short i = 0; i < 16; i++) cc[i] = O[n][i >> 2][i & 3];
+QWEN35_NAX_UNROLL
+            for (short ik = 0; ik < 2; ik++) {
+QWEN35_NAX_UNROLL
+                for (short r = 0; r < 2; r++) {
+                    device const float *vr = vp + (uint)(ik * 16 + r * 8) * DP + n * 32;
+                    const float4 y0 = qwen4_vis_load4(vr);
+                    const float4 y1 = (uint)(n * 32 + 16) < DP ? qwen4_vis_load4(vr + 16) : float4(0.0f);
+QWEN35_NAX_UNROLL
+                    for (short i = 0; i < 4; i++) { ca[r * 4 + i] = p[r * 2 + ik][i]; cb[r * 8 + i] = y0[i]; cb[r * 8 + 4 + i] = y1[i]; }
+                }
+                op.run(ca, cb, cc);
+            }
+QWEN35_NAX_UNROLL
+            for (short i = 0; i < 16; i++) O[n][i >> 2][i & 3] = cc[i];
+        }
+    }
+QWEN35_NAX_UNROLL
+    for (short i = 0; i < 16; i++) {
+        const uint row = row0 + (uint)(c.y + (i >> 3) * 8);
+        const uint col = (uint)(c.x + (i & 1) + ((i >> 1) & 1) * 8 + ((i >> 2) & 1) * 16);
+        if (row >= N) continue;
+QWEN35_NAX_UNROLL
+        for (short n = 0; n < NV; n++) {
+            const uint d = (uint)n * 32u + col;
+            if (d < D) out[((uint64_t)row * args.n_head + head) * D + d] = O[n][i >> 2][i & 3] / l[i >> 3];
+        }
+    }
+}
+
+/* out [rows][n_out] = x [rows][n_in] times the F16 matrix w [n_out][n_in], in
+ * fp32: one simdgroup per 16 rows and 32 outputs. */
+struct ds4_metal_args_qwen4_vis_mm { uint32_t rows, n_in, n_out, pad; };
+kernel void kernel_qwen4_vis_mm_nax(
+        constant ds4_metal_args_qwen4_vis_mm & args,
+        device const half  *w,
+        device const float *x,
+        device float       *out,
+        uint2 tg [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row0 = tg.x * 16u, out0 = tg.y * 32u, C = args.n_in;
+    if (row0 >= args.rows || out0 >= args.n_out) return;
+    const short2 c = qwen4_vis_coord(lane);
+    constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto ca = op.get_left_input_cooperative_tensor<float, half, float>();
+    auto cb = op.get_right_input_cooperative_tensor<float, half, float>();
+    auto cc = op.get_destination_cooperative_tensor<decltype(ca), decltype(cb), float>();
+QWEN35_NAX_UNROLL
+    for (short i = 0; i < 16; i++) cc[i] = 0.0f;
+    /* rows and outputs past the end read the last one; what comes of them is not written */
+    device const float *x0 = x + (uint64_t)min(row0 + (uint)c.y, args.rows - 1u) * C + c.x;
+    device const float *x1 = x + (uint64_t)min(row0 + (uint)c.y + 8u, args.rows - 1u) * C + c.x;
+    device const half *w0 = w + (uint64_t)out0 * C + c.y;
+    uint at[8];
+QWEN35_NAX_UNROLL
+    for (short i = 0; i < 8; i++) {
+        at[i] = min((uint)(c.x + (i & 1) + ((i >> 1) & 1) * 8 + (i >> 2) * 16), args.n_out - 1u - out0) * C;
+    }
+    for (uint k = 0; k < C; k += 16u) {
+        const float4 a0 = qwen4_vis_load4(x0 + k), a1 = qwen4_vis_load4(x1 + k);
+QWEN35_NAX_UNROLL
+        for (short i = 0; i < 4; i++) { ca[i] = a0[i]; ca[4 + i] = a1[i]; }
+QWEN35_NAX_UNROLL
+        for (short i = 0; i < 8; i++) { cb[i] = w0[at[i] + k]; cb[8 + i] = w0[at[i] + k + 8u]; }
+        op.run(ca, cb, cc);
+    }
+QWEN35_NAX_UNROLL
+    for (short i = 0; i < 16; i++) {
+        const uint row = row0 + (uint)(c.y + (i >> 3) * 8);
+        const uint o = out0 + (uint)(c.x + (i & 1) + ((i >> 1) & 1) * 8 + ((i >> 2) & 1) * 16);
+        if (row < args.rows && o < args.n_out) out[(uint64_t)row * args.n_out + o] = cc[i];
+    }
+}
+#endif
+
 /* x += add + bias */
 kernel void kernel_qwen4_vis_bias_residual(
         constant ds4_metal_args_qwen4_vis & args,
