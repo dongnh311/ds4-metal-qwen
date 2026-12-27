@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B in production
 
 What runs behind the local AI-Gateway, why each setting is there, and what is
-still open. State of 2026-12-26. Update this file with every change to the row;
+still open. State of 2026-12-27. Update this file with every change to the row;
 [DEPLOY_AI_GATEWAY.md](DEPLOY_AI_GATEWAY.md) is how to make one.
 
 ## State
@@ -10,13 +10,13 @@ still open. State of 2026-12-26. Update this file with every change to the row;
 | --- | --- |
 | Registry row | `unsloth--Qwen4-35B-A3B-UD-Q4_K_M`, port 18087 (Qwen3.8 is on 18086; the gateway on 8090) |
 | Model | **UD-Q4_K_M**. UD-Q5_K_XL was tried and dropped, see below: do not download it again |
-| Installed build | `prod/qwen4-bias-redraw-20261226` (`85753474`), since 21:02 |
-| DFlash2 drafter | **on** |
+| Installed build | `prod/qwen4-shared-noise-20261227` (`5506b991`), since 2026-12-27 09:09 |
+| DFlash2 drafter | **on**, `vi-code-tools` since the same deploy |
 | Metal gate | off, the default of the installed build, and `DS4_QWEN4_SPEC_GATE=0` stays in the row for older ones: it relies on memory visibility that the Metal specification does not promise |
 | Qwen3.8 on this build | not run yet, see Open |
 
-**No earlier build may run with the drafter on**: all of them draw the token
-after a sampled block twice (see Open, 0).
+**No build before `prod/qwen4-bias-redraw-20261226` may run with the drafter
+on**: all of them draw the token after a sampled block twice (see Open, 0).
 
 **Do not go back to `prod/qwen4-dflash2-20261225` (`fcf31f7d`) with the drafter
 on.** That build replays the whole conversation at most tool calls (10 s and
@@ -34,7 +34,7 @@ DS4_QWEN4_KV_GROW=1 DS4_QWEN4_KV_Q4=0 DS4_QWEN4_VISION_REWIND=1 DS4_QWEN4_PLD=1 
 DS4_QWEN4_DFLASH_VOCAB=qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-draft-vocab.txt DS4_QWEN4_SPEC_GATE=0 \
 ds4-server --metal -m qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
   -c 262144 --prefill-chunk 8192 \
-  --mtp --mtp-model qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-vi-code-Q8_0.gguf \
+  --mtp --mtp-model qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-vi-code-tools-Q8_0.gguf \
   --mtp-timing --think-budget 4096 \
   --kv-disk-dir ~/.local/share/ai-gateway/ds4-kv-cache-qwen4-35b --kv-disk-space-mb 32768 \
   --kv-cache-cold-max-tokens 262144 --kv-cache-min-tokens 4096 --rewind-point-min-tokens 512 \
@@ -48,10 +48,11 @@ without the two, the built-in MTP layer drafts.
 
 | File | sha256 |
 | --- | --- |
-| `Qwen4-35B-A3B-DFlash2-vi-code-Q8_0.gguf` | `a128e77ceda299cd2686a2f6cc7a75e8ca7882331cc1a97fc563c18b6f066470` |
+| `Qwen4-35B-A3B-DFlash2-vi-code-tools-Q8_0.gguf` | `307cffd1fad8fea25c1a669ae8568b25540a4c7dc4dd0f2290b525e8c2125f34` |
+| `Qwen4-35B-A3B-DFlash2-vi-code-Q8_0.gguf` (the one before, for a rollback) | `a128e77ceda299cd2686a2f6cc7a75e8ca7882331cc1a97fc563c18b6f066470` |
 | `Qwen4-35B-A3B-DFlash2-draft-vocab.txt` | `e433994324cb670e1e870769fa36c5831bd2ddff66404f98382670abd65e79f3` |
 
-Both are in the public Hugging Face repository
+All are in the public Hugging Face repository
 `dongnhdev/Qwen4-35B-A3B-DFlash2-vi-code-GGUF`, with the safetensors.
 
 Settings that look removable and are not:
@@ -95,6 +96,27 @@ gateway with other work on the machine. Real tool traffic made 68 to 72 t/s with
 the MTP layer. (The message of `03bb541b` says 40 and 194: those were divided by
 the client's time, which misses calls that arrive in one piece. Read decode
 speed from the server's log.)
+
+The deploy of 2026-12-27, both parts measured on their own at the live settings
+with the bans. `vi-code-tools` against `vi-code`: tool turns 88 to 102 t/s, the
+rest within the noise. Drafting with the verify's noise, paired runs that give
+the same text either way:
+
+| Text | t/s | Change (se) |
+| --- | --- | --- |
+| Thinking: chat | 104.0 to 106.6 | +2.5% (0.8) |
+| Thinking: programming | 116.0 to 119.1 | +2.2% (1.2) |
+| Thinking: long text, 6 texts | 110.7 to 118.5 | +7.0% (3.6) |
+| Tool turns | 90.3 to 94.9 | +5.6% (2.3) |
+| Vietnamese, 0.7 | 94.7 to 95.1 | +0.6% (1.1) |
+| English, 0.7 | 138.0 to 139.9 | +1.5% (1.2) |
+| Code, 0.7 | 156.6 to 159.4 | +2.0% (1.0) |
+
+Through the gateway after the deploy: eight tool turns at 12K tokens of context
+89 to 104 t/s, no replay; one answer each in Vietnamese 110, code 165. The full
+evaluation has not been repeated: the greedy text of the three smokes is the same
+as before, and sampled text comes from the same distribution
+(`tests/test_sampling.c`).
 
 ## UD-Q5_K_XL: tried on 2026-12-26, not worth it
 
@@ -151,6 +173,13 @@ nearly tied; that is rounding, not a fault.
   in every request; the evaluations and smokes sent none, and so missed a fault
   that every live turn had (see "The redraw fault"). Take the list from
   `~/.local/mlx-server/lang-bias/`, or run `tests/test_qwen4_bias_spec.py`.
+- **Compare drafting changes by equal texts, with `DS4_QWEN4_KV_Q4=0`.** Speed
+  from one text to the next varies more than most gains. Now and then a text
+  parts although only the draft changed: the logits jump by some tenths for a
+  difference in the last bits, without a drafter too. On the F16 cache that is
+  about one text in a hundred, on the 4-bit default one in ten.
+- **Repeated lines are not a loop.** Code repeats lines; judge with the gateway's
+  `guards.loop_confirmed`.
 - **`ds4-eval` never loads a drafter.** Evaluate it through the server.
 - **Two test servers must not share a `--kv-disk-dir`.**
 - `kill -0` succeeds on a gateway child that has exited; read `ps -o stat=` and
@@ -158,7 +187,7 @@ nearly tied; that is rounding, not a fault.
 
 ## Open
 
-0. **The redraw fault: fixed in the installed build; whether the loops are gone
+0. **The redraw fault: fixed since `prod/qwen4-bias-redraw-20261226`; whether the loops are gone
    is open.** Every build with the drafter up to `prod/qwen4-q5-20261226` had it.
    A sampled block ends at the token its verify drew outside the draft, and that token has to be the next one. For a request with
    a `logit_bias` the server drew the position again, which gives every drafted
@@ -180,7 +209,7 @@ nearly tied; that is rounding, not a fault.
    the cause is another one. Speed is unchanged (92.8 against 89.9 t/s over
    those turns).
 1. Smoke Qwen3.8 on the installed build. Every ds4 row shares the binary, and
-   none of the deploys of 2026-12-26 ran it, for want of memory. What reaches it:
+   none of the deploys of 2026-12-26 and 27 ran it, for want of memory. What reaches it:
    one more row of logits, polling waits that end after 100 ms, and a pure ban
    list that is applied by drawing first and masking only after a hit.
 2. Qwen3.8's full regression gate (`speed-bench/qwen-regression`) has not run
@@ -193,7 +222,12 @@ nearly tied; that is rounding, not a fault.
 
 ## Rollback
 
-An earlier build has the redraw fault with the drafter on, so take the drafter
+The deploy of 2026-12-27: `DS4_QWEN4_SHARED_NOISE=0` in the row takes back how
+tokens are drawn, `vi-code` as `--mtp-model` the drafter; or
+`./deploy-ai-gateway.sh install prod/qwen4-bias-redraw-20261226` with the row from
+`runtime-registry.json.bak-prod-qwen4-shared-noise-20261227`.
+
+A build before that has the redraw fault with the drafter on, so take the drafter
 off with it: `./deploy-ai-gateway.sh install prod/qwen4-q5-20261226`.
 
 The drafter off, on any build: take `--mtp-model` and
