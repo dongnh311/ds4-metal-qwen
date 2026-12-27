@@ -10,9 +10,9 @@ still open. State of 2026-12-27. Update this file with every change to the row;
 | --- | --- |
 | Registry row | `unsloth--Qwen4-35B-A3B-UD-Q4_K_M`, port 18087 (Qwen3.8 is on 18086; the gateway on 8090) |
 | Model | **UD-Q4_K_M**. UD-Q5_K_XL was tried and dropped, see below: do not download it again |
-| Installed build | `prod/qwen4-vision-speed-20261227` (`5cab59d9`), since 2026-12-27 13:55 |
+| Installed build | `prod/qwen4-tool-images-20261227` (`413fde1d`), since 2026-12-27 15:23 |
 | DFlash2 drafter | **on**, `vi-code-tools` since 2026-12-27 |
-| Images | up to 2048 tokens each (about 2 MP), see Vision |
+| Images | up to 2048 tokens each (about 2 MP); also those tools return (`"tool_images": true`), see Vision |
 | Metal gate | off, the default of the installed build, and `DS4_QWEN4_SPEC_GATE=0` stays in the row for older ones: it relies on memory visibility that the Metal specification does not promise |
 | Qwen3.8 on this build | not run yet, see Open |
 
@@ -255,7 +255,8 @@ nearly tied; that is rounding, not a fault.
    one more row of logits, polling waits that end after 100 ms, and a pure ban
    list that is applied by drawing first and masking only after a hit; since
    `prod/qwen4-vision-speed-20261227` also the image encoder (its mmproj was
-   checked alone: same output, 5.6 to 1.24 s at 1024 tokens).
+   checked alone: same output, 5.6 to 1.24 s at 1024 tokens). Its row has no
+   `"tool_images": true` yet: add it once a picture in a tool message is read there.
 2. Qwen3.8's full regression gate (`speed-bench/qwen-regression`) has not run
    against this work, only its smokes on `fcf31f7d`, identical to the build
    before. Both need about 43 GB: only when the owner says the machine is free.
