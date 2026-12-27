@@ -2453,7 +2453,9 @@ static bool parse_messages(const char **p, chat_msgs *msgs) {
         (*p)++;
         if (!msg.role) msg.role = xstrdup("user");
         if (!msg.content) msg.content = xstrdup("");
-        if (msg.images.len && strcmp(msg.role, "user")) goto fail;
+        /* A tool can return a picture; the other two doors take one there too. */
+        if (msg.images.len && strcmp(msg.role, "user") &&
+            strcmp(msg.role, "tool") && strcmp(msg.role, "function")) goto fail;
         chat_msgs_push(msgs, msg);
         memset(&msg, 0, sizeof(msg));
         json_ws(p);
@@ -26648,6 +26650,37 @@ static void test_openai_inline_image_content(void) {
     buf_free(&json);
 }
 
+/* A picture that a tool returned stays inside the tool response, in its place;
+ * an assistant or system message still cannot hold one. */
+static void test_openai_tool_image_content(void) {
+    const char *roles[] = {"tool", "function", "assistant", "system"};
+    for (size_t i = 0; i < sizeof(roles) / sizeof(roles[0]); i++) {
+        buf json = {0};
+        buf_puts(&json, "[{\"role\":\"");
+        buf_puts(&json, roles[i]);
+        buf_puts(&json,
+            "\",\"tool_call_id\":\"c1\",\"content\":[{\"type\":\"text\",\"text\":\"before\"},"
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,");
+        buf_puts(&json, test_inline_png_base64);
+        buf_puts(&json, "\"}},{\"type\":\"text\",\"text\":\"after\"}]}]");
+        const char *p = json.ptr;
+        chat_msgs msgs = {0};
+        TEST_ASSERT(parse_messages(&p, &msgs) == (i < 2));
+        if (i < 2) {
+            TEST_ASSERT(msgs.len == 1 && msgs.v[0].images.len == 1);
+            buf out = {0};
+            append_qwen_tool_response(&out, msgs.v[0].content, strlen(msgs.v[0].content));
+            const char *open = strstr(out.ptr, "<tool_response>\nbefore");
+            const char *marker = strstr(out.ptr, msgs.v[0].images.v[0].marker);
+            const char *close = strstr(out.ptr, "after\n</tool_response>");
+            TEST_ASSERT(open && marker && close && open < marker && marker < close);
+            buf_free(&out);
+        }
+        chat_msgs_free(&msgs);
+        buf_free(&json);
+    }
+}
+
 static void test_http_image_paths_and_urls_are_rejected(void) {
     const char *cases[] = {
         "[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\","
@@ -27863,6 +27896,7 @@ static void ds4_server_unit_tests_run(void) {
     test_thinking_canonical_with_tools_preserves_reasoning();
     test_thinking_canonical_non_thinking_mode_noop();
     test_openai_inline_image_content();
+    test_openai_tool_image_content();
     test_http_image_paths_and_urls_are_rejected();
     test_anthropic_inline_image_content();
     test_responses_inline_image_content();

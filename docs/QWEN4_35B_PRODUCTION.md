@@ -151,8 +151,14 @@ ds4 decodes PNG and JPEG and lays see-through pixels on white, as
 `qwen_vl_utils` does; until `prod/qwen4-vision-alpha-20261227` it showed the
 hidden colour, mostly black, and black text on it was gone. The gateway converts
 WebP, GIF, HEIC and the PNGs ds4 refuses (16-bit, interlaced) before they get
-here, and passes on the images tools return (Claude Code reading a picture). A
-request holds at most 16 images; the gateway keeps the newest.
+here. It sends at most 16 images of a conversation, the newest (ds4 itself takes
+256).
+
+An image that a tool returned (Claude Code reading a picture) goes inside
+`<tool_response>`, as in the model's own template. The chat endpoint takes it
+there since `prod/qwen4-tool-images-20261227`; an older build answers 400 to the
+whole request, so the gateway sends one only to a row with `"tool_images": true`
+in its capabilities. Take that out of the row before going back to an older build.
 
 ## UD-Q5_K_XL: tried on 2026-12-26, not worth it
 
@@ -260,8 +266,12 @@ nearly tied; that is rounding, not a fault.
 
 ## Rollback
 
-The see-through deploy (2026-12-27, second of the day) changed only how PNGs with
-an alpha channel are decoded, for every model, and no setting:
+The tool-image deploy (2026-12-27, third of the day): take `"tool_images": true`
+out of the row's capabilities first, then
+`./deploy-ai-gateway.sh install prod/qwen4-vision-alpha-20261227`.
+
+The see-through deploy (the second) changed only how PNGs with an alpha channel
+are decoded, for every model, and no setting:
 `./deploy-ai-gateway.sh install prod/qwen4-vision-speed-20261227`.
 
 The vision deploy (2026-12-27 13:55): drop `DS4_QWEN4_IMAGE_MAX_TOKENS` for the
