@@ -1,6 +1,7 @@
 #include "ds4_image.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int hex_fingerprint(const uint8_t *fp, char *out, size_t cap) {
@@ -73,6 +74,51 @@ static int check_jpeg_sos_rejected(uint8_t ss, uint8_t se) {
     return 1;
 }
 
+/* The Qwen resize of a w x h test pattern, hashed as 8-bit rows.  The expected
+ * hashes are of Pillow's Image.resize((W, H), BICUBIC) of the same pattern; the
+ * one-pass float resize this replaced was up to 17 levels off at sharp edges. */
+static int check_qwen_resize(uint32_t w, uint32_t h, uint32_t min_tokens, uint32_t max_tokens,
+                             uint32_t W, uint32_t H, uint64_t expected) {
+    ds4_image image = { .width = w, .height = h, .rgb = malloc((size_t)w * h * 3) };
+    ds4_image_patches out;
+    char error[160] = {0};
+    uint8_t *rows = malloc((size_t)W * H * 3);
+    int ok = image.rgb && rows;
+    for (uint32_t y = 0; ok && y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            const uint32_t v = x * 2654435761u + y * 40503u * 65537u + ((x / 5 + y / 7) & 1u) * 0x9E3779B9u;
+            uint8_t *px = image.rgb + ((size_t)y * w + x) * 3;
+            px[0] = (x / 3 + y / 4) % 2 ? 255 : 0;
+            px[1] = (uint8_t)(v >> 13);
+            px[2] = (uint8_t)(v >> 21);
+        }
+    }
+    ok = ok && ds4_image_preprocess_qwen4(&out, &image, min_tokens, max_tokens, error, sizeof(error));
+    uint64_t hash = 1469598103934665603ull;
+    if (ok && out.content_width == W && out.content_height == H) {
+        const float *v = out.patches;
+        for (uint32_t i = 0; i < out.patch_count; i++) {
+            const uint32_t block = i / 4, blocks = W / 32;
+            const uint32_t py = (block / blocks * 2 + i % 4 / 2) * 16, px = (block % blocks * 2 + i % 2) * 16;
+            for (uint32_t c = 0; c < 3; c++) {
+                for (uint32_t k = 0; k < 256; k++) {
+                    rows[((size_t)(py + k / 16) * W + px + k % 16) * 3 + c] = (uint8_t)((*v++ * 0.5f + 0.5f) * 255.0f + 0.5f);
+                }
+            }
+        }
+        for (size_t i = 0; i < (size_t)W * H * 3; i++) hash = (hash ^ rows[i]) * 1099511628211ull;
+    }
+    if (hash != expected) {
+        fprintf(stderr, "Qwen resize %ux%u -> %ux%u: %ux%u hash %016llx, expected %016llx %s\n", w, h, W, H,
+                ok ? out.content_width : 0, ok ? out.content_height : 0,
+                (unsigned long long)hash, (unsigned long long)expected, error);
+    }
+    if (ok) ds4_image_patches_free(&out);
+    free(image.rgb);
+    free(rows);
+    return hash == expected;
+}
+
 int main(void) {
     /* 24x16 grayscale progressive JPEG. Unpatched Iris yields different
      * pixels; patched decode matches libjpeg-turbo djpeg bit-exactly. */
@@ -93,5 +139,9 @@ int main(void) {
         return 1;
     /* DC scans must have Se == 0. */
     if (!check_jpeg_sos_rejected(0, 5)) return 1;
+    if (!check_qwen_resize(300, 200, 1, 1024, 288, 192, 0xed185030d23e2ac1ull) ||
+        !check_qwen_resize(90, 120, 64, 1024, 224, 320, 0xc3ddfef35ff02f8eull) ||
+        !check_qwen_resize(333, 100, 64, 1024, 480, 160, 0x9191c1254e83590eull) ||
+        !check_qwen_resize(700, 500, 16, 64, 288, 192, 0xdf7be110070e329dull)) return 1;
     return 0;
 }

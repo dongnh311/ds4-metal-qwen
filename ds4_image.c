@@ -488,6 +488,126 @@ static void ds4_resize_rgb_bicubic(
     }
 }
 
+/* The bicubic resize of the Qwen image processors (Pillow's, a = -0.5): the
+ * rows first, then the columns, both in fixed point and with what is between
+ * them rounded and clipped to 8 bits.  Doing both at once in floating point
+ * gives other pixels at sharp edges, and so do rounding and clipping just once. */
+typedef struct { uint32_t first, count; } ds4_resize_span;
+typedef struct {
+    const uint8_t *src;
+    uint8_t *mid;                       /* [src_height][dst_width][3] */
+    float *dst;
+    const ds4_resize_span *span_x, *span_y;
+    const int32_t *weight_x, *weight_y; /* [dst][taps] */
+    uint32_t taps_x, taps_y, src_width, dst_width;
+    uint32_t first, end;
+    bool columns;
+} ds4_resize_pass;
+
+enum { DS4_RESIZE_BITS = 22 };
+
+static float ds4_resize_level(int32_t sum) {
+    sum >>= DS4_RESIZE_BITS;
+    return (float)(sum < 0 ? 0 : sum > 255 ? 255 : sum);
+}
+
+static void *ds4_resize_pass_rows(void *context) {
+    const ds4_resize_pass *p = context;
+    const uint32_t W = p->dst_width;
+    for (uint32_t y = p->first; y < p->end; y++) {
+        for (uint32_t x = 0; x < W; x++) {
+            int32_t sum[3];
+            sum[0] = sum[1] = sum[2] = 1 << (DS4_RESIZE_BITS - 1);
+            const ds4_resize_span span = p->columns ? p->span_y[y] : p->span_x[x];
+            const int32_t *weight = p->columns ? p->weight_y + (size_t)y * p->taps_y
+                                               : p->weight_x + (size_t)x * p->taps_x;
+            const uint8_t *pixel = p->columns ? p->mid + ((size_t)span.first * W + x) * 3
+                                              : p->src + ((size_t)y * p->src_width + span.first) * 3;
+            const size_t step = p->columns ? (size_t)W * 3 : 3;
+            for (uint32_t i = 0; i < span.count; i++, pixel += step) {
+                for (unsigned c = 0; c < 3; c++) sum[c] += pixel[c] * weight[i];
+            }
+            for (unsigned c = 0; c < 3; c++) {
+                const float level = ds4_resize_level(sum[c]);
+                if (p->columns) p->dst[((size_t)y * W + x) * 3 + c] = level;
+                else p->mid[((size_t)y * W + x) * 3 + c] = (uint8_t)level;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* spans and weights of one axis; NULL when out of memory */
+static int32_t *ds4_resize_axis(uint32_t src, uint32_t dst, uint32_t *taps, ds4_resize_span **spans) {
+    const double scale = (double)src / dst, widened = scale > 1.0 ? scale : 1.0, support = 2.0 * widened;
+    const uint32_t cap = (uint32_t)ceil(support) * 2u + 1u;
+    int32_t *weights = calloc((size_t)dst * cap, sizeof(*weights));
+    double *w = malloc(cap * sizeof(*w));
+    *spans = malloc((size_t)dst * sizeof(**spans));
+    if (!weights || !w || !*spans) {
+        free(weights); free(w); free(*spans);
+        *spans = NULL;
+        return NULL;
+    }
+    for (uint32_t i = 0; i < dst; i++) {
+        const double center = (i + 0.5) * scale;
+        int first = (int)(center - support + 0.5), end = (int)(center + support + 0.5);
+        if (first < 0) first = 0;
+        if (end > (int)src) end = (int)src;
+        double total = 0.0;
+        for (int j = first; j < end; j++) total += w[j - first] = ds4_cubic((j - center + 0.5) / widened, -0.5);
+        for (int j = first; j < end; j++) {
+            const double x = w[j - first] / total * (1 << DS4_RESIZE_BITS);
+            weights[(size_t)i * cap + (size_t)(j - first)] = (int32_t)(x < 0.0 ? x - 0.5 : x + 0.5);
+        }
+        (*spans)[i] = (ds4_resize_span){ (uint32_t)first, (uint32_t)(end - first) };
+    }
+    free(w);
+    *taps = cap;
+    return weights;
+}
+
+static void ds4_resize_run(const ds4_resize_pass *pass, uint32_t rows) {
+    enum { MAX_WORKERS = 8 };
+    ds4_resize_pass part[MAX_WORKERS];
+    pthread_t threads[MAX_WORKERS];
+    const uint64_t wanted = (uint64_t)rows * pass->dst_width / 65536u + 1u;
+    uint32_t workers = wanted < MAX_WORKERS ? (uint32_t)wanted : MAX_WORKERS, started = 0;
+    if (workers > rows) workers = rows;
+    for (; started + 1u < workers; started++) {
+        part[started] = *pass;
+        part[started].first = (uint32_t)((uint64_t)rows * started / workers);
+        part[started].end = (uint32_t)((uint64_t)rows * (started + 1u) / workers);
+        if (pthread_create(&threads[started], NULL, ds4_resize_pass_rows, &part[started])) break;
+    }
+    ds4_resize_pass rest = *pass;
+    rest.first = (uint32_t)((uint64_t)rows * started / workers);
+    rest.end = rows;
+    ds4_resize_pass_rows(&rest);
+    for (uint32_t i = 0; i < started; i++) {
+        if (pthread_join(threads[i], NULL)) abort();
+    }
+}
+
+static int ds4_resize_rgb_bicubic_8bit(const uint8_t *src, uint32_t src_width, uint32_t src_height,
+                                       float *dst, uint32_t dst_width, uint32_t dst_height) {
+    ds4_resize_span *span_x = NULL, *span_y = NULL;
+    ds4_resize_pass pass = { .src = src, .dst = dst, .src_width = src_width, .dst_width = dst_width };
+    int32_t *weight_x = ds4_resize_axis(src_width, dst_width, &pass.taps_x, &span_x);
+    int32_t *weight_y = ds4_resize_axis(src_height, dst_height, &pass.taps_y, &span_y);
+    pass.mid = malloc((size_t)src_height * dst_width * 3);
+    const int ok = weight_x && weight_y && pass.mid;
+    if (ok) {
+        pass.weight_x = weight_x; pass.span_x = span_x;
+        pass.weight_y = weight_y; pass.span_y = span_y;
+        ds4_resize_run(&pass, src_height);
+        pass.columns = true;
+        ds4_resize_run(&pass, dst_height);
+    }
+    free(weight_x); free(weight_y); free(span_x); free(span_y); free(pass.mid);
+    return ok;
+}
+
 int ds4_image_preprocess_glm53(
         ds4_image_patches *out,
         const ds4_image *image,
@@ -656,9 +776,11 @@ int ds4_image_preprocess_qwen4(
     }
     if (target_width == image->width && target_height == image->height) {
         for (size_t i = 0; i < (size_t)target_height * target_width * 3; i++) canvas[i] = image->rgb[i];
-    } else {
-        ds4_resize_rgb_bicubic(image->rgb, image->width, image->height,
-                               canvas, target_width, target_height, target_width);
+    } else if (!ds4_resize_rgb_bicubic_8bit(image->rgb, image->width, image->height,
+                                            canvas, target_width, target_height)) {
+        free(canvas);
+        ds4_image_error(error, error_cap, "unable to allocate resized image");
+        return 0;
     }
     for (size_t i = 0; i < (size_t)target_height * target_width * 3; i++) {
         canvas[i] = (canvas[i] / 255.0f - 0.5f) / 0.5f;

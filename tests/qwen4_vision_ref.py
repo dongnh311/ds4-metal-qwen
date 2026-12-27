@@ -5,9 +5,12 @@ Also report GGUF-versus-original HF quantization quality separately. The default
 0.99 threshold gates implementation parity; quality retains the same threshold
 but does not fail execution unless --require-quality is supplied.
 Requires numpy, torch, torchvision, pillow, safetensors, transformers with
-qwen4_exp support, and gguf. Repeat --image to evaluate a suite in one process.
+qwen4_exp and qwen4_moe support, and gguf. Repeat --image to evaluate a suite in
+one process. Without the safetensors in the snapshot (config.json is enough) only
+execution is compared.
 """
 import argparse
+import glob
 import hashlib
 import importlib.metadata
 import json
@@ -31,11 +34,14 @@ def sha256_file(path):
 def load_hf_model(snapshot, mmproj=None):
     from safetensors import safe_open
     from transformers import AutoConfig
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
 
     cfg = AutoConfig.from_pretrained(snapshot).vision_config
-    cfg._attn_implementation = "eager"
-    model = Qwen4ExpVisionModel(cfg).float().eval()
+    if cfg.model_type == "qwen4_moe_vision":
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeVisionModel as VisionModel
+    else:
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel as VisionModel
+    cfg._attn_implementation = "sdpa"
+    model = VisionModel(cfg).float().eval()
     if mmproj is not None:
         state = gguf_state(model, mmproj)
     else:
@@ -57,11 +63,11 @@ def load_hf_model(snapshot, mmproj=None):
 def hf_embeddings(snapshot, image_path, min_tokens, max_tokens, model=None):
     import torch
     from PIL import Image
-    from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil as Qwen2VLImageProcessor
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
 
     if model is None:
         model = load_hf_model(snapshot)
-    ip = Qwen2VLImageProcessor(min_pixels=min_tokens * 32 * 32, max_pixels=max_tokens * 32 * 32,
+    ip = Qwen2VLImageProcessor(size={"shortest_edge": min_tokens * 32 * 32, "longest_edge": max_tokens * 32 * 32},
                                patch_size=16, merge_size=2, temporal_patch_size=2,
                                image_mean=[0.5] * 3, image_std=[0.5] * 3)
     img = Image.open(image_path).convert("RGB")
@@ -161,7 +167,10 @@ def main():
         ap.error("--out requires exactly one image")
     if not 0 < args.min_cos <= 1 or not 0 < args.min_tokens <= args.max_tokens:
         ap.error("invalid cosine threshold or token limits")
-    original_model = load_hf_model(args.snapshot)
+    has_original = bool(glob.glob(os.path.join(args.snapshot, "*.safetensors")))
+    if args.require_quality and not has_original:
+        ap.error("--require-quality needs the snapshot's safetensors")
+    original_model = load_hf_model(args.snapshot) if has_original else None
     gguf_model = load_hf_model(args.snapshot, args.mmproj)
     results = []
     with tempfile.TemporaryDirectory(prefix="qwen4-vision-") as directory:
@@ -171,13 +180,14 @@ def main():
                                           args.min_tokens, args.max_tokens)
             quant, quant_grid = hf_embeddings(args.snapshot, image_path, args.min_tokens,
                                               args.max_tokens, gguf_model)
-            original, original_grid = hf_embeddings(args.snapshot, image_path, args.min_tokens,
-                                                    args.max_tokens, original_model)
             result = {"image": image_path, "image_sha256": sha256_file(image_path),
                       "grid": grid, "shape": list(actual.shape),
-                      "implementation": compare(actual, quant, grid, quant_grid, args.min_cos),
-                      "quantization_quality": compare(quant, original, quant_grid, original_grid, args.min_cos),
-                      "gpu_vs_original": compare(actual, original, grid, original_grid, args.min_cos)}
+                      "implementation": compare(actual, quant, grid, quant_grid, args.min_cos)}
+            if has_original:
+                original, original_grid = hf_embeddings(args.snapshot, image_path, args.min_tokens,
+                                                        args.max_tokens, original_model)
+                result["quantization_quality"] = compare(quant, original, quant_grid, original_grid, args.min_cos)
+                result["gpu_vs_original"] = compare(actual, original, grid, original_grid, args.min_cos)
             results.append(result)
             print(json.dumps(result), flush=True)
     report = {"snapshot": args.snapshot, "mmproj": args.mmproj,
