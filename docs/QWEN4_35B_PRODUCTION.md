@@ -10,8 +10,9 @@ still open. State of 2026-12-27. Update this file with every change to the row;
 | --- | --- |
 | Registry row | `unsloth--Qwen4-35B-A3B-UD-Q4_K_M`, port 18087 (Qwen3.8 is on 18086; the gateway on 8090) |
 | Model | **UD-Q4_K_M**. UD-Q5_K_XL was tried and dropped, see below: do not download it again |
-| Installed build | `prod/qwen4-shared-noise-20261227` (`5506b991`), since 2026-12-27 09:09 |
-| DFlash2 drafter | **on**, `vi-code-tools` since the same deploy |
+| Installed build | `prod/qwen4-vision-speed-20261227` (`5cab59d9`), since 2026-12-27 13:55 |
+| DFlash2 drafter | **on**, `vi-code-tools` since 2026-12-27 |
+| Images | up to 2048 tokens each (about 2 MP), see Vision |
 | Metal gate | off, the default of the installed build, and `DS4_QWEN4_SPEC_GATE=0` stays in the row for older ones: it relies on memory visibility that the Metal specification does not promise |
 | Qwen3.8 on this build | not run yet, see Open |
 
@@ -30,7 +31,7 @@ Paths below are relative to `~/.local/share/ai-gateway/ds4-models/`.
 ```sh
 DS4_METAL_DISABLE_QUEUE_KEEPALIVE=1 DS4_QWEN4_PLE_PREFETCH_FULL=0 \
 DS4_QWEN4_MTP_DRAFT_VOCAB=Qwen3.8-Flash-Next-draft-vocab-vi-en-code-64k.txt \
-DS4_QWEN4_KV_GROW=1 DS4_QWEN4_KV_Q4=0 DS4_QWEN4_VISION_REWIND=1 DS4_QWEN4_PLD=1 \
+DS4_QWEN4_KV_GROW=1 DS4_QWEN4_KV_Q4=0 DS4_QWEN4_VISION_REWIND=1 DS4_QWEN4_IMAGE_MAX_TOKENS=2048 DS4_QWEN4_PLD=1 \
 DS4_QWEN4_DFLASH_VOCAB=qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-draft-vocab.txt DS4_QWEN4_SPEC_GATE=0 \
 ds4-server --metal -m qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
   -c 262144 --prefill-chunk 8192 \
@@ -117,6 +118,37 @@ Through the gateway after the deploy: eight tool turns at 12K tokens of context
 evaluation has not been repeated: the greedy text of the three smokes is the same
 as before, and sampled text comes from the same distribution
 (`tests/test_sampling.c`).
+
+## Vision
+
+A token is 32x32 pixels. `DS4_QWEN4_IMAGE_MAX_TOKENS=2048` shrinks an image only
+above about 2 MP, so a full-HD screenshot keeps its size; the default of 1024
+halves its area and blurs small text. 120 fields of small text read from 20
+synthetic screenshots and pages (greedy, thinking off):
+
+| | 1024 | 2048 | 4096 |
+| --- | --- | --- | --- |
+| Full-HD code / table | 5/24, 24/24 | 19/24, 24/24 | not run |
+| Retina code / table | 14/24, 24/24 | 17/24, 24/24 | 23/24, 24/24 |
+| A4 page | 24/24 | 24/24 | not run |
+| Whole request, quiet machine | 2.7 s | 5.7 s | 17 s |
+
+At 2048 one retina code image got an empty answer, which is 6 of the 7 misses.
+The 30-fact image set makes 29/30 at 1024 and 2048 alike. A large image takes
+about 1000 more tokens of context than before.
+
+The encoder runs on the neural accelerators, in fp32: a 1024-token image went
+from 5.6 to 0.92 s, a 2025-token one from about 30 to 2.4 s, with the output of
+the plain kernels (`DS4_QWEN4_VISION_NAX=0`) to about 1e-5. The resize is the
+official processor's, within 2 levels. Its time follows what else the machine
+does: right after the deploy, with browsers and a virtual machine busy, one
+full-HD screenshot took 1.0 to 1.4 s at 1024 and 2.9 to 4.1 s at 2048, against
+6.1 to 7.7 s for the old kernels at 1024 in the same minutes, and a whole
+request through the gateway took 8 to 10 s. The same image in later turns is not
+encoded again.
+
+Only PNG and JPEG reach ds4: the gateway replaces WebP, GIF and HEIC with a line
+of text that says the route has no vision.
 
 ## UD-Q5_K_XL: tried on 2026-12-26, not worth it
 
@@ -211,7 +243,9 @@ nearly tied; that is rounding, not a fault.
 1. Smoke Qwen3.8 on the installed build. Every ds4 row shares the binary, and
    none of the deploys of 2026-12-26 and 27 ran it, for want of memory. What reaches it:
    one more row of logits, polling waits that end after 100 ms, and a pure ban
-   list that is applied by drawing first and masking only after a hit.
+   list that is applied by drawing first and masking only after a hit; since
+   `prod/qwen4-vision-speed-20261227` also the image encoder (its mmproj was
+   checked alone: same output, 5.6 to 1.24 s at 1024 tokens).
 2. Qwen3.8's full regression gate (`speed-bench/qwen-regression`) has not run
    against this work, only its smokes on `fcf31f7d`, identical to the build
    before. Both need about 43 GB: only when the owner says the machine is free.
@@ -222,7 +256,13 @@ nearly tied; that is rounding, not a fault.
 
 ## Rollback
 
-The deploy of 2026-12-27: `DS4_QWEN4_SHARED_NOISE=0` in the row takes back how
+The vision deploy (2026-12-27 13:55): drop `DS4_QWEN4_IMAGE_MAX_TOKENS` for the
+old image size, `DS4_QWEN4_VISION_NAX=0` for the old kernels (then drop the size
+too: they take about 30 s for 2048 tokens); or
+`./deploy-ai-gateway.sh install prod/qwen4-shared-noise-20261227` with the row from
+`runtime-registry.json.bak-prod-qwen4-vision-speed-20261227`.
+
+The drafting deploy of the same morning: `DS4_QWEN4_SHARED_NOISE=0` in the row takes back how
 tokens are drawn, `vi-code` as `--mtp-model` the drafter; or
 `./deploy-ai-gateway.sh install prod/qwen4-bias-redraw-20261226` with the row from
 `runtime-registry.json.bak-prod-qwen4-shared-noise-20261227`.
