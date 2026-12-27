@@ -147,8 +147,12 @@ full-HD screenshot took 1.0 to 1.4 s at 1024 and 2.9 to 4.1 s at 2048, against
 request through the gateway took 8 to 10 s. The same image in later turns is not
 encoded again.
 
-Only PNG and JPEG reach ds4: the gateway replaces WebP, GIF and HEIC with a line
-of text that says the route has no vision.
+ds4 decodes PNG and JPEG and lays see-through pixels on white, as
+`qwen_vl_utils` does; until `prod/qwen4-vision-alpha-20261227` it showed the
+hidden colour, mostly black, and black text on it was gone. The gateway converts
+WebP, GIF, HEIC and the PNGs ds4 refuses (16-bit, interlaced) before they get
+here, and passes on the images tools return (Claude Code reading a picture). A
+request holds at most 16 images; the gateway keeps the newest.
 
 ## UD-Q5_K_XL: tried on 2026-12-26, not worth it
 
@@ -255,6 +259,10 @@ nearly tied; that is rounding, not a fault.
    Vietnamese (about 120) is not. Q5_K_XL gained nothing, so expect little of it.
 
 ## Rollback
+
+The see-through deploy (2026-12-27, second of the day) changed only how PNGs with
+an alpha channel are decoded, for every model, and no setting:
+`./deploy-ai-gateway.sh install prod/qwen4-vision-speed-20261227`.
 
 The vision deploy (2026-12-27 13:55): drop `DS4_QWEN4_IMAGE_MAX_TOKENS` for the
 old image size, `DS4_QWEN4_VISION_NAX=0` for the old kernels (then drop the size

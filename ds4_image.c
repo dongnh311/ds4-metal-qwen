@@ -184,6 +184,9 @@ static int ds4_jpeg_orientation(const uint8_t *data, size_t len) {
     return 1;
 }
 
+/* RGB of a decoded image, turned upright.  What is see-through is laid on white
+ * (as qwen_vl_utils does, with Pillow's rounding): without that the hidden colour
+ * shows, mostly black, and black text on it is gone. */
 static int ds4_oriented_rgb(
         ds4_image *out,
         const uint8_t *pixels,
@@ -212,10 +215,11 @@ static int ds4_oriented_rgb(
             }
             const uint8_t *src = pixels + ((size_t)y * width + x) * channels;
             uint8_t *dst = rgb + ((size_t)oy * out_width + ox) * 3;
-            if (channels < 3) {
-                dst[0] = dst[1] = dst[2] = src[0];
-            } else {
-                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+            const uint32_t alpha = channels == 4 ? src[3] : channels == 2 ? src[1] : 255u;
+            for (uint32_t c = 0; c < 3; c++) {
+                const uint32_t level = src[channels < 3 ? 0 : c];
+                const uint32_t mixed = level * alpha + 255u * (255u - alpha) + 128u;
+                dst[c] = alpha == 255u ? (uint8_t)level : (uint8_t)((mixed + (mixed >> 8)) >> 8);
             }
         }
     }
