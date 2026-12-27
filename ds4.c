@@ -47578,16 +47578,16 @@ static int sample_top_p_min_p(
     return sample_from_top_k(ids, vals, n, temperature, top_p, min_p, rng);
 }
 
-/* Draw from the n > 0 highest logits, best first. */
-static int sample_from_top_k(const int *ids, const float *vals, int n, float temperature, float top_p, float min_p, uint64_t *rng) {
-    float probs[1024];
+/* How many of the n > 0 highest logits, best first, can be drawn, 0 if only the
+ * first.  probs: e^((logit - highest) / temperature); *kept their sum. */
+static int sample_filter_top_k(const float *vals, int n, float temperature, float top_p, float min_p, float *probs, float *kept) {
     const float max_logit = vals[0];
     float sum = 0.0f;
     for (int i = 0; i < n; i++) {
         probs[i] = expf((vals[i] - max_logit) / temperature);
         sum += probs[i];
     }
-    if (sum <= 0.0f || !isfinite(sum)) return ids[0];
+    if (sum <= 0.0f || !isfinite(sum)) return 0;
 
     const float min_prob = (probs[0] / sum) * min_p;
     float filtered_sum = 0.0f;
@@ -47599,6 +47599,14 @@ static int sample_from_top_k(const int *ids, const float *vals, int n, float tem
         filtered++;
         if (filtered_sum / sum >= top_p) break;
     }
+    *kept = filtered_sum;
+    return filtered;
+}
+
+/* Draw from the n > 0 highest logits, best first. */
+static int sample_from_top_k(const int *ids, const float *vals, int n, float temperature, float top_p, float min_p, uint64_t *rng) {
+    float probs[1024], filtered_sum = 0.0f;
+    const int filtered = sample_filter_top_k(vals, n, temperature, top_p, min_p, probs, &filtered_sum);
     if (filtered <= 0) return ids[0];
 
     float r = sample_rng_f32(rng) * filtered_sum;
@@ -47609,6 +47617,53 @@ static int sample_from_top_k(const int *ids, const float *vals, int n, float tem
     return ids[filtered - 1];
 }
 
+/* Gumbel noise of a token under one number of the generator. */
+static float sample_gumbel(uint64_t number, int token) {
+    uint64_t x = number + 0x9e3779b97f4a7c15ULL * ((uint64_t)(uint32_t)token + 1u);
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return (float)-log(-log(((double)(x >> 11) + 0.5) * 0x1p-53));
+}
+
+/* The same distribution as sample_from_top_k, drawn as the largest of log p +
+ * noise, the noise of a token being a function of the generator's next number.
+ * Who knows the generator knows the noise before the logits, so a drafter can
+ * guess what will be drawn and not just what is likely; what is drawn does not
+ * depend on the guess.  Takes one number whatever happens. */
+static int sample_from_top_k_noise(const int *ids, const float *vals, int n, float temperature, float top_p, float min_p, uint64_t *rng) {
+    float probs[1024], kept, high = 0.0f;
+    const uint64_t number = sample_rng_next(rng);
+    const int filtered = sample_filter_top_k(vals, n, temperature, top_p, min_p, probs, &kept);
+    int best = 0;
+    for (int i = 0; i < filtered; i++) {
+        const float v = (vals[i] - vals[0]) / temperature + sample_gumbel(number, ids[i]);
+        if (i == 0 || v > high) { high = v; best = i; }
+    }
+    return ids[best];
+}
+
+/* Whether sessions draw by noise: the model whose drafter makes use of it, and
+ * a request that keeps the likeliest top_k (DS4_QWEN4_SHARED_NOISE=0: never). */
+static bool sample_by_noise(float temperature, int top_k) {
+    static int on = -1;
+    if (on < 0) { const char *env = getenv("DS4_QWEN4_SHARED_NOISE"); on = !(env && env[0] == '0'); }
+    return on && temperature > 0.0f && top_k > 0 && ds4_model_is_qwen4_35b();
+}
+
+/* sample_top_p_min_p for a session's own rows. */
+static int sample_session_row(const float *logits, uint32_t n_vocab, float temperature, int top_k, float top_p, float min_p,
+                              uint64_t *rng, float *prob_scratch) {
+    if (!sample_by_noise(temperature, top_k))
+        return sample_top_p_min_p(logits, n_vocab, temperature, top_k, top_p, min_p, rng, prob_scratch);
+    int ids[1024];
+    float vals[1024];
+    if (top_k > 1024) top_k = 1024;
+    const int n = sample_top_k_range(logits, 0, n_vocab, (uint32_t)top_k < n_vocab ? top_k : (int)n_vocab, ids, vals, 0);
+    if (n == 0) return sample_argmax(logits, n_vocab);
+    return sample_from_top_k_noise(ids, vals, n, temperature, top_p > 0.0f && top_p <= 1.0f ? top_p : 1.0f, min_p < 0.0f ? 0.0f : min_p, rng);
+}
+
 #ifdef DS4_TEST_HOOKS
 int ds4_test_sample_logits(const float *logits, uint32_t n_vocab,
                            float temperature, int top_k,
@@ -47617,6 +47672,11 @@ int ds4_test_sample_logits(const float *logits, uint32_t n_vocab,
     if (!logits || !rng || n_vocab == 0) return -1;
     return sample_top_p_min_p(logits, n_vocab, temperature, top_k,
                               top_p, min_p, rng, prob_scratch);
+}
+
+/* The draw by noise from the n highest logits, best first. */
+int ds4_test_sample_noise(const int *ids, const float *vals, int n, float temperature, float top_p, float min_p, uint64_t *rng) {
+    return sample_from_top_k_noise(ids, vals, n, temperature, top_p, min_p, rng);
 }
 
 int ds4_test_sampling_probabilities(const float *logits, uint32_t n_vocab,
@@ -80229,7 +80289,7 @@ static void qwen4_draw_row(void *ctx, size_t i) {
     qwen4_draws *d = ctx;
     const size_t V = DS4_N_VOCAB;
     d->after[i] = d->before[i];
-    d->pick[i] = sample_top_p_min_p(d->rows + i * V, (uint32_t)V, d->how->temperature, d->how->top_k, d->how->top_p,
+    d->pick[i] = sample_session_row(d->rows + i * V, (uint32_t)V, d->how->temperature, d->how->top_k, d->how->top_p,
                                     d->how->min_p, &d->after[i], d->scratch + i * V);
 }
 
@@ -80243,7 +80303,7 @@ static void qwen4_exact_tiles(const float *peak, uint32_t T, uint8_t *exact) {
         for (uint32_t i = 0; i < tiles; i++) exact[i] |= !(peak[i] < cut[t]);
 }
 
-/* The token sample_top_p_min_p would take from a screened row, read from the
+/* The token sample_session_row would take from a screened row, read from the
  * tiles that can hold one of its top_k. */
 static int qwen4_draw_tiles(const float *row, const float *peak, const uint8_t *exact, const qwen4_sampling *how, uint64_t *rng) {
     const uint32_t V = DS4_N_VOCAB, tiles = (V + 31u) / 32u;
@@ -80258,8 +80318,8 @@ static int qwen4_draw_tiles(const float *row, const float *peak, const uint8_t *
     }
     if (n == 0) return sample_argmax(row, V);
     if (greedy) return ids[0];
-    return sample_from_top_k(ids, vals, n, how->temperature, how->top_p > 0 && how->top_p <= 1.0f ? how->top_p : 1.0f,
-                             how->min_p < 0 ? 0 : how->min_p, rng);
+    return (sample_by_noise(how->temperature, how->top_k) ? sample_from_top_k_noise : sample_from_top_k)
+        (ids, vals, n, how->temperature, how->top_p > 0 && how->top_p <= 1.0f ? how->top_p : 1.0f, how->min_p < 0 ? 0 : how->min_p, rng);
 }
 
 /* Fetch the n-gram rows of the token that follows prev in the background. */
@@ -80433,7 +80493,9 @@ static int qwen4_dflash_cycle(ds4_session *s, int first_token, const qwen4_sampl
     }
     const uint32_t sparse = (g->k_blocks + 1u) * 4u - 1u;
     const bool branch = trees && (g->pos >= sparse || g->pos + cap <= sparse);
-    const uint32_t T = dfl_select_tree(g->dfl_w, g->dfl, branch, rows, cap, toks, parent);
+    /* the verify draws row 0 with the generator as it is now */
+    const bool noise = how->rng && sample_by_noise(how->temperature, how->top_k);
+    const uint32_t T = dfl_select_tree(g->dfl_w, g->dfl, branch, rows, cap, noise ? how->rng : NULL, how->temperature, toks, parent);
     const double t1 = timing ? now_sec() : 0;
     const int n = qwen4_spec_block(s, toks, parent, T, how, false, accepted, err, errlen);
     if (n > 0) dfl_note_cycle(g->dfl, T, (uint32_t)n);
@@ -83266,7 +83328,7 @@ int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p
             min_p == s->spec_next.min_p && s->logits[s->spec_next.token] == s->spec_next.logit) return s->spec_next.token;
     }
     session_logits_want(s, temperature, min_p);
-    return sample_top_p_min_p(s->logits, DS4_N_VOCAB, temperature, top_k,
+    return sample_session_row(s->logits, DS4_N_VOCAB, temperature, top_k,
                               top_p, min_p, rng, s->sample_probs);
 }
 

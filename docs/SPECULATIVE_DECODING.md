@@ -95,6 +95,17 @@ siblings included, as many as are expected to pay for their row. The accepted
 path is committed from saved layer inputs, without a second forward.
 `DS4_QWEN4_DRAFT_TREE=0` keeps the draft a single chain.
 
+A request that samples with a `top_k` is drawn by Gumbel noise: the token taken
+is the one with the largest log probability plus noise, among those that
+`top_k`, `top_p` and `min_p` leave. The noise of a token is a hash of its id and
+the random generator's next number, so this is an ordinary draw from the same
+distribution, one number a token. The drafter computes the same noise ahead of
+the verify and drafts what is likely to be drawn, not just what is likely; a
+network of 233 numbers weighs the two. What is drawn never depends on the
+draft. A seed gives another text than in builds before this.
+`DS4_QWEN4_SHARED_NOISE=0` draws the way those did. Greedy requests, requests
+without a `top_k` and all other models are not touched.
+
 `DS4_QWEN4_DFLASH_VOCAB=FILE` (one token id per line) limits the drafter's
 output to a subset of the vocabulary, which makes a draft cheaper; the target
 still picks from all of it. `DS4_QWEN4_DFLASH_TIMING=1` prints cycle times.

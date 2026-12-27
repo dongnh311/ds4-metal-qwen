@@ -527,6 +527,102 @@ static float dfl_calibrate(float q, uint32_t r) {
     return 1.0f / (1.0f + expf(-(slope * logf(q / (1.0f - q)) + bias[r])));
 }
 
+/* A network of 233 numbers that turns what the selector makes of a position's
+ * 16 tokens and the noise the verify will draw them by into how often each of
+ * them is drawn after elders that were (dfl_weigh_noise): one part scores a
+ * token from its own numbers and its best rival's, one the case that a token
+ * outside the 16 is drawn.  Fitted to 163 texts at the live settings (0.7 and
+ * 1.0, top_k 20, top_p 0.95, min_p 0.05); at others it only guesses worse. */
+static const float dfl_noise_in[9][8] = {
+    { 0.9299f, -1.143f, 0.1288f, 2.697f, 0.173f, 0.9607f, 2.508f, -1.679f },
+    { -0.6733f, 1.304f, 0.2001f, 0.05536f, 0.04461f, -0.04978f, 0.4665f, -0.2757f },
+    { -0.1125f, 0.5207f, -0.2227f, -0.219f, -0.07444f, 0.001155f, -0.3113f, 0.127f },
+    { 0.499f, 0.03014f, 0.03205f, -0.1733f, -0.4851f, 0.202f, 0.1915f, -0.0135f },
+    { 0.699f, 0.06496f, -0.2491f, 0.1169f, -0.4315f, -0.07305f, 0.06905f, -0.02047f },
+    { -0.3417f, -0.1035f, 0.9494f, -0.3738f, -0.06615f, -0.1121f, -0.3135f, 0.6699f },
+    { -0.02268f, -0.2886f, -0.3032f, -2.469f, -0.03432f, -0.1698f, -3.865f, -0.06513f },
+    { 0.3589f, 2.129f, 0.0259f, 0.5053f, 1.904f, 1.135f, -0.3006f, 0.5169f },
+    { -0.9249f, -0.01056f, -0.02358f, 0.5603f, 0.001209f, -1.513f, 0.2112f, -0.2421f },
+};
+static const float dfl_noise_in0[8] = { -0.2902f, -0.3042f, 0.7636f, -0.1871f, 0.2575f, -0.3989f, -0.4203f, -0.2705f };
+static const float dfl_noise_mid[8][8] = {
+    { -0.7818f, 0.6041f, 0.474f, -0.8407f, 0.4067f, -0.3347f, -0.6195f, 0.4855f },
+    { -1.294f, -1.503f, -0.7244f, 0.0733f, 0.4882f, 1.325f, -0.004312f, -0.5434f },
+    { 0.01486f, -0.43f, 0.1968f, -0.3294f, 0.262f, 0.444f, 0.8121f, 1.088f },
+    { 0.2215f, -0.1827f, -0.1597f, -0.8625f, 0.9811f, 0.5383f, -0.009602f, -0.1631f },
+    { 0.3393f, 0.575f, 1.173f, -1.173f, 0.6188f, -0.3646f, 0.2528f, 1.113f },
+    { -0.2563f, -0.03575f, 0.5665f, -1.225f, 1.038f, -0.1274f, 0.2865f, 0.1045f },
+    { 0.5389f, -0.1071f, 0.1978f, -1.04f, 0.4344f, -0.2598f, 0.3758f, -0.5454f },
+    { -0.6046f, -0.16f, -0.2981f, -0.9839f, -0.6514f, 0.1736f, -0.4398f, -0.653f },
+};
+static const float dfl_noise_mid0[8] = { 0.0154f, 0.03438f, 0.213f, 0.3071f, 0.08081f, 0.008112f, 0.003647f, 0.4823f };
+static const float dfl_noise_out[8] = { 0.1956f, 0.1399f, 0.3585f, -0.6593f, 0.429f, -0.04603f, 0.243f, 0.9002f };
+static const float dfl_noise_line[2] = { 0.6325f, 0.2806f };
+static const float dfl_none_in[6][8] = {
+    { -0.4504f, 0.6133f, 1.151f, -0.4071f, 1.197f, 0.5046f, 1.881f, -0.4376f },
+    { 0.8698f, 0.918f, 0.5177f, 0.4404f, 0.7331f, 0.1286f, 0.7257f, -0.381f },
+    { -0.08138f, -0.1107f, 0.055f, -0.1593f, 0.3459f, -0.09215f, -0.1099f, -0.3956f },
+    { 0.4267f, 0.3802f, 0.578f, 0.2224f, 0.6651f, 0.3017f, 1.167f, -0.109f },
+    { 0.05719f, 0.1175f, -0.04063f, -0.05037f, -0.01885f, 0.08136f, -0.009109f, -0.1802f },
+    { -1.662f, 0.1375f, 0.04822f, 1.266f, 0.283f, -0.001649f, 0.08774f, -0.1215f },
+};
+static const float dfl_none_in0[8] = { 0.68f, -0.5853f, -0.511f, 1.189f, -0.1681f, -0.6522f, -0.5655f, 0.321f };
+static const float dfl_none_out[8] = { -0.9144f, 0.7635f, 0.9307f, -0.8415f, 0.6819f, 0.7029f, 1.262f, -0.5293f };
+static const float dfl_none_out0[7] = { -3.498f, -2.899f, -2.721f, -2.552f, -2.428f, -2.316f, -2.219f };
+
+/* prob: of position r's 16 by the selector alone, replaced by those with the
+ * noise that the generator's number `number` gives. */
+static void dfl_weigh_noise(const dfl_choice *c, uint32_t r, uint64_t number, float temperature, float *prob) {
+    enum { W = 8 };
+    const float low = -2.9957323f, t = fminf(fmaxf(temperature, 0.7f), 1.0f), deep = (float)r / 3.0f;   /* low: log 0.05 */
+    float q[DFL_TOPK], m[DFL_TOPK], g[DFL_TOPK], v[DFL_TOPK], kept[DFL_TOPK], flat = 0;
+    uint32_t top = 0, v0 = 0, k0 = 0;   /* the best by log probability, with the noise, and of those the filter likely keeps */
+    float l2 = DS4_NEG_INF, v2 = DS4_NEG_INF, k2 = DS4_NEG_INF;   /* the second best of each */
+    for (uint32_t k = 0; k < DFL_TOPK; k++) {
+        q[k] = logf(fmaxf(prob[k], 2.0611537e-9f));   /* e^-20 */
+        flat -= prob[k] * q[k];
+        if (q[k] > q[top]) top = k;
+    }
+    for (uint32_t k = 0; k < DFL_TOPK; k++) {
+        m[k] = (q[k] - q[top]) / temperature;
+        g[k] = sample_gumbel(number, dfl_token(c, r, k));
+        v[k] = m[k] + g[k];
+        kept[k] = m[k] > low ? v[k] : -9.0f;
+        if (v[k] > v[v0]) v0 = k;
+        if (kept[k] > kept[k0]) k0 = k;
+    }
+    for (uint32_t k = 0; k < DFL_TOPK; k++) {
+        if (k != top && m[k] > l2) l2 = m[k];
+        if (k != v0 && v[k] > v2) v2 = v[k];
+        if (k != k0 && kept[k] > k2) k2 = kept[k];
+    }
+    const float all[6] = { flat, t, deep, q[top] / temperature, kept[k0] / 3.0f, l2 / 3.0f };
+    float score[DFL_TOPK], none = dfl_none_out0[r], best, sum;
+    for (uint32_t j = 0; j < W; j++) {
+        float x = dfl_none_in0[j];
+        for (uint32_t i = 0; i < 6u; i++) x += all[i] * dfl_none_in[i][j];
+        none += tanhf(x) * dfl_none_out[j];
+    }
+    best = none;
+    for (uint32_t k = 0; k < DFL_TOPK; k++) {
+        const float in[9] = { q[k] / 4.0f, fmaxf(k == top ? -l2 : m[k], -9.0f) / 3.0f, expf(m[k]), g[k] / 2.0f,
+                              fminf(fmaxf(v[k] - (k == v0 ? v2 : v[v0]), -6.0f), 6.0f) / 3.0f,
+                              fminf(fmaxf(kept[k] - (k == k0 ? k2 : kept[k0]), -6.0f), 6.0f) / 3.0f, flat, t, deep };
+        float mid[W];
+        for (uint32_t j = 0; j < W; j++) mid[j] = dfl_noise_in0[j];
+        for (uint32_t i = 0; i < 9u; i++) for (uint32_t j = 0; j < W; j++) mid[j] += in[i] * dfl_noise_in[i][j];
+        float out[W];
+        for (uint32_t j = 0; j < W; j++) out[j] = dfl_noise_mid0[j];
+        for (uint32_t i = 0; i < W; i++) { const float x = tanhf(mid[i]); for (uint32_t j = 0; j < W; j++) out[j] += x * dfl_noise_mid[i][j]; }
+        score[k] = dfl_noise_line[0] * m[k] + dfl_noise_line[1] * g[k];
+        for (uint32_t j = 0; j < W; j++) score[k] += tanhf(out[j]) * dfl_noise_out[j];
+        if (score[k] > best) best = score[k];
+    }
+    sum = expf(none - best);
+    for (uint32_t k = 0; k < DFL_TOPK; k++) sum += prob[k] = expf(score[k] - best);
+    for (uint32_t k = 0; k < DFL_TOPK; k++) prob[k] /= sum;
+}
+
 /* The cost of a cycle with 1..8 rows, less what each token given adds (0.24
  * ms, which weighs the same on every choice): M5 Pro, Q5_K_XL, sizes drawn at
  * random.  A third row costs little, the kernels for few rows start there. */
@@ -545,11 +641,14 @@ static void dfl_note_cycle(ds4_dflash2_state *s, uint32_t rows, uint32_t tokens)
  * the text gets in that time elsewhere, so of all sizes the one with the most
  * tokens above the running rate is taken; the most tokens a millisecond of
  * this cycle alone would spend too much on the cycles that give little.  toks[r]
- * follows toks[parent[r]], and the likeliest path comes first.  Returns the
+ * follows toks[parent[r]], and the likeliest path comes first.  rng: the
+ * generator the verify is about to draw by noise with, or NULL.  Returns the
  * number of rows. */
 static uint32_t dfl_select_tree(const ds4_dflash2 *d, const ds4_dflash2_state *s, bool branch, uint32_t rows, uint32_t cap,
-                                int *toks, uint8_t *parent) {
+                                const uint64_t *rng, float temperature, int *toks, uint8_t *parent) {
     enum { CHILDREN = 4 };
+    uint64_t number[DFL_PROPOSALS], ahead = rng ? *rng : 0;   /* one for every token on the way down */
+    for (uint32_t r = 0; rng && r < DFL_PROPOSALS; r++) number[r] = sample_rng_next(&ahead);
     dfl_choice c = dfl_choice_of(d, s);
     struct {
         float prob[DFL_TOPK], reach;      /* of its children; that the target gets here */
@@ -575,7 +674,10 @@ static uint32_t dfl_select_tree(const ds4_dflash2 *d, const ds4_dflash2_state *s
             row[from].children++;
         }
         expect += row[n].reach;
-        if (row[n].depth + 1u < cap) dfl_probs(&c, row[n].depth, row[n].token, row[n].prob);
+        if (row[n].depth + 1u < cap) {
+            dfl_probs(&c, row[n].depth, row[n].token, row[n].prob);
+            if (rng) dfl_weigh_noise(&c, row[n].depth, number[row[n].depth], temperature, row[n].prob);
+        }
         const uint32_t grown[2] = { n++, from };
         const float gain = expect - rate * dfl_cycle_ms[n];
         if (n == 2u || (n > 2u && gain > most)) { most = gain; T = n; }
@@ -585,7 +687,7 @@ static uint32_t dfl_select_tree(const ds4_dflash2 *d, const ds4_dflash2_state *s
             row[r].next = 0;
             if (row[r].depth + 1u >= cap || row[r].children >= (branch ? CHILDREN : 1u)) continue;
             row[r].best = dfl_best(row[r].prob, row[r].taken);
-            const float left = 1.0f - row[r].used, p = dfl_calibrate(row[r].prob[row[r].best], row[r].depth);
+            const float q = row[r].prob[row[r].best], p = rng ? q : dfl_calibrate(q, row[r].depth), left = 1.0f - row[r].used;
             row[r].next = row[r].reach * (p < left ? p : left);
         }
         from = 0;

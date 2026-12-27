@@ -354,8 +354,64 @@ static void check_speculative_distribution(void) {
            (double)counts[2] / trials);
 }
 
+int ds4_test_sample_noise(const int *ids, const float *vals, int n, float temperature, float top_p, float min_p, uint64_t *rng);
+
+/* The draw by noise: the filtered softmax, one number a draw, and no link
+ * between draws that follow each other nor between seeds that do. */
+static void check_noise_draw(float temperature, float top_p, float min_p, const char *name) {
+    enum { N = 8, DRAWS = 2000000 };
+    static const int ids[N] = { 31, 7, 151643, 220, 13, 248319, 0, 99 };
+    static const float vals[N] = { 21.0f, 20.4f, 20.1f, 19.0f, 18.2f, 17.9f, 16.0f, 12.0f };
+    double p[N], sum = 0, kept = 0, chi = 0, pairs = 0, seeds = 0;
+    int n = 0;
+    for (int i = 0; i < N; i++) sum += p[i] = exp((vals[i] - vals[0]) / temperature);
+    for (; n < N; ) {
+        if (n && p[n] / sum < p[0] / sum * min_p) break;
+        kept += p[n++];
+        if (kept / sum >= top_p) break;
+    }
+    static uint32_t one[N], two[N][N], start[N][N];
+    memset(one, 0, sizeof(one)); memset(two, 0, sizeof(two)); memset(start, 0, sizeof(start));
+    uint64_t rng = 42, count = 42;
+    int before = -1, first = -1;
+    for (int t = 0; t < DRAWS; t++) {
+        const int id = ds4_test_sample_noise(ids, vals, N, temperature, top_p, min_p, &rng);
+        (void)reference_rng_next(&count);
+        int k = 0;
+        while (k < N && ids[k] != id) k++;
+        CHECK(k < n, "%s: drew token %d outside the filter", name, id);
+        if (k >= n) return;
+        one[k]++;
+        if (before >= 0 && t % 2) two[before][k]++;
+        before = k;
+        uint64_t seed = (uint64_t)t + 1u;   /* the first draw of seeds 1, 2, 3 .. */
+        const int f = ds4_test_sample_noise(ids, vals, N, temperature, top_p, min_p, &seed);
+        for (k = 0; ids[k] != f; ) k++;
+        if (t % 2) start[first][k]++;
+        first = k;
+    }
+    CHECK(rng == count, "%s: a draw must take one number", name);
+    for (int i = 0; i < n; i++) {
+        const double e = DRAWS * p[i] / kept;
+        chi += (one[i] - e) * (one[i] - e) / e;
+        for (int j = 0; j < n; j++) {
+            const double f = DRAWS / 2 * p[i] / kept * p[j] / kept;
+            pairs += (two[i][j] - f) * (two[i][j] - f) / f;
+            seeds += (start[i][j] - f) * (start[i][j] - f) / f;
+        }
+    }
+    const double df = n - 1, df2 = n * n - 1;   /* mean and 5 sd of a chi square */
+    printf("sampling: noise draw %s: %d tokens, chi2 %.1f (df %.0f), pairs %.1f and seeds %.1f (df %.0f)\n", name, n, chi, df, pairs, seeds, df2);
+    CHECK(chi < df + 5 * sqrt(2 * df) + 5, "%s: not the filtered softmax", name);
+    CHECK(pairs < df2 + 5 * sqrt(2 * df2), "%s: draws in a row are linked", name);
+    CHECK(seeds < df2 + 5 * sqrt(2 * df2), "%s: seeds in a row are linked", name);
+}
+
 int main(void) {
     check_speculative_distribution();
+    check_noise_draw(1.0f, 0.95f, 0.05f, "live thinking");
+    check_noise_draw(0.7f, 0.95f, 0.05f, "live answers");
+    check_noise_draw(1.5f, 1.0f, 0.0f, "no filter");
     const uint32_t semantic_n = 4096;
     float *logits = malloc((size_t)semantic_n * sizeof(*logits));
     float *scratch = malloc((size_t)semantic_n * sizeof(*scratch));
