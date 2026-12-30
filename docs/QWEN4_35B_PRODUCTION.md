@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B in production
 
 What runs behind the local AI-Gateway, why each setting is there, and what is
-still open. State of 2026-12-27. Update this file with every change to the row;
+still open. State of 2026-12-30. Update this file with every change to the row;
 [DEPLOY_AI_GATEWAY.md](DEPLOY_AI_GATEWAY.md) is how to make one.
 
 ## State
@@ -36,7 +36,7 @@ DS4_QWEN4_DFLASH_VOCAB=qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-draft-vocab.txt DS4_Q
 ds4-server --metal -m qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
   -c 262144 --prefill-chunk 8192 \
   --mtp --mtp-model qwen4-35b-a3b/Qwen4-35B-A3B-DFlash2-vi-code-tools-Q8_0.gguf \
-  --mtp-timing --think-budget 4096 \
+  --mtp-timing --think-budget 262144 \
   --kv-disk-dir ~/.local/share/ai-gateway/ds4-kv-cache-qwen4-35b --kv-disk-space-mb 32768 \
   --kv-cache-cold-max-tokens 262144 --kv-cache-min-tokens 4096 --rewind-point-min-tokens 512 \
   --vision qwen4-35b-a3b/mmproj-F16.gguf \
@@ -63,7 +63,9 @@ Settings that look removable and are not:
 - `DS4_QWEN4_KV_Q4=0` keeps the KV cache at F16.
 - `--kv-disk-dir`: one per quantization. A checkpoint names only the
   architecture, so one of Q4_K_M would load into Q5_K_XL without a word.
-- `--think-budget 4096` ends greedy thinking that would loop to the context's end.
+- `--think-budget 262144` is the context's size: thinking has no cap of its own,
+  see Thinking length. It works only together with `max_output_tokens` in the
+  row's options and `think_cap_chars` 0 in the gateway's profile.
 - `max_concurrent` is 1 in the registry: a second request gets a 429.
 
 Temperature, since 2026-12-26 and by the owner's decision: **1.0 with thinking
@@ -118,6 +120,55 @@ Through the gateway after the deploy: eight tool turns at 12K tokens of context
 evaluation has not been repeated: the greedy text of the three smokes is the same
 as before, and sampled text comes from the same distribution
 (`tests/test_sampling.c`).
+
+## Thinking length
+
+Since 2026-12-30, by the owner's decision, thinking has no cap of its own, here
+and on Qwen3.8. What ends it is the context: 262144 tokens for the prompt, the
+thinking and the answer together. Four settings had to change for that:
+
+| Where | Before | Now |
+| --- | --- | --- |
+| Row, `--think-budget` | 4096, for some hours 16384 | 262144 |
+| Row, `options.max_output_tokens` (gateway: a turn's output) | the global 32768 | 262144 |
+| Gateway profile, `think_cap_chars` | the global 28000, which cuts without an answer | 0, none |
+| `AI_GATEWAY_REQUEST_DEADLINE` in the gateway's `stack.env` | 3600 s | 7200 s |
+
+Clients ask for about 32000 tokens and mean the answer, so the number in the row
+alone would do nothing. For a row with `max_output_tokens` above the global limit
+the gateway reads a request's `max_tokens` as the answer's share, asks the server
+for all the room the prompt leaves, and sends a `thinking_budget` that closes the
+thinking while the answer's share is still free; in a nearly full context the two
+get half each (`guards._open_think_room`). Left as they are: requests for 4096
+tokens or fewer, thinking off, and client compaction, which sends a budget of its
+own. So a reply may be longer than the `max_tokens` a client sent.
+
+A turn that does not stop by itself can now hold the model for an hour and more;
+the gateway's loop guard still ends real loops, and closing the client ends the
+turn.
+
+Checked through the live gateway on 2026-12-30, on this model, with requests for
+32000 tokens. Of 16 hard-question turns two thought past 16384 tokens (18713 and
+28094); all 16 ended by themselves with the right answer. A table of 3500 rows
+came out complete and right in one turn of 194598 tokens, 151320 of them
+thinking, in 999 s. No guard cut in. Qwen3.8 has the same settings but has not
+been run with them.
+
+What longer thinking is worth was measured at 16384 against 4096: eight hard
+questions four times each and four agent tasks at 35K to 40K tokens of context
+twice each, at the live settings (temperature 1.0, the bans, the drafter). The 16
+answers to questions whose thinking went past 4096 tokens:
+
+| | 4096 | 16384 |
+| --- | --- | --- |
+| Right | 12/16 | 16/16 |
+| Mean time | 38 s | 75 s |
+
+Four differ and all four the same way; 16 pairs are few (sign test p 0.13), and
+the questions were picked for their long thinking: a turn that thinks less than
+4096 tokens is not touched. Three of the 16 ran into 16384 as well and were still
+right. None of the 40 turns at 16384 looped, and all eight agent tasks ended in a
+tool call with valid arguments.
 
 ## Vision
 
@@ -266,6 +317,11 @@ nearly tied; that is rounding, not a fault.
    Vietnamese (about 120) is not. Q5_K_XL gained nothing, so expect little of it.
 
 ## Rollback
+
+The thinking length (2026-12-30) is settings only, no build. Back to a cap: a
+smaller `--think-budget` in the row is enough. All the way back: the rows from
+`runtime-registry.json.bak-think-budget-20261230` (4096 on both models), which
+also lack `max_output_tokens`.
 
 The tool-image deploy (2026-12-27, third of the day): take `"tool_images": true`
 out of the row's capabilities first, then
