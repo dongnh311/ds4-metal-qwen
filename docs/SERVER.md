@@ -185,9 +185,11 @@ whenever a prompt ends on a user or system message, the point sits right before
 the run of such messages that ends it. For this a system message after the
 first turn keeps its place in the prompt, as the model's template has it; on
 Qwen3.8, whose template refuses one, it still joins the system block. A prompt
-that ends on a tool result gets no new point. N is also the minimum length for
-the image rewind point there, which sits at the same place. Other models ignore
-the flag for text.
+that ends on a tool result gets no new point. A conversation with images gets
+its points at the same places, on its first request and on every later one; when
+the closing run holds an image, the point sits at the run's first user message,
+and the image is read again. N is also the minimum length there. Other models
+ignore the flag for text.
 
 Quantization variants may share compatible prefixes. Add
 `--kv-cache-reject-different-quant` for same-quant reuse only.

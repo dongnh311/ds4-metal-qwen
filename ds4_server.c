@@ -12855,9 +12855,17 @@ static size_t closing_user_turn_offset(const request *r) {
     return n ? closing_run_offset(r->prompt_text, n, &first, &turns) : 0;
 }
 
+/* An image marker at or after byte off: the text from there on does not
+ * tokenize to the prompt's own tail. */
+static bool request_image_from(const request *r, size_t off) {
+    for (size_t i = 0; r && r->image_markers && i < r->image_count; i++)
+        if (strstr(r->prompt_text + off, r->image_markers[i])) return true;
+    return false;
+}
+
 static int vision_rewind_point_cut(server *s, const request *r,
                                    const ds4_tokens *prompt, int cached,
-                                   size_t *text_len) {
+                                   bool mark_live, size_t *text_len) {
     static const char marker[] = "<|im_start|>user\n";
     if (!s || !r || !r->prompt_text || !prompt || r->image_count == 0) return 0;
     int turns = 0;
@@ -12872,7 +12880,7 @@ static int vision_rewind_point_cut(server *s, const request *r,
     /* --rewind-point-min-tokens remains the operator override; without it the
      * vision path uses a conservative 8K floor. */
     const int min_tokens = s->rewind_point_min_tokens > 0 ? s->rewind_point_min_tokens : 8192;
-    if (cut <= cached || cut < min_tokens) return 0;
+    if (cut <= 0 || cut < cached || (cut == cached && !mark_live) || cut < min_tokens) return 0;
     *text_len = text_off;
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: vision rewind cut at last user turn pos=%d text=%zu prompt=%d",
@@ -12893,24 +12901,27 @@ static int rewind_point_cut(server *s, server_slot *slot, const request *r,
                             const ds4_tokens *prompt, int cached, size_t *text_len) {
     *text_len = 0;
     if (!s || !prompt) return 0;
-    if (cached == 0 && r->kind == REQ_CHAT && r->api == API_OPENAI &&
+    const bool vision = r->kind == REQ_CHAT && r->api == API_OPENAI &&
         !server_qwen_is_ornith() && r->model_syntax == SERVER_MODEL_SYNTAX_QWEN &&
-        r->image_count > 0 && qwen4_vision_rewind_enabled()) {
-        return vision_rewind_point_cut(s, r, prompt, cached, text_len);
-    }
+        r->image_count > 0 && qwen4_vision_rewind_enabled();
+    if (cached == 0 && vision) return vision_rewind_point_cut(s, r, prompt, cached, false, text_len);
     if (s->rewind_point_min_tokens <= 0 || !rewind_point_supported() ||
         prompt->len < s->rewind_point_min_tokens) return 0;
-    /* Qwen4 text: a tool result is repeated as it is and the live state goes
-     * on; a closing user turn may not be (closing_user_turn_offset). */
-    if (!server_qwen_is_ornith() && r->image_count) return 0;
+    /* Qwen4-35B: a tool result is repeated as it is and the live state goes
+     * on; a closing user turn may not be (closing_user_turn_offset).  Images
+     * earlier in the conversation change nothing about that: without a new
+     * point here every such turn went back to the one the first prefill left
+     * and read all that came after it again. */
     const size_t n = server_qwen_is_ornith() ? prompt_end_text_len_for(r, true) :
                                                closing_user_turn_offset(r);
     if (!n) return 0;
-    ds4_tokens tail = {0};
-    ds4_tokenize_rendered_chat(s->engine, r->prompt_text + n, &tail);
     /* A thinking turn leaves the live state exactly on the next closing turn:
      * mark it there, unless this request came back to that very point. */
     const bool mark_live = !server_qwen_is_ornith() && !rewind_point_is_at(s, slot, cached);
+    if (vision && request_image_from(r, n))
+        return vision_rewind_point_cut(s, r, prompt, cached, mark_live, text_len);
+    ds4_tokens tail = {0};
+    ds4_tokenize_rendered_chat(s->engine, r->prompt_text + n, &tail);
     const int cut = rewind_point_cut_plan(s->rewind_point_min_tokens, prompt, &tail, cached, mark_live);
     ds4_tokens_free(&tail);
     if (cut > 0) *text_len = n;
@@ -21697,6 +21708,28 @@ static void test_closing_user_turn_offset(void) {
     TEST_ASSERT(last_user_run_offset(TN_HEAD TN_ANSWER TN_NOTE TN_HINT TN_TIMED TN_HINT, &turns) == strlen(TN_HEAD TN_ANSWER) && turns == 2);
     /* it cuts at a user marker: a hint that opens the run stays before the cut */
     TEST_ASSERT(last_user_run_offset(TN_HEAD TN_ANSWER TN_HINT TN_TIMED, &turns) == strlen(TN_HEAD TN_ANSWER TN_HINT) && turns == 1);
+    /* a conversation with images takes the same place: by the tail's tokens when
+     * the images stand before it, by the run's user markers when one is in it */
+#define TN_SHOT "<|im_start|>user\n<|img:1|>look<|im_end|>\n"
+#define TN_SHOT2 "<|im_start|>user\n<|img:2|>and this?<|im_end|>\n"
+    char markers[2][SERVER_IMAGE_MARKER_BYTES] = {"<|img:1|>", "<|img:2|>"};
+    r.api = API_OPENAI;
+    r.image_markers = markers;
+    r.image_count = 1;
+    r.prompt_text = (char *)TN_SYS TN_SHOT TN_CALL TN_TOOL TN_NOTE TN_GEN;
+    TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_SYS TN_SHOT TN_CALL TN_TOOL));
+    TEST_ASSERT(!request_image_from(&r, closing_user_turn_offset(&r)));
+    TEST_ASSERT(request_image_from(&r, 0));
+    r.image_count = 2;
+    r.prompt_text = (char *)TN_SYS TN_SHOT TN_ANSWER TN_SHOT2 TN_NOTE TN_GEN;
+    TEST_ASSERT(closing_user_turn_offset(&r) == strlen(TN_SYS TN_SHOT TN_ANSWER));
+    TEST_ASSERT(request_image_from(&r, closing_user_turn_offset(&r)));
+    TEST_ASSERT(last_user_run_offset(r.prompt_text, &turns) == closing_user_turn_offset(&r) && turns == 2);
+    r.prompt_text = (char *)TN_SYS TN_SHOT TN_CALL TN_TOOL TN_GEN;       /* ends on the tool result: no new point */
+    TEST_ASSERT(closing_user_turn_offset(&r) == 0);
+    TEST_ASSERT(!request_image_from(NULL, 0));
+#undef TN_SHOT
+#undef TN_SHOT2
 #undef TN_SYS
 #undef TN_HINT
 #undef TN_HEAD
