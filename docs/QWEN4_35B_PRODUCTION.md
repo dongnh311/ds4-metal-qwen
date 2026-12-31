@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B in production
 
 What runs behind the local AI-Gateway, why each setting is there, and what is
-still open. State of 2026-12-30. Update this file with every change to the row;
+still open. State of 2026-12-31. Update this file with every change to the row;
 [DEPLOY_AI_GATEWAY.md](DEPLOY_AI_GATEWAY.md) is how to make one.
 
 ## State
@@ -10,7 +10,7 @@ still open. State of 2026-12-30. Update this file with every change to the row;
 | --- | --- |
 | Registry row | `unsloth--Qwen4-35B-A3B-UD-Q4_K_M`, port 18087 (Qwen3.8 is on 18086; the gateway on 8090) |
 | Model | **UD-Q4_K_M**. UD-Q5_K_XL was tried and dropped, see below: do not download it again |
-| Installed build | `prod/qwen4-tool-images-20261227` (`413fde1d`), since 2026-12-27 15:23 |
+| Installed build | `prod/qwen4-image-rewind-20261231` (`a0c90afd`), since 2026-12-31 09:18 |
 | DFlash2 drafter | **on**, `vi-code-tools` since 2026-12-27 |
 | Images | up to 2048 tokens each (about 2 MP); also those tools return (`"tool_images": true`), see Vision |
 | Metal gate | off, the default of the installed build, and `DS4_QWEN4_SPEC_GATE=0` stays in the row for older ones: it relies on memory visibility that the Metal specification does not promise |
@@ -211,6 +211,25 @@ there since `prod/qwen4-tool-images-20261227`; an older build answers 400 to the
 whole request, so the gateway sends one only to a row with `"tool_images": true`
 in its capabilities. Take that out of the row before going back to an older build.
 
+**Rewind points in a conversation with images**, since
+`prod/qwen4-image-rewind-20261231`. The gateway adds a one-turn note after a file
+change nobody checked; the next request comes without it, so ds4 cannot go on
+with its live state and returns to the last rewind point. A text conversation
+sets a new point on each such turn. One with images had only the point of its
+first prefill, and read everything after that again: 36 of 118 turns in the
+night of 2026-12-30, 848 of 2244 s of model time, up to 55 s for one turn. Now
+both work alike. 14 agent turns with five images, 15K tokens at the end:
+
+| | Before | Since |
+| --- | --- | --- |
+| Tokens read | 82,091 | 14,733 |
+| Time | 84.3 s | 31.1 s |
+| Turns that read more than 2,500 tokens again | 10 | 0 |
+
+`make test-qwen4-vision-rewind` compares a session that goes back to such points
+with one that never left: the same logits, bit for bit. The log shows
+`rewind point remembered` and `rewind point hit`. Qwen3.8 does not have it.
+
 ## UD-Q5_K_XL: tried on 2026-12-26, not worth it
 
 The owner used it for a day and went back to UD-Q4_K_M; the file is deleted. Do
@@ -302,7 +321,7 @@ nearly tied; that is rounding, not a fault.
    the cause is another one. Speed is unchanged (92.8 against 89.9 t/s over
    those turns).
 1. Smoke Qwen3.8 on the installed build. Every ds4 row shares the binary, and
-   none of the deploys of 2026-12-26 and 27 ran it, for want of memory. What reaches it:
+   none of the deploys from 2026-12-26 to 31 ran it, for want of memory. What reaches it:
    one more row of logits, polling waits that end after 100 ms, and a pure ban
    list that is applied by drawing first and masking only after a hit; since
    `prod/qwen4-vision-speed-20261227` also the image encoder (its mmproj was
@@ -322,6 +341,9 @@ The thinking length (2026-12-30) is settings only, no build. Back to a cap: a
 smaller `--think-budget` in the row is enough. All the way back: the rows from
 `runtime-registry.json.bak-think-budget-20261230` (4096 on both models), which
 also lack `max_output_tokens`.
+
+The image rewind points (2026-12-31) came with no setting:
+`./deploy-ai-gateway.sh install prod/qwen4-tool-images-20261227`.
 
 The tool-image deploy (2026-12-27, third of the day): take `"tool_images": true`
 out of the row's capabilities first, then
